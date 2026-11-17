@@ -159,5 +159,64 @@ end
             init_fields!(sim_cmhd; rho = 1.0, u = 0.0, T = 1.0, B = 0.0)
             @test _measure_step_alloc(sim_cmhd) == 0
         end
+
+        @testset "Compressible Shock Sensor, Cubic Defect & Open BCs 0 B" begin
+            bcs1 = DomainBoundaries(
+                1;
+                faces = (ExtrapolationOutflowBoundary(), ExtrapolationOutflowBoundary()),
+            )
+            sim1_sh = Simulation(
+                CPU();
+                dim = 1,
+                N = 16,
+                collision = BGKCollision(; tau = 0.55),
+                bcs = bcs1,
+                compressible = true,
+                gamma = 1.4,
+                cubic_defect = true,
+                shock_sensor = true,
+            )
+            init_fields!(sim1_sh; rho = 1.0, u = 0.05, T = 1.0)
+            @test _measure_step_alloc(sim1_sh) == 0
+
+            bcs2_open = DomainBoundaries(
+                2;
+                faces = (
+                    SupersonicInflowBoundary(1.0, (0.2, 0.0), 1.0 / 3.0; dim = 2),
+                    ExtrapolationOutflowBoundary(),
+                    FreeSlipBoundary(),
+                    FreeSlipBoundary(),
+                ),
+            )
+            sim2_sh = Simulation(
+                CPU();
+                dim = 2,
+                N = (10, 8),
+                collision = BGKCollision(; tau = 0.55),
+                bcs = bcs2_open,
+                compressible = true,
+                gamma = 1.4,
+                cubic_defect = true,
+                shock_sensor = true,
+            )
+            init_fields!(sim2_sh; rho = 1.0, u = (0.2, 0.0), T = 1.0)
+            @test _measure_step_alloc(sim2_sh) == 0
+
+            sim3_sh = Simulation(
+                CPU();
+                dim = 3,
+                n_comp = 3,
+                N = (6, 6, 6),
+                collision = BGKCollision(; tau = 0.6),
+                compressible = true,
+                mhd = true,
+                gamma = 5 / 3,
+                tau_g = 0.65,
+                cubic_defect = true,
+                shock_sensor = true,
+            )
+            init_fields!(sim3_sh; rho = 1.0, u = (0.05, 0.0, 0.0), T = 1.0, B = (0.02, 0.05, 0.0))
+            @test _measure_step_alloc(sim3_sh) == 0
+        end
     end
 end

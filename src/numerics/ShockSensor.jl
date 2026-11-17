@@ -1,0 +1,148 @@
+module ShockSensor
+
+using StaticArrays: SMatrix, SVector
+using ..Collisions: _grad_u_trace
+using ..CompressibleConfig: CompressibleParams
+using ..CubicDefect: _shift_axis_ci
+
+export evaluate_shock_sensor
+
+@inline _read_s_ci(arr, I::CartesianIndex{1}) = @inbounds arr[I[1]]
+@inline _read_s_ci(arr, I::CartesianIndex{2}) = @inbounds arr[I[1], I[2]]
+@inline _read_s_ci(arr, I::CartesianIndex{3}) = @inbounds arr[I[1], I[2], I[3]]
+
+@inline _read_vc_ci(arr, I::CartesianIndex{1}, c::Int) = @inbounds arr[I[1], c]
+@inline _read_vc_ci(arr, I::CartesianIndex{2}, c::Int) = @inbounds arr[I[1], I[2], c]
+@inline _read_vc_ci(arr, I::CartesianIndex{3}, c::Int) = @inbounds arr[I[1], I[2], I[3], c]
+
+@inline function _cell_pstar(
+        p_arr, B_arr, B0_arr, I::CartesianIndex{D}, inv_mu0::FT,
+        ::Val{C}, ::Val{HasMHD}, ::Val{SplitB0},
+    ) where {D, C, FT, HasMHD, SplitB0}
+    p_val = _read_s_ci(p_arr, I)
+    if !HasMHD
+        return p_val
+    end
+    b_sq = sum(
+        ntuple(Val(C)) do a
+            b = _read_vc_ci(B_arr, I, a) + (SplitB0 ? _read_vc_ci(B0_arr, I, a) : zero(FT))
+            b * b
+        end,
+    )
+    return p_val + FT(0.5) * inv_mu0 * b_sq
+end
+
+@inline function _pstar_jump_axis(
+        p_arr, B_arr, B0_arr, pstar_c::FT, I::CartesianIndex{D}, α::Int,
+        inv_mu0::FT, vc::Val{C}, vmhd::Val{HasMHD}, vsplit::Val{SplitB0},
+    ) where {D, C, FT, HasMHD, SplitB0}
+    p_p = _cell_pstar(p_arr, B_arr, B0_arr, _shift_axis_ci(I, α, 1), inv_mu0, vc, vmhd, vsplit)
+    p_m = _cell_pstar(p_arr, B_arr, B0_arr, _shift_axis_ci(I, α, -1), inv_mu0, vc, vmhd, vsplit)
+    denom = p_p + FT(2) * pstar_c + p_m + FT(1.0e-12)
+    return abs(p_p - FT(2) * pstar_c + p_m) / denom
+end
+
+@inline function _density_jump_axis(
+        rho_arr, rho_c::FT, I::CartesianIndex{D}, α::Int
+    ) where {D, FT}
+    r_p = _read_s_ci(rho_arr, _shift_axis_ci(I, α, 1))
+    r_m = _read_s_ci(rho_arr, _shift_axis_ci(I, α, -1))
+    return abs(r_p - FT(2) * rho_c + r_m) / (r_p + FT(2) * rho_c + r_m + FT(1.0e-12))
+end
+
+@inline function _mag_jump_entry(
+        B_arr, I::CartesianIndex{D}, α::Int, c::Int, ::Type{FT}
+    ) where {D, FT}
+    b_0 = _read_vc_ci(B_arr, I, c)
+    b_p = _read_vc_ci(B_arr, _shift_axis_ci(I, α, 1), c)
+    b_m = _read_vc_ci(B_arr, _shift_axis_ci(I, α, -1), c)
+    return abs(b_p - FT(2) * b_0 + b_m) / (abs(b_p) + FT(2) * abs(b_0) + abs(b_m) + FT(1.0e-6))
+end
+
+@inline _curl_u_sq(::SMatrix{1, C, FT}) where {C, FT} = zero(FT)
+@inline function _curl_u_sq(g::SMatrix{2, C, FT}) where {C, FT}
+    @inbounds wz = g[1, 2] - g[2, 1]
+    if C == 3
+        @inbounds wx = g[2, 3]
+        @inbounds wy = -g[1, 3]
+        return wx * wx + wy * wy + wz * wz
+    end
+    return wz * wz
+end
+@inline function _curl_u_sq(g::SMatrix{3, C, FT}) where {C, FT}
+    @inbounds begin
+        wx = g[2, 3] - g[3, 2]
+        wy = g[3, 1] - g[1, 3]
+        wz = g[1, 2] - g[2, 1]
+    end
+    return wx * wx + wy * wy + wz * wz
+end
+
+"""
+    evaluate_shock_sensor(rho_arr, u_arr, p_arr, B_arr, B0_arr, grad_u,
+                          rho_c, p_c, B_tot_c, I, cparams)
+        -> (s_shock, s_disc, zeta_art, mu_art, kappa_art, eta_art)
+
+Evaluate the Jameson second-difference pressure/density/magnetic jump indicator gated by
+a compressive Ducros switch, returning discontinuity weights and artificial transport.
+"""
+@inline function evaluate_shock_sensor(
+        rho_arr,
+        p_arr,
+        B_arr,
+        B0_arr,
+        grad_u::SMatrix{D, C, FT},
+        rho_c::FT,
+        p_c::FT,
+        B_tot_c::SVector{C, FT},
+        I::CartesianIndex{D},
+        cparams::CompressibleParams{D, C, FT, HasMHD, SplitB0},
+    ) where {D, C, FT <: AbstractFloat, HasMHD, SplitB0}
+    vc = Val(C)
+    vmhd = Val(HasMHD)
+    vsplit = Val(SplitB0)
+    b_sq_c = HasMHD ? sum(abs2, B_tot_c) : zero(FT)
+    pstar_c = p_c + FT(0.5) * cparams.inv_mu0 * b_sq_c
+
+    chi_p = maximum(
+        ntuple(α -> _pstar_jump_axis(p_arr, B_arr, B0_arr, pstar_c, I, α, cparams.inv_mu0, vc, vmhd, vsplit), Val(D)),
+    )
+    chi_rho = maximum(
+        ntuple(α -> _density_jump_axis(rho_arr, rho_c, I, α), Val(D)),
+    )
+    chi_B = if HasMHD
+        maximum(
+            ntuple(Val(D * C)) do idx
+                α = mod1(idx, D)
+                c = fld1(idx, D)
+                _mag_jump_entry(B_arr, I, α, c, FT)
+            end,
+        )
+    else
+        zero(FT)
+    end
+
+    inv_span = one(FT) / max(cparams.chi_sat - cparams.chi_th, FT(1.0e-12))
+    ramp_p = clamp((chi_p - cparams.chi_th) * inv_span, zero(FT), one(FT))
+    ramp_rho = clamp((chi_rho - cparams.chi_th) * inv_span, zero(FT), one(FT))
+    ramp_B = clamp((chi_B - cparams.chi_th) * inv_span, zero(FT), one(FT))
+
+    div_u = _grad_u_trace(grad_u)
+    curl_sq = _curl_u_sq(grad_u)
+    theta_ducros = div_u < zero(FT) ?
+        (div_u * div_u) / (div_u * div_u + curl_sq + FT(1.0e-12)) : zero(FT)
+
+    s_shock = ramp_p * theta_ducros
+    s_disc = max(s_shock, ramp_rho, ramp_B)
+
+    va_sq = HasMHD ? (cparams.inv_mu0 * b_sq_c / rho_c) : zero(FT)
+    c_fast = sqrt(cparams.gamma * p_c / rho_c + va_sq)
+
+    zeta_art = cparams.c_art_bulk * s_shock * rho_c * c_fast
+    mu_art = cparams.c_art_shear * max(s_shock, FT(0.25) * s_disc) * rho_c * c_fast
+    kappa_art = cparams.c_art_kappa * max(s_shock, FT(0.25) * ramp_p) * rho_c * cparams.cp * c_fast
+    eta_art = HasMHD ? (cparams.c_art_eta * max(s_shock, ramp_B) * c_fast) : zero(FT)
+    return s_shock, s_disc, zeta_art, mu_art, kappa_art, eta_art
+end
+
+end # module ShockSensor

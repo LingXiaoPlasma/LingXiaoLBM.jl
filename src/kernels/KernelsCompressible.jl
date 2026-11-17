@@ -10,8 +10,10 @@ using ..Collisions:
     collide_energy,
     collide_magnetic
 using ..CompressibleConfig: CompressibleParams
+using ..CubicDefect: compute_cubic_defect_tensor
 using ..Equilibrium: compute_transverse_flux
 using ..Forcing: AbstractForcing, eval_body_force
+using ..ShockSensor: evaluate_shock_sensor
 using ..Grids: UniformGrid, interior_range
 using ..KernelsHydroCPU:
     _fd_grad_u,
@@ -248,12 +250,19 @@ end
 # Cell-level Pass 2 (Gradients + Transport + Collide)
 # ------------------------------------------------------------------------------
 @inline function _effective_transport_hydro_energy(
-        cparams::CompressibleParams{D, C, FT},
+        rho_arr,
+        p_arr,
+        B_arr,
+        B0_arr,
+        I::CartesianIndex{D},
+        cparams::CompressibleParams{D, C, FT, HasMHD, SplitB0, HasGLM, HasSensor},
+        lat_m::VelocitySet{D, Qm, FT},
         rho::FT,
         p::FT,
+        B_tot::SVector{C, FT},
         grad_u::SMatrix{D, C, FT},
-        les::AbstractTurbulenceModel,
-    ) where {D, C, FT}
+        ::AbstractTurbulenceModel,
+    ) where {D, Qm, C, FT, HasMHD, SplitB0, HasGLM, HasSensor}
     tau_min = FT(0.500001)
     tau_max = cparams.tau_max
     mu_base = cparams.constant_transport ? cparams.mu_0_visc : p * (cparams.tau_f - FT(0.5))
@@ -261,14 +270,28 @@ end
         (cparams.cp * cparams.mu_0_visc / cparams.prandtl) :
         (cparams.cp * p * (cparams.tau_h - FT(0.5)))
     zeta_base = cparams.zeta_0_visc
+    eta_base = HasMHD ? lat_m.cs2 * (cparams.tau_g - FT(0.5)) : zero(FT)
 
-    mu_eff = mu_base
-    zeta_eff = zeta_base
-    kappa_eff = kappa_base
-    tau_f_eff = clamp(FT(0.5) + mu_eff / p, tau_min, tau_max)
-    tau_h_eff = clamp(FT(0.5) + kappa_eff / (cparams.cp * p), tau_min, tau_max)
-    sigma_eff = cparams.sigma_hrr
-    return tau_f_eff, tau_h_eff, mu_eff, zeta_eff, kappa_eff, sigma_eff
+    if HasSensor
+        s_shock, s_disc, zeta_art, mu_art, kappa_art, eta_art = evaluate_shock_sensor(
+            rho_arr, p_arr, B_arr, B0_arr, grad_u, rho, p, B_tot, I, cparams,
+        )
+        mu_eff = mu_base + mu_art
+        zeta_eff = zeta_base + zeta_art
+        kappa_eff = kappa_base + kappa_art
+        eta_eff = eta_base + eta_art
+        tau_f_eff = clamp(FT(0.5) + (mu_eff + FT(0.75) * zeta_eff) / p, tau_min, tau_max)
+        tau_h_eff = clamp(FT(0.5) + kappa_eff / (cparams.cp * p), tau_min, tau_max)
+        tau_g_eff = HasMHD ? clamp(FT(0.5) + eta_eff * lat_m.inv_cs2, tau_min, tau_max) : cparams.tau_g
+        sigma_f = cparams.sigma_hrr * (one(FT) - s_shock)
+        sigma_h = one(FT) - s_shock
+        return s_shock, tau_f_eff, tau_h_eff, tau_g_eff, mu_eff, zeta_eff, kappa_eff, eta_eff, sigma_f, sigma_h
+    else
+        tau_f_eff = clamp(FT(0.5) + (mu_base + FT(0.75) * zeta_base) / p, tau_min, tau_max)
+        tau_h_eff = clamp(FT(0.5) + kappa_base / (cparams.cp * p), tau_min, tau_max)
+        tau_g_eff = cparams.tau_g
+        return zero(FT), tau_f_eff, tau_h_eff, tau_g_eff, mu_base, zeta_base, kappa_base, eta_base, cparams.sigma_hrr, one(FT)
+    end
 end
 
 @inline function _cell_collide_hydro_energy!(
@@ -280,14 +303,16 @@ end
         T_arr,
         B_arr,
         B0_arr,
+        sensor_arr,
         I::CartesianIndex{D},
         lat::VelocitySet{D, Q, FT},
-        cparams::CompressibleParams{D, C, FT, HasMHD, SplitB0},
-        coll::AbstractCollisionModel{FT},
+        lat_m::VelocitySet{D, Qm, FT},
+        cparams::CompressibleParams{D, C, FT, HasMHD, SplitB0, HasGLM, HasSensor},
+        ::AbstractCollisionModel{FT},
         forcing::AbstractForcing,
         les::AbstractTurbulenceModel,
         vc::Val{C},
-    ) where {D, Q, C, FT, HasMHD, SplitB0}
+    ) where {D, Q, Qm, C, FT, HasMHD, SplitB0, HasGLM, HasSensor}
     f_loc = _read_pop(f_dst, I, Val(Q), FT)
     h_loc = _read_pop(h_dst, I, Val(Q), FT)
     rho = _read_scalar(rho_arr, I)
@@ -304,24 +329,35 @@ end
     grad_T = _fd_grad_scalar(T_arr, I, Val(D), FT)
     grad_B = HasMHD ? _fd_grad_u(B_arr, I, vc, FT) : zero(SMatrix{D, C, FT, D * C})
 
-    tau_f_eff, tau_h_eff, mu_eff, zeta_eff, kappa_eff, sigma_eff =
-        _effective_transport_hydro_energy(cparams, rho, p, grad_u, les)
+    s_shock, tau_f_eff, tau_h_eff, _tau_g_eff, mu_eff, zeta_eff, kappa_eff, eta_eff, sigma_f, sigma_h =
+        _effective_transport_hydro_energy(
+        rho_arr, p_arr, B_arr, B0_arr, I, cparams, lat_m, rho, p, B_tot, grad_u, les,
+    )
+    if HasSensor
+        _write_scalar!(sensor_arr, I, s_shock)
+    end
+
     F_vec = eval_body_force(forcing, vc, FT)
-    Phi_corr = zero(SMatrix{D, D, FT, D * D})
+    Phi_corr = if cparams.cubic_corr
+        compute_cubic_defect_tensor(
+            rho_arr, u_arr, p_arr, grad_u, p, I, lat.cs2, cparams.gamma, cparams.U0_ft, Val(D),
+        )
+    else
+        zero(SMatrix{D, D, FT, D * D})
+    end
 
     f_star = collide_compressible_cell(
         lat, f_loc, rho, u_tilde, p, B_evol, B0_vec, cparams.inv_mu0,
-        F_vec, forcing, grad_u, Phi_corr, tau_f_eff, mu_eff, zeta_eff, sigma_eff,
+        F_vec, forcing, grad_u, Phi_corr, tau_f_eff, mu_eff, zeta_eff, sigma_f,
         Val(HasMHD), Val(SplitB0),
     )
     _write_pop!(f_dst, I, f_star)
 
-    eta_eff = zero(FT)
     h_star = collide_energy(
         lat, h_loc, E_tot_tilde, rho, u_tilde, p, B_tot,
         grad_u, grad_T, grad_B, F_vec, forcing,
         cparams.inv_mu0, cparams.gamma, cparams.cp,
-        tau_h_eff, mu_eff, zeta_eff, kappa_eff, eta_eff, one(FT),
+        tau_h_eff, mu_eff, zeta_eff, kappa_eff, eta_eff, sigma_h,
         Val(HasMHD),
     )
     _write_pop!(h_dst, I, h_star)
@@ -340,10 +376,10 @@ end
         I::CartesianIndex{D},
         lat_t::VelocitySet{D, Qt, FT},
         lat_m::VelocitySet{D, Qm, FT},
-        cparams::CompressibleParams{D, C, FT, HasMHD, SplitB0},
+        cparams::CompressibleParams{D, C, FT, HasMHD, SplitB0, HasGLM, HasSensor},
         forcing::AbstractForcing,
         vc::Val{C},
-    ) where {D, Qt, Qm, C, FT, HasMHD, SplitB0}
+    ) where {D, Qt, Qm, C, FT, HasMHD, SplitB0, HasGLM, HasSensor}
     rho = _read_scalar(rho_arr, I)
     p = _read_scalar(p_arr, I)
     u_lab = _read_vec(u_arr, I, vc, FT)
@@ -352,11 +388,23 @@ end
     B0_vec = (HasMHD && SplitB0) ? _read_vec(B0_arr, I, vc, FT) : zero(SVector{C, FT})
     B_tot = B_evol + B0_vec
     F_vec = eval_body_force(forcing, vc, FT)
+    grad_u = (C > D || HasSensor) ? _fd_grad_u(u_arr, I, vc, FT) : zero(SMatrix{D, C, FT, D * C})
+
+    mu_base = cparams.constant_transport ? cparams.mu_0_visc : p * (cparams.tau_f - FT(0.5))
+    eta_base = HasMHD ? lat_m.cs2 * (cparams.tau_g - FT(0.5)) : zero(FT)
+
+    sigma_phi, mu_eff, tau_g_eff = if HasSensor
+        _s_sh, s_disc, _zeta_a, mu_art, _kap_a, eta_art = evaluate_shock_sensor(
+            rho_arr, p_arr, B_arr, B0_arr, grad_u, rho, p, B_tot, I, cparams,
+        )
+        t_g = HasMHD ? clamp(FT(0.5) + (eta_base + eta_art) * lat_m.inv_cs2, FT(0.500001), cparams.tau_max) : cparams.tau_g
+        (one(FT) - s_disc, mu_base + mu_art, t_g)
+    else
+        (one(FT), mu_base, cparams.tau_g)
+    end
 
     if C > D
-        grad_u = _fd_grad_u(u_arr, I, vc, FT)
         grad_rho = _fd_grad_scalar(rho_arr, I, Val(D), FT)
-        mu_eff = cparams.constant_transport ? cparams.mu_0_visc : p * (cparams.tau_f - FT(0.5))
 
         if C - D >= 1 && phi1_dst !== nothing
             phi1_loc = _read_pop(phi1_dst, I, Val(Qt), FT)
@@ -368,7 +416,7 @@ end
             )
             @inbounds phi1_star = collide_compressible_transverse(
                 lat_t, phi1_loc, rho, u_tilde[a1], u_tilde, flux1, grad_ua1, grad_rho,
-                F_vec[a1], F_vec, forcing, mu_eff, cparams.tau_max, one(FT),
+                F_vec[a1], F_vec, forcing, mu_eff, cparams.tau_max, sigma_phi,
             )
             _write_pop!(phi1_dst, I, phi1_star)
         end
@@ -383,7 +431,7 @@ end
             )
             @inbounds phi2_star = collide_compressible_transverse(
                 lat_t, phi2_loc, rho, u_tilde[a2], u_tilde, flux2, grad_ua2, grad_rho,
-                F_vec[a2], F_vec, forcing, mu_eff, cparams.tau_max, one(FT),
+                F_vec[a2], F_vec, forcing, mu_eff, cparams.tau_max, sigma_phi,
             )
             _write_pop!(phi2_dst, I, phi2_star)
         end
@@ -391,7 +439,7 @@ end
 
     if HasMHD && g_dst !== nothing
         g_loc = _read_mag(g_dst, I, Val(Qm), vc, FT)
-        g_star = collide_magnetic(cparams.tau_g, lat_m, g_loc, u_tilde, B_evol, B_tot)
+        g_star = collide_magnetic(tau_g_eff, lat_m, g_loc, u_tilde, B_evol, B_tot)
         _write_mag!(g_dst, I, g_star)
     end
     return nothing
@@ -409,6 +457,7 @@ end
         T_arr,
         B_arr,
         B0_arr,
+        sensor_arr,
         I::CartesianIndex{D},
         lat::VelocitySet{D, Q, FT},
         lat_t::VelocitySet{D, Qt, FT},
@@ -420,8 +469,8 @@ end
         vc::Val{C},
     ) where {D, Q, Qt, Qm, C, FT, HasMHD, SplitB0}
     _cell_collide_hydro_energy!(
-        f_dst, h_dst, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr,
-        I, lat, cparams, coll, forcing, les, vc,
+        f_dst, h_dst, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, sensor_arr,
+        I, lat, lat_m, cparams, coll, forcing, les, vc,
     )
     if HasMHD || C > D
         _cell_collide_transverse_mag!(
@@ -594,6 +643,7 @@ function compressible_collide_cpu!(
         T_arr::Array{FT},
         B_arr::Array{FT},
         B0_arr::Array{FT},
+        sensor_arr::Array{FT},
         grid::UniformGrid{1, FT},
         lat::VelocitySet{1, Q, FT},
         lat_t::VelocitySet{1, Qt, FT},
@@ -607,8 +657,8 @@ function compressible_collide_cpu!(
     xr = interior_range(grid, 1)
     @_cpu_batch for ix in xr
         _cell_collide_hydro_energy!(
-            f_dst, h_dst, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr,
-            CartesianIndex(ix), lat, cparams, coll, forcing, les, vc,
+            f_dst, h_dst, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, sensor_arr,
+            CartesianIndex(ix), lat, lat_m, cparams, coll, forcing, les, vc,
         )
     end
     if HasMHD || C > 1
@@ -634,6 +684,7 @@ function compressible_collide_cpu!(
         T_arr::Array{FT},
         B_arr::Array{FT},
         B0_arr::Array{FT},
+        sensor_arr::Array{FT},
         grid::UniformGrid{2, FT},
         lat::VelocitySet{2, Q, FT},
         lat_t::VelocitySet{2, Qt, FT},
@@ -649,8 +700,8 @@ function compressible_collide_cpu!(
     @_cpu_batch for iy in yr
         for ix in xr
             _cell_collide_hydro_energy!(
-                f_dst, h_dst, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr,
-                CartesianIndex(ix, iy), lat, cparams, coll, forcing, les, vc,
+                f_dst, h_dst, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, sensor_arr,
+                CartesianIndex(ix, iy), lat, lat_m, cparams, coll, forcing, les, vc,
             )
         end
     end
@@ -679,6 +730,7 @@ function compressible_collide_cpu!(
         T_arr::Array{FT},
         B_arr::Array{FT},
         B0_arr::Array{FT},
+        sensor_arr::Array{FT},
         grid::UniformGrid{3, FT},
         lat::VelocitySet{3, Q, FT},
         lat_t::VelocitySet{3, Qt, FT},
@@ -698,8 +750,8 @@ function compressible_collide_cpu!(
         iz = h + fld1(lin_yz, Ny)
         for ix in xr
             _cell_collide_hydro_energy!(
-                f_dst, h_dst, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr,
-                CartesianIndex(ix, iy, iz), lat, cparams, coll, forcing, les, vc,
+                f_dst, h_dst, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, sensor_arr,
+                CartesianIndex(ix, iy, iz), lat, lat_m, cparams, coll, forcing, les, vc,
             )
         end
     end
@@ -773,6 +825,7 @@ end
         @Const(T_arr),
         @Const(B_arr),
         @Const(B0_arr),
+        sensor_arr,
         halo::Int,
         lat::VelocitySet{D, Q, FT},
         lat_t::VelocitySet{D, Qt, FT},
@@ -787,7 +840,7 @@ end
     I = _offset_ci(I_int, halo)
     _cell_collide_all!(
         f_dst, phi1_dst, phi2_dst, h_dst, g_dst,
-        rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr,
+        rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, sensor_arr,
         I, lat, lat_t, lat_m, cparams, coll, forcing, les, vc,
     )
 end
@@ -843,6 +896,7 @@ function compressible_collide_ka!(
         T_arr,
         B_arr,
         B0_arr,
+        sensor_arr,
         grid::UniformGrid{D, FT},
         lat::VelocitySet{D, Q, FT},
         lat_t::VelocitySet{D, Qt, FT},
@@ -856,7 +910,7 @@ function compressible_collide_ka!(
     k = _compressible_collide_kernel!(backend)
     k(
         f_dst, phi1_dst, phi2_dst, h_dst, g_dst,
-        rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr,
+        rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, sensor_arr,
         grid.halo, lat, lat_t, lat_m, cparams, coll, forcing, les, vc; ndrange = grid.N,
     )
     synchronize(backend)

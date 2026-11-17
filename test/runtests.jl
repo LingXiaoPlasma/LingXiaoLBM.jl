@@ -51,6 +51,10 @@ using LBM
         include("test_thermal_couette.jl")
     end
 
+    @testset "1D1C Sod Shock Tube" begin
+        include("test_sod_shock_tube.jl")
+    end
+
     @testset "Reference Fingerprints" begin
         include("reference_fingerprints.jl")
     end

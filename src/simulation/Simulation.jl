@@ -196,11 +196,11 @@ function Simulation(
         tau_psi::Real = 0.8,
         rho_floor::Real = 1.0e-8,
         p_floor::Real = 1.0e-8,
-        chi_th::Real = 0.02,
-        chi_sat::Real = 0.25,
-        c_art_bulk::Real = 0.5,
-        c_art_shear::Real = 0.15,
-        c_art_kappa::Real = 0.2,
+        chi_th::Real = 0.01,
+        chi_sat::Real = 0.12,
+        c_art_bulk::Real = 0.8,
+        c_art_shear::Real = 0.25,
+        c_art_kappa::Real = 0.3,
         c_art_eta::Real = 0.2,
         tau_max::Real = 5.0,
         U0::Union{Nothing, Tuple{Vararg{Integer}}, SVector{<:Any, <:Integer}, AbstractVector{<:Integer}} = nothing,
@@ -702,12 +702,14 @@ function _step_compressible!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
             compressible_collide_cpu!(
                 f_dst, phi1_dst, phi2_dst, h_dst, g_dst,
                 fields.rho, fields.u, fields.p, fields.T, fields.B, fields.B0,
+                fields.shock_sensor,
                 grid, lat, lat_t, lat_m, cparams, sim.collision, sim.forcing, sim.les, vc,
             )
         else
             compressible_collide_ka!(
                 sim.backend, f_dst, phi1_dst, phi2_dst, h_dst, g_dst,
                 fields.rho, fields.u, fields.p, fields.T, fields.B, fields.B0,
+                fields.shock_sensor,
                 grid, lat, lat_t, lat_m, cparams, sim.collision, sim.forcing, sim.les, vc,
             )
         end
