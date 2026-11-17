@@ -55,6 +55,10 @@ using LBM
         include("test_sod_shock_tube.jl")
     end
 
+    @testset "1D2C & 1D3C Brio-Wu MHD Shock Tube" begin
+        include("test_brio_wu.jl")
+    end
+
     @testset "Reference Fingerprints" begin
         include("reference_fingerprints.jl")
     end

@@ -285,12 +285,12 @@ end
         tau_g_eff = HasMHD ? clamp(FT(0.5) + eta_eff * lat_m.inv_cs2, tau_min, tau_max) : cparams.tau_g
         sigma_f = cparams.sigma_hrr * (one(FT) - s_shock)
         sigma_h = one(FT) - s_shock
-        return s_shock, tau_f_eff, tau_h_eff, tau_g_eff, mu_eff, zeta_eff, kappa_eff, eta_eff, sigma_f, sigma_h
+        return s_shock, s_disc, tau_f_eff, tau_h_eff, tau_g_eff, mu_eff, zeta_eff, kappa_eff, eta_eff, sigma_f, sigma_h
     else
         tau_f_eff = clamp(FT(0.5) + (mu_base + FT(0.75) * zeta_base) / p, tau_min, tau_max)
         tau_h_eff = clamp(FT(0.5) + kappa_base / (cparams.cp * p), tau_min, tau_max)
         tau_g_eff = cparams.tau_g
-        return zero(FT), tau_f_eff, tau_h_eff, tau_g_eff, mu_base, zeta_base, kappa_base, eta_base, cparams.sigma_hrr, one(FT)
+        return zero(FT), zero(FT), tau_f_eff, tau_h_eff, tau_g_eff, mu_base, zeta_base, kappa_base, eta_base, cparams.sigma_hrr, one(FT)
     end
 end
 
@@ -329,7 +329,7 @@ end
     grad_T = _fd_grad_scalar(T_arr, I, Val(D), FT)
     grad_B = HasMHD ? _fd_grad_u(B_arr, I, vc, FT) : zero(SMatrix{D, C, FT, D * C})
 
-    s_shock, tau_f_eff, tau_h_eff, _tau_g_eff, mu_eff, zeta_eff, kappa_eff, eta_eff, sigma_f, sigma_h =
+    s_shock, s_disc, tau_f_eff, tau_h_eff, _tau_g_eff, mu_eff, zeta_eff, kappa_eff, eta_eff, sigma_f, sigma_h =
         _effective_transport_hydro_energy(
         rho_arr, p_arr, B_arr, B0_arr, I, cparams, lat_m, rho, p, B_tot, grad_u, les,
     )
@@ -339,8 +339,14 @@ end
 
     F_vec = eval_body_force(forcing, vc, FT)
     Phi_corr = if cparams.cubic_corr
-        compute_cubic_defect_tensor(
+        phi_raw = compute_cubic_defect_tensor(
             rho_arr, u_arr, p_arr, grad_u, p, I, lat.cs2, cparams.gamma, cparams.U0_ft, Val(D),
+        )
+        phi_gated = HasSensor ? (one(FT) - s_disc) * phi_raw : phi_raw
+        # Bound (tau_f_eff - 0.5) * |Phi_corr| <= O(0.05 * p) to preserve positivity at low T_lat
+        phi_lim = FT(0.05) * p / max(tau_f_eff - FT(0.5), FT(0.1))
+        SMatrix{D, D, FT, D * D}(
+            ntuple(idx -> clamp(@inbounds(phi_gated[idx]), -phi_lim, phi_lim), Val(D * D)),
         )
     else
         zero(SMatrix{D, D, FT, D * D})
@@ -398,7 +404,7 @@ end
             rho_arr, p_arr, B_arr, B0_arr, grad_u, rho, p, B_tot, I, cparams,
         )
         t_g = HasMHD ? clamp(FT(0.5) + (eta_base + eta_art) * lat_m.inv_cs2, FT(0.500001), cparams.tau_max) : cparams.tau_g
-        (one(FT) - s_disc, mu_base + mu_art, t_g)
+        (one(FT) - _s_sh, mu_base + mu_art, t_g)
     else
         (one(FT), mu_base, cparams.tau_g)
     end

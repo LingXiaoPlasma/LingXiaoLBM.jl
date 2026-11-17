@@ -50,13 +50,30 @@ end
     return abs(r_p - FT(2) * rho_c + r_m) / (r_p + FT(2) * rho_c + r_m + FT(1.0e-12))
 end
 
-@inline function _mag_jump_entry(
-        B_arr, I::CartesianIndex{D}, α::Int, c::Int, ::Type{FT}
-    ) where {D, FT}
-    b_0 = _read_vc_ci(B_arr, I, c)
-    b_p = _read_vc_ci(B_arr, _shift_axis_ci(I, α, 1), c)
-    b_m = _read_vc_ci(B_arr, _shift_axis_ci(I, α, -1), c)
-    return abs(b_p - FT(2) * b_0 + b_m) / (abs(b_p) + FT(2) * abs(b_0) + abs(b_m) + FT(1.0e-6))
+@inline function _mag_jump_axis(
+        B_arr, I::CartesianIndex{D}, α::Int, ::Val{C}, ::Type{FT}
+    ) where {D, C, FT}
+    Ip = _shift_axis_ci(I, α, 1)
+    Im = _shift_axis_ci(I, α, -1)
+    d2_sq = zero(FT)
+    n0_sq = zero(FT)
+    np_sq = zero(FT)
+    nm_sq = zero(FT)
+    # Check transverse components (c != α): by ∇⋅B = 0, current sheets jump across B_⊥,
+    # making χ_B rotationally invariant in B_⊥ without dilution by normal B_α.
+    @inbounds for c in 1:C
+        if c != α
+            b0 = _read_vc_ci(B_arr, I, c)
+            bp = _read_vc_ci(B_arr, Ip, c)
+            bm = _read_vc_ci(B_arr, Im, c)
+            d2 = bp - FT(2) * b0 + bm
+            d2_sq += d2 * d2
+            n0_sq += b0 * b0
+            np_sq += bp * bp
+            nm_sq += bm * bm
+        end
+    end
+    return sqrt(d2_sq) / (sqrt(np_sq) + FT(2) * sqrt(n0_sq) + sqrt(nm_sq) + FT(1.0e-6))
 end
 
 @inline _curl_u_sq(::SMatrix{1, C, FT}) where {C, FT} = zero(FT)
@@ -111,13 +128,7 @@ a compressive Ducros switch, returning discontinuity weights and artificial tran
         ntuple(α -> _density_jump_axis(rho_arr, rho_c, I, α), Val(D)),
     )
     chi_B = if HasMHD
-        maximum(
-            ntuple(Val(D * C)) do idx
-                α = mod1(idx, D)
-                c = fld1(idx, D)
-                _mag_jump_entry(B_arr, I, α, c, FT)
-            end,
-        )
+        maximum(ntuple(α -> _mag_jump_axis(B_arr, I, α, vc, FT), Val(D)))
     else
         zero(FT)
     end
