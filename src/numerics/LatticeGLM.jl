@@ -68,8 +68,7 @@ end
     else
         flux_psi = zero(FT)
         @inbounds for β in 1:D
-            term = @_fma(ch2, B_evol[β], -U0_ft[β] * psi_damped)
-            flux_psi = @_fma(FT(lat_m.c[β, k]), term, flux_psi)
+            flux_psi = @_fma(FT(lat_m.c[β, k]), ch2 * B_evol[β], flux_psi)
         end
         return w_k * @_fma(inv_cs2, flux_psi, psi_damped)
     end

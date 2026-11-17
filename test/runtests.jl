@@ -63,6 +63,10 @@ using LBM
         include("test_orszag_tang.jl")
     end
 
+    @testset "Galilean Shift Ma = 2.5 Supersonic" begin
+        include("test_galilean_supersonic.jl")
+    end
+
     @testset "Reference Fingerprints" begin
         include("reference_fingerprints.jl")
     end

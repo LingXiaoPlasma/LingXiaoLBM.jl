@@ -95,6 +95,85 @@ function main()
         JET.@test_opt target_modules = (LBM,) _run_step(sim_h)
     end
 
+    # Phase 2 Compressible Hydro + ThermalWallBoundary + Shock Sensor
+    bcs_comp_th = DomainBoundaries(
+        2;
+        faces = (
+            PeriodicBoundary(),
+            PeriodicBoundary(),
+            ThermalWallBoundary(:isothermal, 1.0; dim = 2, u_wall = (0.0, 0.0)),
+            ThermalWallBoundary(:isothermal, 1.4; dim = 2, u_wall = (0.05, 0.0)),
+        ),
+    )
+    sim_comp_th = Simulation(
+        ;
+        dim = 2,
+        n_comp = 2,
+        N = (6, 8),
+        bounds = ((0.0, 0.75), (0.0, 1.0)),
+        collision = HRRCollision(; tau = 0.65),
+        bcs = bcs_comp_th,
+        compressible = true,
+        gamma = 1.4,
+        cubic_defect = true,
+        shock_sensor = true,
+    )
+    init_fields!(sim_comp_th; rho = 1.0, u = (0.02, 0.0), T = 1.0)
+    JET.@test_opt target_modules = (LBM,) _run_step(sim_comp_th)
+
+    # Phase 2 Compressible MHD + Lattice-GLM (1D3C, 2D2C, 3D3C)
+    for (dim, nc, N) in ((1, 3, 8), (2, 2, (8, 8)), (3, 3, (6, 6, 6)))
+        sim_cmhd_glm = Simulation(
+            ;
+            dim = dim,
+            n_comp = nc,
+            N = N,
+            collision = HRRCollision(; tau = 0.6),
+            mhd = true,
+            tau_g = 0.6,
+            compressible = true,
+            gamma = 5 / 3,
+            cubic_defect = true,
+            shock_sensor = true,
+            glm = true,
+        )
+        init_fields!(
+            sim_cmhd_glm;
+            rho = 1.0,
+            u = ntuple(_ -> 0.02, nc),
+            p = 0.1,
+            B = ntuple(a -> a == 1 ? 0.05 : 0.02, nc),
+        )
+        JET.@test_opt target_modules = (LBM,) _run_step(sim_cmhd_glm)
+    end
+
+    # Phase 2 Compressible Galilean Shift U0 = (1, 0) + Open/FreeSlip BCs
+    bcs_u0 = DomainBoundaries(
+        2;
+        faces = (
+            SupersonicInflowBoundary(1.0, (0.95, 0.0), 0.38^2 / 1.4; dim = 2),
+            ExtrapolationOutflowBoundary(),
+            FreeSlipBoundary(),
+            FreeSlipBoundary(),
+        ),
+    )
+    sim_u0 = Simulation(
+        ;
+        dim = 2,
+        n_comp = 2,
+        N = (10, 6),
+        bounds = ((0.0, 5.0 / 3.0), (0.0, 1.0)),
+        collision = HRRCollision(; tau = 0.55),
+        bcs = bcs_u0,
+        compressible = true,
+        gamma = 1.4,
+        cubic_defect = true,
+        shock_sensor = true,
+        U0 = (1, 0),
+    )
+    init_fields!(sim_u0; rho = 1.0, u = (0.95, 0.0), p = 0.38^2 / 1.4)
+    JET.@test_opt target_modules = (LBM,) _run_step(sim_u0)
+
     println("All JET.@test_opt checks passed!")
     return length(reports)
 end

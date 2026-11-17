@@ -4,7 +4,12 @@ using KernelAbstractions: CPU, synchronize
 using StaticArrays: SMatrix, SVector
 using TimerOutputs: TimerOutput, reset_timer!, print_timer
 using ..Boundaries:
+    BounceBackBoundary,
+    ConductingWallBoundary,
     DomainBoundaries,
+    FreeSlipBoundary,
+    InsulatingWallBoundary,
+    ThermalWallBoundary,
     apply_compressible_macro_bcs!,
     apply_compressible_population_bcs!,
     apply_energy_bcs!,
@@ -234,6 +239,28 @@ function Simulation(
     coll = collision === nothing ? HRRCollision(; tau = 0.8, FT = FT) : collision
     bcs_raw = bcs === nothing ? DomainBoundaries(D) : bcs
     bcs_resolved = materialize_bcs(bcs_raw, grid, Val(C), backend)
+    if compressible
+        for d in 1:D
+            if U0_vec[d] != 0
+                f_lo = bcs_resolved.faces[2 * d - 1]
+                f_hi = bcs_resolved.faces[2 * d]
+                wall_u = Union{
+                    BounceBackBoundary,
+                    ConductingWallBoundary,
+                    FreeSlipBoundary,
+                    InsulatingWallBoundary,
+                    ThermalWallBoundary,
+                }
+                if f_lo isa wall_u || f_hi isa wall_u
+                    throw(
+                        ArgumentError(
+                            "Nonzero Galilean shift U0[$d]=$(U0_vec[d]) cannot cross a solid/free-slip wall on axis $d; align U0 parallel to walls or use open/periodic faces.",
+                        ),
+                    )
+                end
+            end
+        end
+    end
 
     tau_f_val = FT(collision_tau(coll))
     tau_g_val = tau_g === nothing ? (units === nothing ? tau_f_val : FT(units.tau_g)) : FT(tau_g)
@@ -611,13 +638,17 @@ function init_fields!(
     if C - D >= 1 && phi1_src !== nothing
         apply_transverse_bcs!(
             phi1_src, fields.rho, fields.u, fields.B, fields.B0, inv_mu0, grid, lat_t, sim.bcs,
-            D + 1, Val(C), Val(HasMHD), Val(SplitB0), sim.backend; use_ka = sim.use_ka_on_cpu,
+            D + 1, Val(C), Val(HasMHD), Val(SplitB0), sim.backend;
+            use_ka = sim.use_ka_on_cpu,
+            u_shift = is_comp ? cparams.U0_ft : zero(SVector{C, FT}),
         )
     end
     if C - D >= 2 && phi2_src !== nothing
         apply_transverse_bcs!(
             phi2_src, fields.rho, fields.u, fields.B, fields.B0, inv_mu0, grid, lat_t, sim.bcs,
-            D + 2, Val(C), Val(HasMHD), Val(SplitB0), sim.backend; use_ka = sim.use_ka_on_cpu,
+            D + 2, Val(C), Val(HasMHD), Val(SplitB0), sim.backend;
+            use_ka = sim.use_ka_on_cpu,
+            u_shift = is_comp ? cparams.U0_ft : zero(SVector{C, FT}),
         )
     end
     if is_comp && h_src !== nothing
@@ -685,13 +716,15 @@ function _step_compressible!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
         if C - D >= 1 && phi1_src !== nothing
             apply_transverse_bcs!(
                 phi1_src, fields.rho, fields.u, fields.B, fields.B0, inv_mu0, grid, lat_t,
-                sim.bcs, D + 1, vc, vmhd, vsplit, sim.backend; use_ka = sim.use_ka_on_cpu,
+                sim.bcs, D + 1, vc, vmhd, vsplit, sim.backend;
+                use_ka = sim.use_ka_on_cpu, u_shift = cparams.U0_ft,
             )
         end
         if C - D >= 2 && phi2_src !== nothing
             apply_transverse_bcs!(
                 phi2_src, fields.rho, fields.u, fields.B, fields.B0, inv_mu0, grid, lat_t,
-                sim.bcs, D + 2, vc, vmhd, vsplit, sim.backend; use_ka = sim.use_ka_on_cpu,
+                sim.bcs, D + 2, vc, vmhd, vsplit, sim.backend;
+                use_ka = sim.use_ka_on_cpu, u_shift = cparams.U0_ft,
             )
         end
         apply_energy_bcs!(

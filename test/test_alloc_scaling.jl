@@ -246,5 +246,33 @@ end
                 @test _measure_step_alloc(sim_glm) == 0
             end
         end
+
+        @testset "Compressible Galilean Shift U0=(1,0) 0 B" begin
+            bcs_u0 = DomainBoundaries(
+                2;
+                faces = (
+                    SupersonicInflowBoundary(1.0, (0.95, 0.0), 0.1444 / 1.4; dim = 2),
+                    ExtrapolationOutflowBoundary(),
+                    FreeSlipBoundary(),
+                    FreeSlipBoundary(),
+                ),
+            )
+            sim_u0 = Simulation(
+                CPU();
+                dim = 2,
+                n_comp = 2,
+                N = (12, 8),
+                bounds = ((0.0, 1.5), (0.0, 1.0)),
+                collision = HRRCollision(; tau = 0.55),
+                bcs = bcs_u0,
+                compressible = true,
+                gamma = 1.4,
+                cubic_defect = true,
+                shock_sensor = true,
+                U0 = (1, 0),
+            )
+            init_fields!(sim_u0; rho = 1.0, u = (0.95, 0.0), p = 0.1444 / 1.4)
+            @test _measure_step_alloc(sim_u0) == 0
+        end
     end
 end
