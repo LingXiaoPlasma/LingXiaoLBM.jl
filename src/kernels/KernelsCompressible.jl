@@ -26,6 +26,7 @@ using ..KernelsHydroCPU:
 using ..KernelsMHDCPU:
     _read_mag,
     _write_mag!
+using ..LatticeGLM: collide_magnetic_glm, extract_magnetic_glm_moment
 using ..Lattices: VelocitySet
 using ..Moments:
     extract_compressible_hydro_moments,
@@ -108,15 +109,25 @@ end
         g_dst,
         g_src,
         B_arr,
+        psi_arr,
         I::CartesianIndex{D},
         lat_m::VelocitySet{D, Qm, FT},
         cparams::CompressibleParams{D, C, FT, HasMHD, SplitB0, HasGLM},
         vc::Val{C},
     ) where {D, Qm, C, FT, HasMHD, SplitB0, HasGLM}
-    g_loc = _pull_mag_shifted(g_src, lat_m, I, vc, cparams.U0)
-    _write_mag!(g_dst, I, g_loc)
-    B_evol = extract_magnetic_moment(g_loc)
-    _write_vec!(B_arr, I, B_evol)
+    if HasGLM
+        d_half = sqrt(cparams.glm_damping)
+        g_loc = _pull_mag_shifted(g_src, lat_m, I, Val(C + 1), cparams.U0)
+        _write_mag!(g_dst, I, g_loc)
+        B_evol, psi = extract_magnetic_glm_moment(g_loc, d_half, vc)
+        _write_vec!(B_arr, I, B_evol)
+        _write_scalar!(psi_arr, I, psi)
+    else
+        g_loc = _pull_mag_shifted(g_src, lat_m, I, vc, cparams.U0)
+        _write_mag!(g_dst, I, g_loc)
+        B_evol = extract_magnetic_moment(g_loc)
+        _write_vec!(B_arr, I, B_evol)
+    end
     return nothing
 end
 
@@ -226,6 +237,7 @@ end
         E_arr,
         B_arr,
         B0_arr,
+        psi_arr,
         floor_hits,
         I::CartesianIndex{D},
         lat::VelocitySet{D, Q, FT},
@@ -236,7 +248,7 @@ end
         vc::Val{C},
     ) where {D, Q, Qt, Qm, C, FT, HasMHD, SplitB0}
     if HasMHD && g_dst !== nothing && g_src !== nothing
-        _cell_pull_mag_only!(g_dst, g_src, B_arr, I, lat_m, cparams, vc)
+        _cell_pull_mag_only!(g_dst, g_src, B_arr, psi_arr, I, lat_m, cparams, vc)
     end
     _cell_pull_moments_hydro_energy!(
         f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, h_dst, h_src,
@@ -379,6 +391,7 @@ end
         p_arr,
         B_arr,
         B0_arr,
+        psi_arr,
         I::CartesianIndex{D},
         lat_t::VelocitySet{D, Qt, FT},
         lat_m::VelocitySet{D, Qm, FT},
@@ -444,9 +457,21 @@ end
     end
 
     if HasMHD && g_dst !== nothing
-        g_loc = _read_mag(g_dst, I, Val(Qm), vc, FT)
-        g_star = collide_magnetic(tau_g_eff, lat_m, g_loc, u_tilde, B_evol, B_tot)
-        _write_mag!(g_dst, I, g_star)
+        if HasGLM
+            d_half = sqrt(cparams.glm_damping)
+            psi = _read_scalar(psi_arr, I)
+            g_loc = _read_mag(g_dst, I, Val(Qm), Val(C + 1), FT)
+            tau_psi_eff = cparams.tau_psi > zero(FT) ? cparams.tau_psi : tau_g_eff
+            g_star = collide_magnetic_glm(
+                tau_g_eff, tau_psi_eff, d_half, cparams.glm_ch2,
+                lat_m, g_loc, u_tilde, B_evol, B_tot, psi, cparams.U0_ft, vc,
+            )
+            _write_mag!(g_dst, I, g_star)
+        else
+            g_loc = _read_mag(g_dst, I, Val(Qm), vc, FT)
+            g_star = collide_magnetic(tau_g_eff, lat_m, g_loc, u_tilde, B_evol, B_tot)
+            _write_mag!(g_dst, I, g_star)
+        end
     end
     return nothing
 end
@@ -463,6 +488,7 @@ end
         T_arr,
         B_arr,
         B0_arr,
+        psi_arr,
         sensor_arr,
         I::CartesianIndex{D},
         lat::VelocitySet{D, Q, FT},
@@ -480,7 +506,7 @@ end
     )
     if HasMHD || C > D
         _cell_collide_transverse_mag!(
-            phi1_dst, phi2_dst, g_dst, rho_arr, u_arr, p_arr, B_arr, B0_arr,
+            phi1_dst, phi2_dst, g_dst, rho_arr, u_arr, p_arr, B_arr, B0_arr, psi_arr,
             I, lat_t, lat_m, cparams, forcing, vc,
         )
     end
@@ -508,6 +534,7 @@ function compressible_pull_moments_cpu!(
         E_arr::Array{FT},
         B_arr::Array{FT},
         B0_arr::Array{FT},
+        psi_arr::Array{FT},
         floor_hits::Vector{Int},
         grid::UniformGrid{1, FT},
         lat::VelocitySet{1, Q, FT},
@@ -520,7 +547,7 @@ function compressible_pull_moments_cpu!(
     xr = interior_range(grid, 1)
     if HasMHD && g_dst !== nothing && g_src !== nothing
         @_cpu_batch for ix in xr
-            _cell_pull_mag_only!(g_dst, g_src, B_arr, CartesianIndex(ix), lat_m, cparams, vc)
+            _cell_pull_mag_only!(g_dst, g_src, B_arr, psi_arr, CartesianIndex(ix), lat_m, cparams, vc)
         end
     end
     @_cpu_batch for ix in xr
@@ -551,6 +578,7 @@ function compressible_pull_moments_cpu!(
         E_arr::Array{FT},
         B_arr::Array{FT},
         B0_arr::Array{FT},
+        psi_arr::Array{FT},
         floor_hits::Vector{Int},
         grid::UniformGrid{2, FT},
         lat::VelocitySet{2, Q, FT},
@@ -565,7 +593,9 @@ function compressible_pull_moments_cpu!(
     if HasMHD && g_dst !== nothing && g_src !== nothing
         @_cpu_batch for iy in yr
             for ix in xr
-                _cell_pull_mag_only!(g_dst, g_src, B_arr, CartesianIndex(ix, iy), lat_m, cparams, vc)
+                _cell_pull_mag_only!(
+                    g_dst, g_src, B_arr, psi_arr, CartesianIndex(ix, iy), lat_m, cparams, vc,
+                )
             end
         end
     end
@@ -599,6 +629,7 @@ function compressible_pull_moments_cpu!(
         E_arr::Array{FT},
         B_arr::Array{FT},
         B0_arr::Array{FT},
+        psi_arr::Array{FT},
         floor_hits::Vector{Int},
         grid::UniformGrid{3, FT},
         lat::VelocitySet{3, Q, FT},
@@ -618,7 +649,7 @@ function compressible_pull_moments_cpu!(
             iz = h + fld1(lin_yz, Ny)
             for ix in xr
                 _cell_pull_mag_only!(
-                    g_dst, g_src, B_arr, CartesianIndex(ix, iy, iz), lat_m, cparams, vc,
+                    g_dst, g_src, B_arr, psi_arr, CartesianIndex(ix, iy, iz), lat_m, cparams, vc,
                 )
             end
         end
@@ -649,6 +680,7 @@ function compressible_collide_cpu!(
         T_arr::Array{FT},
         B_arr::Array{FT},
         B0_arr::Array{FT},
+        psi_arr::Array{FT},
         sensor_arr::Array{FT},
         grid::UniformGrid{1, FT},
         lat::VelocitySet{1, Q, FT},
@@ -670,7 +702,7 @@ function compressible_collide_cpu!(
     if HasMHD || C > 1
         @_cpu_batch for ix in xr
             _cell_collide_transverse_mag!(
-                phi1_dst, phi2_dst, g_dst, rho_arr, u_arr, p_arr, B_arr, B0_arr,
+                phi1_dst, phi2_dst, g_dst, rho_arr, u_arr, p_arr, B_arr, B0_arr, psi_arr,
                 CartesianIndex(ix), lat_t, lat_m, cparams, forcing, vc,
             )
         end
@@ -690,6 +722,7 @@ function compressible_collide_cpu!(
         T_arr::Array{FT},
         B_arr::Array{FT},
         B0_arr::Array{FT},
+        psi_arr::Array{FT},
         sensor_arr::Array{FT},
         grid::UniformGrid{2, FT},
         lat::VelocitySet{2, Q, FT},
@@ -715,7 +748,7 @@ function compressible_collide_cpu!(
         @_cpu_batch for iy in yr
             for ix in xr
                 _cell_collide_transverse_mag!(
-                    phi1_dst, phi2_dst, g_dst, rho_arr, u_arr, p_arr, B_arr, B0_arr,
+                    phi1_dst, phi2_dst, g_dst, rho_arr, u_arr, p_arr, B_arr, B0_arr, psi_arr,
                     CartesianIndex(ix, iy), lat_t, lat_m, cparams, forcing, vc,
                 )
             end
@@ -736,6 +769,7 @@ function compressible_collide_cpu!(
         T_arr::Array{FT},
         B_arr::Array{FT},
         B0_arr::Array{FT},
+        psi_arr::Array{FT},
         sensor_arr::Array{FT},
         grid::UniformGrid{3, FT},
         lat::VelocitySet{3, Q, FT},
@@ -767,7 +801,7 @@ function compressible_collide_cpu!(
             iz = h + fld1(lin_yz, Ny)
             for ix in xr
                 _cell_collide_transverse_mag!(
-                    nothing, nothing, g_dst, rho_arr, u_arr, p_arr, B_arr, B0_arr,
+                    nothing, nothing, g_dst, rho_arr, u_arr, p_arr, B_arr, B0_arr, psi_arr,
                     CartesianIndex(ix, iy, iz), lat_t, lat_m, cparams, forcing, vc,
                 )
             end
@@ -801,6 +835,7 @@ end
         E_arr,
         B_arr,
         @Const(B0_arr),
+        psi_arr,
         floor_hits,
         halo::Int,
         lat::VelocitySet{D, Q, FT},
@@ -814,7 +849,7 @@ end
     I = _offset_ci(I_int, halo)
     _cell_pull_moments_all!(
         f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, h_dst, h_src, g_dst, g_src,
-        rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, B0_arr, floor_hits,
+        rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, B0_arr, psi_arr, floor_hits,
         I, lat, lat_t, lat_m, cparams, forcing, vc,
     )
 end
@@ -831,6 +866,7 @@ end
         @Const(T_arr),
         @Const(B_arr),
         @Const(B0_arr),
+        @Const(psi_arr),
         sensor_arr,
         halo::Int,
         lat::VelocitySet{D, Q, FT},
@@ -846,7 +882,7 @@ end
     I = _offset_ci(I_int, halo)
     _cell_collide_all!(
         f_dst, phi1_dst, phi2_dst, h_dst, g_dst,
-        rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, sensor_arr,
+        rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, psi_arr, sensor_arr,
         I, lat, lat_t, lat_m, cparams, coll, forcing, les, vc,
     )
 end
@@ -870,6 +906,7 @@ function compressible_pull_moments_ka!(
         E_arr,
         B_arr,
         B0_arr,
+        psi_arr,
         floor_hits,
         grid::UniformGrid{D, FT},
         lat::VelocitySet{D, Q, FT},
@@ -882,7 +919,7 @@ function compressible_pull_moments_ka!(
     k = _compressible_pull_moments_kernel!(backend)
     k(
         f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, h_dst, h_src, g_dst, g_src,
-        rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, B0_arr, floor_hits,
+        rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, B0_arr, psi_arr, floor_hits,
         grid.halo, lat, lat_t, lat_m, cparams, forcing, vc; ndrange = grid.N,
     )
     synchronize(backend)
@@ -902,6 +939,7 @@ function compressible_collide_ka!(
         T_arr,
         B_arr,
         B0_arr,
+        psi_arr,
         sensor_arr,
         grid::UniformGrid{D, FT},
         lat::VelocitySet{D, Q, FT},
@@ -916,7 +954,7 @@ function compressible_collide_ka!(
     k = _compressible_collide_kernel!(backend)
     k(
         f_dst, phi1_dst, phi2_dst, h_dst, g_dst,
-        rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, sensor_arr,
+        rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, psi_arr, sensor_arr,
         grid.halo, lat, lat_t, lat_m, cparams, coll, forcing, les, vc; ndrange = grid.N,
     )
     synchronize(backend)

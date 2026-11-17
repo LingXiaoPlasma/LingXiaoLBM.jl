@@ -242,6 +242,17 @@ export AbstractBackgroundField,
     evaluate_B0,
     populate_B0!
 
+include("numerics/LatticeGLM.jl")
+using .LatticeGLM:
+    extract_magnetic_glm_moment,
+    equilibrium_magnetic_glm,
+    collide_magnetic_glm,
+    divergence_B_l2
+export extract_magnetic_glm_moment,
+    equilibrium_magnetic_glm,
+    collide_magnetic_glm,
+    divergence_B_l2
+
 include("physics/Boundaries.jl")
 using .Boundaries:
     AbstractDomainBC,

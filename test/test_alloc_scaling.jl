@@ -218,5 +218,33 @@ end
             init_fields!(sim3_sh; rho = 1.0, u = (0.05, 0.0, 0.0), T = 1.0, B = (0.02, 0.05, 0.0))
             @test _measure_step_alloc(sim3_sh) == 0
         end
+
+        @testset "Compressible MHD + Lattice-GLM 0 B" begin
+            for (dim, nc, N) in ((2, 2, (8, 8)), (3, 3, (6, 6, 6)))
+                sim_glm = Simulation(
+                    CPU();
+                    dim = dim,
+                    n_comp = nc,
+                    N = N,
+                    collision = HRRCollision(; tau = 0.65),
+                    compressible = true,
+                    mhd = true,
+                    gamma = 5 / 3,
+                    tau_g = 0.65,
+                    glm = true,
+                    cubic_defect = true,
+                    shock_sensor = true,
+                )
+                init_fields!(
+                    sim_glm;
+                    rho = 1.0,
+                    u = ntuple(_ -> 0.02, nc),
+                    T = 1.0,
+                    B = ntuple(a -> a == 1 ? 0.04 : 0.02, nc),
+                    psi = 0.01,
+                )
+                @test _measure_step_alloc(sim_glm) == 0
+            end
+        end
     end
 end

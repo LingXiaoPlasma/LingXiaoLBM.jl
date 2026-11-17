@@ -32,6 +32,7 @@ using ..FieldSplitting:
 using ..Forcing:
     AbstractForcing, AbstractForcingScheme, GuoForcing, NoForcing
 using ..Grids: UniformGrid, cell_coord, interior_ranges
+using ..LatticeGLM: equilibrium_magnetic_glm
 using ..KernelsCompressible:
     compressible_collide_cpu!,
     compressible_collide_ka!,
@@ -191,9 +192,9 @@ function Simulation(
         cubic_defect::Bool = true,
         shock_sensor::Bool = false,
         glm::Bool = false,
-        glm_alpha::Real = 0.2,
+        glm_alpha::Real = 0.08,
         glm_ch::Union{Nothing, Real} = nothing,
-        tau_psi::Real = 0.8,
+        tau_psi::Union{Nothing, Real} = nothing,
         rho_floor::Real = 1.0e-8,
         p_floor::Real = 1.0e-8,
         chi_th::Real = 0.01,
@@ -269,7 +270,12 @@ function Simulation(
         mu_0_val = mu_visc === nothing ? (R_val * (tau_f_val - FT(0.5))) : FT(mu_visc)
         tau_h_val = FT(0.5) + (tau_f_val - FT(0.5)) / pr_val
         sigma_val = coll isa HRRCollision ? FT(coll.sigma) : FT(0.98)
-        ch_val = glm_ch === nothing ? sqrt(lat_m.cs2) : FT(glm_ch)
+        if tau_psi !== nothing
+            FT(tau_psi) > FT(0.5) || throw(ArgumentError("tau_psi must be > 0.5, got $tau_psi"))
+        end
+        ch_default = (D <= 2 ? FT(0.45) : FT(0.38)) * sqrt(lat_m.cs2)
+        ch_val = glm_ch === nothing ? ch_default : FT(glm_ch)
+        tau_psi_val = tau_psi === nothing ? zero(FT) : FT(tau_psi)
         d_psi = use_glm ? exp(-FT(glm_alpha) * ch_val) : one(FT)
         CompressibleParams{D, C, FT, mhd, split_b0, use_glm, use_sensor}(
             ;
@@ -281,7 +287,7 @@ function Simulation(
             tau_f = tau_f_val,
             tau_h = tau_h_val,
             tau_g = tau_g_val,
-            tau_psi = FT(tau_psi),
+            tau_psi = tau_psi_val,
             sigma_hrr = sigma_val,
             inv_mu0 = inv_mu0_val,
             rho_floor = FT(rho_floor),
@@ -423,6 +429,8 @@ function init_fields!(
     T_host = is_comp ? (is_host ? fields.T : zeros(FT, size(fields.T)...)) : zeros(FT, ntuple(_ -> 0, D)...)
     E_host = is_comp ? (is_host ? fields.E_tot : zeros(FT, size(fields.E_tot)...)) : zeros(FT, ntuple(_ -> 0, D)...)
     B_host = HasMHD ? (is_host ? fields.B : zeros(FT, size(fields.B)...)) : zeros(FT, ntuple(_ -> 0, D)..., C)
+    has_glm = HasMHD && is_comp && !isempty(fields.psi)
+    psi_host = has_glm ? (is_host ? fields.psi : zeros(FT, size(fields.psi)...)) : zeros(FT, ntuple(_ -> 0, D)...)
 
     phi1_src = (C - D >= 1) ? active_src(sim.state.phi[1], sim.parity) : nothing
     phi1_dst = (C - D >= 1) ? active_dst(sim.state.phi[1], sim.parity) : nothing
@@ -536,15 +544,34 @@ function init_fields!(
         end
         if HasMHD && g_host !== nothing
             B_tot = B_val + B0_val
-            g_eq_vecs = ntuple(k -> equilibrium_magnetic(lat_m, k, u_tilde, B_val, B_tot), Val(Qm))
-            g_mat = SMatrix{Qm, C, FT, Qm * C}(
-                ntuple(Val(Qm * C)) do idx
-                    k = mod1(idx, Qm)
-                    a = fld1(idx, Qm)
-                    @inbounds g_eq_vecs[k][a]
-                end,
-            )
-            _write_mag!(g_host, I, g_mat)
+            if has_glm
+                psi_val = psi isa Function ? FT(psi(x)) : FT(psi)
+                _write_scalar!(psi_host, I, psi_val)
+                g_eq_vecs = ntuple(
+                    k -> equilibrium_magnetic_glm(
+                        lat_m, k, u_tilde, B_val, B_tot, psi_val, cparams.glm_ch2, cparams.U0_ft, Val(C + 1),
+                    ),
+                    Val(Qm),
+                )
+                g_mat = SMatrix{Qm, C + 1, FT, Qm * (C + 1)}(
+                    ntuple(Val(Qm * (C + 1))) do idx
+                        k = mod1(idx, Qm)
+                        a = fld1(idx, Qm)
+                        @inbounds g_eq_vecs[k][a]
+                    end,
+                )
+                _write_mag!(g_host, I, g_mat)
+            else
+                g_eq_vecs = ntuple(k -> equilibrium_magnetic(lat_m, k, u_tilde, B_val, B_tot), Val(Qm))
+                g_mat = SMatrix{Qm, C, FT, Qm * C}(
+                    ntuple(Val(Qm * C)) do idx
+                        k = mod1(idx, Qm)
+                        a = fld1(idx, Qm)
+                        @inbounds g_eq_vecs[k][a]
+                    end,
+                )
+                _write_mag!(g_host, I, g_mat)
+            end
         end
     end
 
@@ -559,6 +586,7 @@ function init_fields!(
             h_src !== nothing && copyto!(h_src, h_host)
         end
         HasMHD && copyto!(fields.B, B_host)
+        has_glm && copyto!(fields.psi, psi_host)
         phi1_src !== nothing && copyto!(phi1_src, phi1_host)
         phi2_src !== nothing && copyto!(phi2_src, phi2_host)
         g_src !== nothing && copyto!(g_src, g_host)
@@ -600,13 +628,16 @@ function init_fields!(
     end
     if HasMHD && g_src !== nothing
         apply_magnetic_bcs!(
-            g_src, grid, lat_m, sim.bcs, Val(C), sim.backend; use_ka = sim.use_ka_on_cpu
+            g_src, grid, lat_m, sim.bcs, Val(C), sim.backend;
+            use_ka = sim.use_ka_on_cpu,
+            ch2 = is_comp ? cparams.glm_ch2 : lat_m.cs2,
+            u_shift = is_comp ? cparams.U0_ft : zero(SVector{C, FT}),
         )
     end
     if is_comp
         apply_compressible_macro_bcs!(
-            fields.rho, fields.u, fields.p, fields.T, fields.B, grid, sim.bcs,
-            cparams, Val(C), sim.backend; use_ka = sim.use_ka_on_cpu,
+            fields.rho, fields.u, fields.p, fields.T, fields.B, fields.psi,
+            grid, sim.bcs, cparams, Val(C), sim.backend; use_ka = sim.use_ka_on_cpu,
         )
     else
         apply_velocity_bcs!(fields.u, grid, sim.bcs, Val(C), sim.backend; use_ka = sim.use_ka_on_cpu)
@@ -669,7 +700,8 @@ function _step_compressible!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
         )
         if HasMHD && g_src !== nothing
             apply_magnetic_bcs!(
-                g_src, grid, lat_m, sim.bcs, vc, sim.backend; use_ka = sim.use_ka_on_cpu,
+                g_src, grid, lat_m, sim.bcs, vc, sim.backend;
+                use_ka = sim.use_ka_on_cpu, ch2 = cparams.glm_ch2, u_shift = cparams.U0_ft,
             )
         end
     end
@@ -679,21 +711,22 @@ function _step_compressible!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
             compressible_pull_moments_cpu!(
                 f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, h_dst, h_src, g_dst, g_src,
                 fields.rho, fields.u, fields.p, fields.T, fields.E_tot, fields.B, fields.B0,
-                sim.work.floor_hits, grid, lat, lat_t, lat_m, cparams, sim.forcing, vc,
+                fields.psi, sim.work.floor_hits, grid, lat, lat_t, lat_m, cparams, sim.forcing, vc,
             )
         else
             compressible_pull_moments_ka!(
                 sim.backend, f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, h_dst, h_src,
                 g_dst, g_src, fields.rho, fields.u, fields.p, fields.T, fields.E_tot, fields.B,
-                fields.B0, sim.work.floor_hits, grid, lat, lat_t, lat_m, cparams, sim.forcing, vc,
+                fields.B0, fields.psi, sim.work.floor_hits, grid, lat, lat_t, lat_m, cparams,
+                sim.forcing, vc,
             )
         end
     end
 
     @optional_timeit sim.timer "comp_macro_bcs" begin
         apply_compressible_macro_bcs!(
-            fields.rho, fields.u, fields.p, fields.T, fields.B, grid, sim.bcs,
-            cparams, vc, sim.backend; use_ka = sim.use_ka_on_cpu,
+            fields.rho, fields.u, fields.p, fields.T, fields.B, fields.psi,
+            grid, sim.bcs, cparams, vc, sim.backend; use_ka = sim.use_ka_on_cpu,
         )
     end
 
@@ -702,14 +735,14 @@ function _step_compressible!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
             compressible_collide_cpu!(
                 f_dst, phi1_dst, phi2_dst, h_dst, g_dst,
                 fields.rho, fields.u, fields.p, fields.T, fields.B, fields.B0,
-                fields.shock_sensor,
+                fields.psi, fields.shock_sensor,
                 grid, lat, lat_t, lat_m, cparams, sim.collision, sim.forcing, sim.les, vc,
             )
         else
             compressible_collide_ka!(
                 sim.backend, f_dst, phi1_dst, phi2_dst, h_dst, g_dst,
                 fields.rho, fields.u, fields.p, fields.T, fields.B, fields.B0,
-                fields.shock_sensor,
+                fields.psi, fields.shock_sensor,
                 grid, lat, lat_t, lat_m, cparams, sim.collision, sim.forcing, sim.les, vc,
             )
         end

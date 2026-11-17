@@ -59,6 +59,10 @@ using LBM
         include("test_brio_wu.jl")
     end
 
+    @testset "2D2C & 3D3C Compressible Orszag-Tang & Lattice-GLM" begin
+        include("test_orszag_tang.jl")
+    end
+
     @testset "Reference Fingerprints" begin
         include("reference_fingerprints.jl")
     end

@@ -14,6 +14,7 @@ using ..Equilibrium:
     equilibrium_transverse,
     hermite3_compressible_equilibrium_term
 using ..Grids: UniformGrid, cell_coord
+using ..LatticeGLM: equilibrium_magnetic_glm
 using ..Lattices: VelocitySet, hermite2
 using ..TimerUtils: @_cpu_batch, @_fma
 
@@ -2303,6 +2304,10 @@ function _apply_periodic_mag_sweep!(
     return nothing
 end
 
+@inline _mag_ncomp(g::AbstractArray{<:Any, 3}) = size(g, 3)
+@inline _mag_ncomp(g::AbstractArray{<:Any, 4}) = size(g, 4)
+@inline _mag_ncomp(g::AbstractArray{<:Any, 5}) = size(g, 5)
+
 @inline function _cell_mag_face_bc!(
         g_src,
         I_b::CartesianIndex{D},
@@ -2313,11 +2318,12 @@ end
         inward_sign::Int,
         ::Val{C},
     ) where {D, Qm, C, FT}
+    C_mag = _mag_ncomp(g_src)
     @inbounds for k in 1:Qm
         if lat_m.c[axis, k] * inward_sign > 0
             I_g = _shift_ci(I_b, lat_m, k)
             ok = lat_m.opp[k]
-            for c in 1:C
+            for c in 1:C_mag
                 _set_mag!(g_src, I_g, k, c, -_get_mag(g_src, I_b, ok, c))
             end
         end
@@ -2335,6 +2341,7 @@ end
         inward_sign::Int,
         ::Val{C},
     ) where {D, Qm, C, FT}
+    C_mag = _mag_ncomp(g_src)
     @inbounds for k in 1:Qm
         if lat_m.c[axis, k] * inward_sign > 0
             I_g = _shift_ci(I_b, lat_m, k)
@@ -2344,6 +2351,9 @@ end
             for c in 1:C
                 val = c == axis ? -_get_mag(g_src, I_b, ok, c) : _get_mag(g_src, I_tan, rk, c)
                 _set_mag!(g_src, I_g, k, c, val)
+            end
+            if C_mag > C
+                _set_mag!(g_src, I_g, k, C + 1, _get_mag(g_src, I_tan, rk, C + 1))
             end
         end
     end
@@ -2360,10 +2370,11 @@ end
         inward_sign::Int,
         ::Val{C},
     ) where {D, Qm, C, FT}
+    C_mag = _mag_ncomp(g_src)
     @inbounds for k in 1:Qm
         if lat_m.c[axis, k] * inward_sign > 0
             I_g = _shift_ci(I_b, lat_m, k)
-            for c in 1:C
+            for c in 1:C_mag
                 _set_mag!(g_src, I_g, k, c, _get_mag(g_src, I_b, k, c))
             end
         end
@@ -2381,6 +2392,7 @@ end
         inward_sign::Int,
         ::Val{C},
     ) where {D, Qm, C, FT}
+    C_mag = _mag_ncomp(g_src)
     @inbounds for k in 1:Qm
         if lat_m.c[axis, k] * inward_sign > 0
             I_g = _shift_ci(I_b, lat_m, k)
@@ -2388,6 +2400,9 @@ end
             two_w = FT(2) * lat_m.w[k]
             for c in 1:C
                 _set_mag!(g_src, I_g, k, c, @_fma(two_w, bc.B_wall[c], -_get_mag(g_src, I_b, ok, c)))
+            end
+            if C_mag > C
+                _set_mag!(g_src, I_g, k, C + 1, -_get_mag(g_src, I_b, ok, C + 1))
             end
         end
     end
@@ -2404,6 +2419,7 @@ end
         inward_sign::Int,
         ::Val{C},
     ) where {D, Qm, C, FT}
+    C_mag = _mag_ncomp(g_src)
     @inbounds for k in 1:Qm
         if lat_m.c[axis, k] * inward_sign > 0
             I_g = _shift_ci(I_b, lat_m, k)
@@ -2414,6 +2430,9 @@ end
             for c in 1:C
                 val = c == axis ? (pref_n - _get_mag(g_src, I_b, ok, c)) : _get_mag(g_src, I_tan, rk, c)
                 _set_mag!(g_src, I_g, k, c, val)
+            end
+            if C_mag > C
+                _set_mag!(g_src, I_g, k, C + 1, _get_mag(g_src, I_tan, rk, C + 1))
             end
         end
     end
@@ -2521,15 +2540,20 @@ end
     bc::Union{
         RegularizedInflowBoundary,
         RegularizedOutflowBoundary,
-        SupersonicInflowBoundary,
         ExtrapolationOutflowBoundary,
     },
-    g_src, grid, lat_m, ax, side, vc, backend, use_ka
+    g_src, grid, lat_m, ax, side, vc, backend, use_ka, ch2, u_shift
 ) = _apply_face_mag_bc!(bc, g_src, grid, lat_m, ax, side, vc, backend, use_ka)
-@inline _apply_mag_open_only!(::AbstractDomainBC, g_src, grid, lat_m, ax, side, vc, backend, use_ka) = nothing
+@inline _apply_mag_open_only!(
+    bc::SupersonicInflowBoundary,
+    g_src, grid, lat_m, ax, side, vc, backend, use_ka, ch2, u_shift
+) = _apply_face_mag_bc!(
+    bc, g_src, grid, lat_m, ax, side, vc, backend, use_ka; ch2 = ch2, u_shift = u_shift,
+)
+@inline _apply_mag_open_only!(::AbstractDomainBC, g_src, grid, lat_m, ax, side, vc, backend, use_ka, ch2, u_shift) = nothing
 
 """
-    apply_magnetic_bcs!(g_src, grid, lat_m, bcs, vc, backend; use_ka=false)
+    apply_magnetic_bcs!(g_src, grid, lat_m, bcs, vc, backend; use_ka=false, ch2=lat_m.cs2, u_shift=zero)
 
 Apply ghost halo boundary conditions for Dellar's vector magnetic distribution `g_k`.
 """
@@ -2541,13 +2565,23 @@ function apply_magnetic_bcs!(
         vc::Val{C},
         backend;
         use_ka::Bool = false,
+        ch2::FT = lat_m.cs2,
+        u_shift::SVector{C, FT} = zero(SVector{C, FT}),
     ) where {Qm, FT, C}
     C_mag = size(g_src, 3)
     if bcs.faces[1] isa PeriodicBoundary
         _apply_periodic_mag_sweep!(g_src, grid, Qm, C_mag, backend, use_ka)
     else
-        _apply_face_mag_bc!(bcs.faces[1], g_src, grid, lat_m, 1, 1, vc, backend, use_ka)
-        _apply_face_mag_bc!(bcs.faces[2], g_src, grid, lat_m, 1, 2, vc, backend, use_ka)
+        if bcs.faces[1] isa SupersonicInflowBoundary
+            _apply_face_mag_bc!(bcs.faces[1], g_src, grid, lat_m, 1, 1, vc, backend, use_ka; ch2 = ch2, u_shift = u_shift)
+        else
+            _apply_face_mag_bc!(bcs.faces[1], g_src, grid, lat_m, 1, 1, vc, backend, use_ka)
+        end
+        if bcs.faces[2] isa SupersonicInflowBoundary
+            _apply_face_mag_bc!(bcs.faces[2], g_src, grid, lat_m, 1, 2, vc, backend, use_ka; ch2 = ch2, u_shift = u_shift)
+        else
+            _apply_face_mag_bc!(bcs.faces[2], g_src, grid, lat_m, 1, 2, vc, backend, use_ka)
+        end
     end
     if use_ka || !(backend isa CPU)
         synchronize(backend)
@@ -2563,6 +2597,8 @@ function apply_magnetic_bcs!(
         vc::Val{C},
         backend;
         use_ka::Bool = false,
+        ch2::FT = lat_m.cs2,
+        u_shift::SVector{C, FT} = zero(SVector{C, FT}),
     ) where {Qm, FT, C}
     C_mag = size(g_src, 4)
     per_x = bcs.faces[1] isa PeriodicBoundary
@@ -2576,10 +2612,10 @@ function apply_magnetic_bcs!(
     _apply_mag_wall_only!(bcs.faces[2], g_src, grid, lat_m, 1, 2, vc, backend, use_ka)
     _apply_mag_wall_only!(bcs.faces[3], g_src, grid, lat_m, 2, 1, vc, backend, use_ka)
     _apply_mag_wall_only!(bcs.faces[4], g_src, grid, lat_m, 2, 2, vc, backend, use_ka)
-    _apply_mag_open_only!(bcs.faces[1], g_src, grid, lat_m, 1, 1, vc, backend, use_ka)
-    _apply_mag_open_only!(bcs.faces[2], g_src, grid, lat_m, 1, 2, vc, backend, use_ka)
-    _apply_mag_open_only!(bcs.faces[3], g_src, grid, lat_m, 2, 1, vc, backend, use_ka)
-    _apply_mag_open_only!(bcs.faces[4], g_src, grid, lat_m, 2, 2, vc, backend, use_ka)
+    _apply_mag_open_only!(bcs.faces[1], g_src, grid, lat_m, 1, 1, vc, backend, use_ka, ch2, u_shift)
+    _apply_mag_open_only!(bcs.faces[2], g_src, grid, lat_m, 1, 2, vc, backend, use_ka, ch2, u_shift)
+    _apply_mag_open_only!(bcs.faces[3], g_src, grid, lat_m, 2, 1, vc, backend, use_ka, ch2, u_shift)
+    _apply_mag_open_only!(bcs.faces[4], g_src, grid, lat_m, 2, 2, vc, backend, use_ka, ch2, u_shift)
     if use_ka || !(backend isa CPU)
         synchronize(backend)
     end
@@ -2594,6 +2630,8 @@ function apply_magnetic_bcs!(
         vc::Val{C},
         backend;
         use_ka::Bool = false,
+        ch2::FT = lat_m.cs2,
+        u_shift::SVector{C, FT} = zero(SVector{C, FT}),
     ) where {Qm, FT, C}
     C_mag = size(g_src, 5)
     per_x = bcs.faces[1] isa PeriodicBoundary
@@ -2610,12 +2648,12 @@ function apply_magnetic_bcs!(
     _apply_mag_wall_only!(bcs.faces[4], g_src, grid, lat_m, 2, 2, vc, backend, use_ka)
     _apply_mag_wall_only!(bcs.faces[5], g_src, grid, lat_m, 3, 1, vc, backend, use_ka)
     _apply_mag_wall_only!(bcs.faces[6], g_src, grid, lat_m, 3, 2, vc, backend, use_ka)
-    _apply_mag_open_only!(bcs.faces[1], g_src, grid, lat_m, 1, 1, vc, backend, use_ka)
-    _apply_mag_open_only!(bcs.faces[2], g_src, grid, lat_m, 1, 2, vc, backend, use_ka)
-    _apply_mag_open_only!(bcs.faces[3], g_src, grid, lat_m, 2, 1, vc, backend, use_ka)
-    _apply_mag_open_only!(bcs.faces[4], g_src, grid, lat_m, 2, 2, vc, backend, use_ka)
-    _apply_mag_open_only!(bcs.faces[5], g_src, grid, lat_m, 3, 1, vc, backend, use_ka)
-    _apply_mag_open_only!(bcs.faces[6], g_src, grid, lat_m, 3, 2, vc, backend, use_ka)
+    _apply_mag_open_only!(bcs.faces[1], g_src, grid, lat_m, 1, 1, vc, backend, use_ka, ch2, u_shift)
+    _apply_mag_open_only!(bcs.faces[2], g_src, grid, lat_m, 1, 2, vc, backend, use_ka, ch2, u_shift)
+    _apply_mag_open_only!(bcs.faces[3], g_src, grid, lat_m, 2, 1, vc, backend, use_ka, ch2, u_shift)
+    _apply_mag_open_only!(bcs.faces[4], g_src, grid, lat_m, 2, 2, vc, backend, use_ka, ch2, u_shift)
+    _apply_mag_open_only!(bcs.faces[5], g_src, grid, lat_m, 3, 1, vc, backend, use_ka, ch2, u_shift)
+    _apply_mag_open_only!(bcs.faces[6], g_src, grid, lat_m, 3, 2, vc, backend, use_ka, ch2, u_shift)
     if use_ka || !(backend isa CPU)
         synchronize(backend)
     end
@@ -3491,28 +3529,131 @@ end
 Synchronize 1-cell ghost halos of macroscopic arrays `(rho, u, p, T, B)` for Pass-2
 compressible centered finite differences (`∇u`, `∇T`, `∇ρ`, `Φ_cubic`, shock sensor).
 """
+@kernel function _psi_face_2d_kernel!(psi_arr, val_or_copy, is_inflow::Bool, h::Int, N_ax::Int, axis::Int, side::Int)
+    kt = @index(Global, Linear)
+    k_b = side == 1 ? (h + 1) : (h + N_ax)
+    k0 = side == 1 ? 0 : (h + N_ax)
+    I_b = _make_ci_2d(axis, k_b, kt)
+    pv = is_inflow ? val_or_copy : _get_rho(psi_arr, I_b)
+    @inbounds for g in 1:h
+        _set_scalar!(psi_arr, _make_ci_2d(axis, k0 + g, kt), pv)
+    end
+end
+
+@kernel function _psi_face_3d_kernel!(psi_arr, val_or_copy, is_inflow::Bool, h::Int, N_ax::Int, axis::Int, side::Int)
+    k1, k2 = @index(Global, NTuple)
+    k_b = side == 1 ? (h + 1) : (h + N_ax)
+    k0 = side == 1 ? 0 : (h + N_ax)
+    I_b = _make_ci_3d(axis, k_b, k1, k2)
+    pv = is_inflow ? val_or_copy : _get_rho(psi_arr, I_b)
+    @inbounds for g in 1:h
+        _set_scalar!(psi_arr, _make_ci_3d(axis, k0 + g, k1, k2), pv)
+    end
+end
+
+function _apply_face_psi_bc!(::PeriodicBoundary, psi_arr, grid, axis::Int, side::Int, backend, use_ka::Bool)
+    return nothing
+end
+
+function _apply_face_psi_bc!(
+        bc::Union{NonPeriodicDomainBC, SupersonicInflowBoundary, ExtrapolationOutflowBoundary},
+        psi_arr, grid::UniformGrid{1, FT}, axis::Int, side::Int, backend, use_ka::Bool
+    ) where {FT}
+    h = grid.halo
+    Nx = grid.N[1]
+    k_b = side == 1 ? (h + 1) : (h + Nx)
+    k0 = side == 1 ? 0 : (h + Nx)
+    pv = bc isa SupersonicInflowBoundary ? FT(bc.psi_in) : _get_rho(psi_arr, CartesianIndex(k_b))
+    for g in 1:h
+        _set_scalar!(psi_arr, CartesianIndex(k0 + g), pv)
+    end
+    return nothing
+end
+
+function _apply_face_psi_bc!(
+        bc::Union{NonPeriodicDomainBC, SupersonicInflowBoundary, ExtrapolationOutflowBoundary},
+        psi_arr, grid::UniformGrid{2, FT}, axis::Int, side::Int, backend, use_ka::Bool
+    ) where {FT}
+    h = grid.halo
+    N_ax = grid.N[axis]
+    t_ax = axis == 1 ? 2 : 1
+    Nt_tot = grid.N_tot[t_ax]
+    k_b = side == 1 ? (h + 1) : (h + N_ax)
+    k0 = side == 1 ? 0 : (h + N_ax)
+    is_inflow = bc isa SupersonicInflowBoundary
+    cval = is_inflow ? FT(bc.psi_in) : zero(FT)
+    if !use_ka && backend isa CPU && psi_arr isa Array
+        @_cpu_batch for kt in 1:Nt_tot
+            I_b = _make_ci_2d(axis, k_b, kt)
+            pv = is_inflow ? cval : _get_rho(psi_arr, I_b)
+            for g in 1:h
+                _set_scalar!(psi_arr, _make_ci_2d(axis, k0 + g, kt), pv)
+            end
+        end
+    else
+        k = _psi_face_2d_kernel!(backend)
+        k(psi_arr, cval, is_inflow, h, N_ax, axis, side; ndrange = (Nt_tot,))
+    end
+    return nothing
+end
+
+function _apply_face_psi_bc!(
+        bc::Union{NonPeriodicDomainBC, SupersonicInflowBoundary, ExtrapolationOutflowBoundary},
+        psi_arr, grid::UniformGrid{3, FT}, axis::Int, side::Int, backend, use_ka::Bool
+    ) where {FT}
+    h = grid.halo
+    N_ax = grid.N[axis]
+    t1, t2 = axis == 1 ? (2, 3) : (axis == 2 ? (1, 3) : (1, 2))
+    N1_tot, N2_tot = grid.N_tot[t1], grid.N_tot[t2]
+    k_b = side == 1 ? (h + 1) : (h + N_ax)
+    k0 = side == 1 ? 0 : (h + N_ax)
+    is_inflow = bc isa SupersonicInflowBoundary
+    cval = is_inflow ? FT(bc.psi_in) : zero(FT)
+    if !use_ka && backend isa CPU && psi_arr isa Array
+        @_cpu_batch for lin in 1:(N1_tot * N2_tot)
+            k1 = mod1(lin, N1_tot)
+            k2 = fld1(lin, N1_tot)
+            I_b = _make_ci_3d(axis, k_b, k1, k2)
+            pv = is_inflow ? cval : _get_rho(psi_arr, I_b)
+            for g in 1:h
+                _set_scalar!(psi_arr, _make_ci_3d(axis, k0 + g, k1, k2), pv)
+            end
+        end
+    else
+        k = _psi_face_3d_kernel!(backend)
+        k(psi_arr, cval, is_inflow, h, N_ax, axis, side; ndrange = (N1_tot, N2_tot))
+    end
+    return nothing
+end
+
 function apply_compressible_macro_bcs!(
         rho_arr::AbstractArray{FT},
         u_arr::AbstractArray{FT},
         p_arr::AbstractArray{FT},
         T_arr::AbstractArray{FT},
         B_arr::AbstractArray{FT},
+        psi_arr::AbstractArray{FT},
         grid::UniformGrid{1, FT},
         bcs::DomainBoundaries{1},
-        cparams::CompressibleParams{1, C, FT, HasMHD},
+        cparams::CompressibleParams{1, C, FT, HasMHD, SplitB0, HasGLM},
         vc::Val{C},
         backend;
         use_ka::Bool = false,
-    ) where {C, FT, HasMHD}
+    ) where {C, FT, HasMHD, SplitB0, HasGLM}
     if bcs.faces[1] isa PeriodicBoundary
         _apply_periodic_scalar_sweep!(rho_arr, grid, backend, use_ka)
         _apply_periodic_scalar_sweep!(p_arr, grid, backend, use_ka)
         _apply_periodic_scalar_sweep!(T_arr, grid, backend, use_ka)
         _apply_periodic_sweep!(u_arr, grid, C, backend, use_ka)
         HasMHD && _apply_periodic_sweep!(B_arr, grid, C, backend, use_ka)
+        HasGLM && _apply_periodic_scalar_sweep!(psi_arr, grid, backend, use_ka)
     else
         _apply_face_comp_macro_bc!(bcs.faces[1], rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, 1, 1, vc, backend, use_ka)
         _apply_face_comp_macro_bc!(bcs.faces[2], rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, 1, 2, vc, backend, use_ka)
+        if HasGLM
+            _apply_face_psi_bc!(bcs.faces[1], psi_arr, grid, 1, 1, backend, use_ka)
+            _apply_face_psi_bc!(bcs.faces[2], psi_arr, grid, 1, 2, backend, use_ka)
+        end
     end
     if use_ka || !(backend isa CPU)
         synchronize(backend)
@@ -3543,13 +3684,14 @@ function apply_compressible_macro_bcs!(
         p_arr::AbstractArray{FT},
         T_arr::AbstractArray{FT},
         B_arr::AbstractArray{FT},
+        psi_arr::AbstractArray{FT},
         grid::UniformGrid{2, FT},
         bcs::DomainBoundaries{2},
-        cparams::CompressibleParams{2, C, FT, HasMHD},
+        cparams::CompressibleParams{2, C, FT, HasMHD, SplitB0, HasGLM},
         vc::Val{C},
         backend;
         use_ka::Bool = false,
-    ) where {C, FT, HasMHD}
+    ) where {C, FT, HasMHD, SplitB0, HasGLM}
     per_x = bcs.faces[1] isa PeriodicBoundary
     per_y = bcs.faces[3] isa PeriodicBoundary
     if per_x || per_y
@@ -3558,6 +3700,7 @@ function apply_compressible_macro_bcs!(
         _apply_periodic_scalar_sweep!(T_arr, grid, backend, use_ka; per_x = per_x, per_y = per_y)
         _apply_periodic_sweep!(u_arr, grid, C, backend, use_ka; per_x = per_x, per_y = per_y)
         HasMHD && _apply_periodic_sweep!(B_arr, grid, C, backend, use_ka; per_x = per_x, per_y = per_y)
+        HasGLM && _apply_periodic_scalar_sweep!(psi_arr, grid, backend, use_ka; per_x = per_x, per_y = per_y)
     end
     _apply_macro_wall_only!(bcs.faces[1], rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, 1, 1, vc, backend, use_ka)
     _apply_macro_wall_only!(bcs.faces[2], rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, 1, 2, vc, backend, use_ka)
@@ -3567,6 +3710,12 @@ function apply_compressible_macro_bcs!(
     _apply_macro_open_only!(bcs.faces[2], rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, 1, 2, vc, backend, use_ka)
     _apply_macro_open_only!(bcs.faces[3], rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, 2, 1, vc, backend, use_ka)
     _apply_macro_open_only!(bcs.faces[4], rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, 2, 2, vc, backend, use_ka)
+    if HasGLM
+        _apply_face_psi_bc!(bcs.faces[1], psi_arr, grid, 1, 1, backend, use_ka)
+        _apply_face_psi_bc!(bcs.faces[2], psi_arr, grid, 1, 2, backend, use_ka)
+        _apply_face_psi_bc!(bcs.faces[3], psi_arr, grid, 2, 1, backend, use_ka)
+        _apply_face_psi_bc!(bcs.faces[4], psi_arr, grid, 2, 2, backend, use_ka)
+    end
     if use_ka || !(backend isa CPU)
         synchronize(backend)
     end
@@ -3579,13 +3728,14 @@ function apply_compressible_macro_bcs!(
         p_arr::AbstractArray{FT},
         T_arr::AbstractArray{FT},
         B_arr::AbstractArray{FT},
+        psi_arr::AbstractArray{FT},
         grid::UniformGrid{3, FT},
         bcs::DomainBoundaries{3},
-        cparams::CompressibleParams{3, C, FT, HasMHD},
+        cparams::CompressibleParams{3, C, FT, HasMHD, SplitB0, HasGLM},
         vc::Val{C},
         backend;
         use_ka::Bool = false,
-    ) where {C, FT, HasMHD}
+    ) where {C, FT, HasMHD, SplitB0, HasGLM}
     per_x = bcs.faces[1] isa PeriodicBoundary
     per_y = bcs.faces[3] isa PeriodicBoundary
     per_z = bcs.faces[5] isa PeriodicBoundary
@@ -3595,6 +3745,7 @@ function apply_compressible_macro_bcs!(
         _apply_periodic_scalar_sweep!(T_arr, grid, backend, use_ka; per_x = per_x, per_y = per_y, per_z = per_z)
         _apply_periodic_sweep!(u_arr, grid, C, backend, use_ka; per_x = per_x, per_y = per_y, per_z = per_z)
         HasMHD && _apply_periodic_sweep!(B_arr, grid, C, backend, use_ka; per_x = per_x, per_y = per_y, per_z = per_z)
+        HasGLM && _apply_periodic_scalar_sweep!(psi_arr, grid, backend, use_ka; per_x = per_x, per_y = per_y, per_z = per_z)
     end
     _apply_macro_wall_only!(bcs.faces[1], rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, 1, 1, vc, backend, use_ka)
     _apply_macro_wall_only!(bcs.faces[2], rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, 1, 2, vc, backend, use_ka)
@@ -3608,6 +3759,14 @@ function apply_compressible_macro_bcs!(
     _apply_macro_open_only!(bcs.faces[4], rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, 2, 2, vc, backend, use_ka)
     _apply_macro_open_only!(bcs.faces[5], rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, 3, 1, vc, backend, use_ka)
     _apply_macro_open_only!(bcs.faces[6], rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, 3, 2, vc, backend, use_ka)
+    if HasGLM
+        _apply_face_psi_bc!(bcs.faces[1], psi_arr, grid, 1, 1, backend, use_ka)
+        _apply_face_psi_bc!(bcs.faces[2], psi_arr, grid, 1, 2, backend, use_ka)
+        _apply_face_psi_bc!(bcs.faces[3], psi_arr, grid, 2, 1, backend, use_ka)
+        _apply_face_psi_bc!(bcs.faces[4], psi_arr, grid, 2, 2, backend, use_ka)
+        _apply_face_psi_bc!(bcs.faces[5], psi_arr, grid, 3, 1, backend, use_ka)
+        _apply_face_psi_bc!(bcs.faces[6], psi_arr, grid, 3, 2, backend, use_ka)
+    end
     if use_ka || !(backend isa CPU)
         synchronize(backend)
     end
@@ -4235,36 +4394,21 @@ end
     return nothing
 end
 
-@inline function _write_mag_eq_cell!(arr, I::CartesianIndex{1}, g_mat::SMatrix{Qm, C}, C_mag::Int, psi_val::FT, w) where {Qm, C, FT}
-    @inbounds for c in 1:C, k in 1:Qm
+@inline function _write_mag_eq_cell!(arr, I::CartesianIndex{1}, g_mat::SMatrix{Qm, C_mag}) where {Qm, C_mag}
+    @inbounds for c in 1:C_mag, k in 1:Qm
         arr[I[1], k, c] = g_mat[k, c]
     end
-    if C_mag > C
-        @inbounds for k in 1:Qm
-            arr[I[1], k, C_mag] = w[k] * psi_val
-        end
-    end
     return nothing
 end
-@inline function _write_mag_eq_cell!(arr, I::CartesianIndex{2}, g_mat::SMatrix{Qm, C}, C_mag::Int, psi_val::FT, w) where {Qm, C, FT}
-    @inbounds for c in 1:C, k in 1:Qm
+@inline function _write_mag_eq_cell!(arr, I::CartesianIndex{2}, g_mat::SMatrix{Qm, C_mag}) where {Qm, C_mag}
+    @inbounds for c in 1:C_mag, k in 1:Qm
         arr[I[1], I[2], k, c] = g_mat[k, c]
     end
-    if C_mag > C
-        @inbounds for k in 1:Qm
-            arr[I[1], I[2], k, C_mag] = w[k] * psi_val
-        end
-    end
     return nothing
 end
-@inline function _write_mag_eq_cell!(arr, I::CartesianIndex{3}, g_mat::SMatrix{Qm, C}, C_mag::Int, psi_val::FT, w) where {Qm, C, FT}
-    @inbounds for c in 1:C, k in 1:Qm
+@inline function _write_mag_eq_cell!(arr, I::CartesianIndex{3}, g_mat::SMatrix{Qm, C_mag}) where {Qm, C_mag}
+    @inbounds for c in 1:C_mag, k in 1:Qm
         arr[I[1], I[2], I[3], k, c] = g_mat[k, c]
-    end
-    if C_mag > C
-        @inbounds for k in 1:Qm
-            arr[I[1], I[2], I[3], k, C_mag] = w[k] * psi_val
-        end
     end
     return nothing
 end
@@ -4289,19 +4433,19 @@ end
     end
 end
 
-@kernel function _const_mag_2d_kernel!(g_src, g_mat::SMatrix{Qm, C, FT}, C_mag::Int, psi_val::FT, w::SVector{Qm, FT}, h::Int, N_ax::Int, axis::Int, side::Int) where {Qm, C, FT}
+@kernel function _const_mag_2d_kernel!(g_src, g_mat::SMatrix{Qm, C_mag, FT}, h::Int, N_ax::Int, axis::Int, side::Int) where {Qm, C_mag, FT}
     kt = @index(Global, Linear)
     k0 = side == 1 ? 0 : (h + N_ax)
     @inbounds for g in 1:h
-        _write_mag_eq_cell!(g_src, _make_ci_2d(axis, k0 + g, kt), g_mat, C_mag, psi_val, w)
+        _write_mag_eq_cell!(g_src, _make_ci_2d(axis, k0 + g, kt), g_mat)
     end
 end
 
-@kernel function _const_mag_3d_kernel!(g_src, g_mat::SMatrix{Qm, C, FT}, C_mag::Int, psi_val::FT, w::SVector{Qm, FT}, h::Int, N_ax::Int, axis::Int, side::Int) where {Qm, C, FT}
+@kernel function _const_mag_3d_kernel!(g_src, g_mat::SMatrix{Qm, C_mag, FT}, h::Int, N_ax::Int, axis::Int, side::Int) where {Qm, C_mag, FT}
     k1, k2 = @index(Global, NTuple)
     k0 = side == 1 ? 0 : (h + N_ax)
     @inbounds for g in 1:h
-        _write_mag_eq_cell!(g_src, _make_ci_3d(axis, k0 + g, k1, k2), g_mat, C_mag, psi_val, w)
+        _write_mag_eq_cell!(g_src, _make_ci_3d(axis, k0 + g, k1, k2), g_mat)
     end
 end
 
@@ -4373,10 +4517,26 @@ function _apply_face_mag_bc!(
     return nothing
 end
 
-function _supersonic_mag_matrix(lat_m::VelocitySet{D, Qm, FT}, bc::SupersonicInflowBoundary{C, FT}) where {D, Qm, C, FT}
-    g_vecs = ntuple(k -> equilibrium_magnetic(lat_m, k, bc.u_in, bc.B_in, bc.B_in), Val(Qm))
-    return SMatrix{Qm, C, FT, Qm * C}(
-        ntuple(Val(Qm * C)) do idx
+function _supersonic_mag_matrix(
+        lat_m::VelocitySet{D, Qm, FT},
+        bc::SupersonicInflowBoundary{C, FT},
+        ::Val{C_mag},
+        ch2::FT,
+        u_shift::SVector{C, FT},
+    ) where {D, Qm, C, C_mag, FT}
+    u_tilde = bc.u_in - u_shift
+    g_vecs = if C_mag > C
+        ntuple(
+            k -> equilibrium_magnetic_glm(
+                lat_m, k, u_tilde, bc.B_in, bc.B_in, bc.psi_in, ch2, u_shift, Val(C + 1),
+            ),
+            Val(Qm),
+        )
+    else
+        ntuple(k -> equilibrium_magnetic(lat_m, k, u_tilde, bc.B_in, bc.B_in), Val(Qm))
+    end
+    return SMatrix{Qm, C_mag, FT, Qm * C_mag}(
+        ntuple(Val(Qm * C_mag)) do idx
             k = mod1(idx, Qm)
             a = fld1(idx, Qm)
             @inbounds g_vecs[k][a]
@@ -4386,68 +4546,70 @@ end
 
 function _apply_face_mag_bc!(
         bc::SupersonicInflowBoundary{C, FT}, g_src, grid::UniformGrid{1, FT}, lat_m::VelocitySet{1, Qm, FT},
-        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
+        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool;
+        ch2::FT = lat_m.cs2, u_shift::SVector{C, FT} = zero(SVector{C, FT}),
     ) where {Qm, FT, C}
     C_mag = size(g_src, 3)
-    g_mat = _supersonic_mag_matrix(lat_m, bc)
+    g_mat = C_mag > C ? _supersonic_mag_matrix(lat_m, bc, Val(C + 1), ch2, u_shift) :
+        _supersonic_mag_matrix(lat_m, bc, Val(C), ch2, u_shift)
     h = grid.halo
     k0 = side == 1 ? 0 : (h + grid.N[1])
     for g in 1:h
-        _write_mag_eq_cell!(g_src, CartesianIndex(k0 + g), g_mat, C_mag, bc.psi_in, lat_m.w)
+        _write_mag_eq_cell!(g_src, CartesianIndex(k0 + g), g_mat)
     end
     return nothing
 end
 
 function _apply_face_mag_bc!(
         bc::SupersonicInflowBoundary{C, FT}, g_src, grid::UniformGrid{2, FT}, lat_m::VelocitySet{2, Qm, FT},
-        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
+        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool;
+        ch2::FT = lat_m.cs2, u_shift::SVector{C, FT} = zero(SVector{C, FT}),
     ) where {Qm, FT, C}
     C_mag = size(g_src, 4)
-    g_mat = _supersonic_mag_matrix(lat_m, bc)
+    g_mat = C_mag > C ? _supersonic_mag_matrix(lat_m, bc, Val(C + 1), ch2, u_shift) :
+        _supersonic_mag_matrix(lat_m, bc, Val(C), ch2, u_shift)
     h = grid.halo
     N_ax = grid.N[axis]
     t_ax = axis == 1 ? 2 : 1
     Nt_tot = grid.N_tot[t_ax]
     k0 = side == 1 ? 0 : (h + N_ax)
-    psi_val = bc.psi_in
-    w_m = lat_m.w
     if !use_ka && backend isa CPU && g_src isa Array
         @_cpu_batch for kt in 1:Nt_tot
             for g in 1:h
-                _write_mag_eq_cell!(g_src, _make_ci_2d(axis, k0 + g, kt), g_mat, C_mag, psi_val, w_m)
+                _write_mag_eq_cell!(g_src, _make_ci_2d(axis, k0 + g, kt), g_mat)
             end
         end
     else
         k = _const_mag_2d_kernel!(backend)
-        k(g_src, g_mat, C_mag, psi_val, w_m, h, N_ax, axis, side; ndrange = (Nt_tot,))
+        k(g_src, g_mat, h, N_ax, axis, side; ndrange = (Nt_tot,))
     end
     return nothing
 end
 
 function _apply_face_mag_bc!(
         bc::SupersonicInflowBoundary{C, FT}, g_src, grid::UniformGrid{3, FT}, lat_m::VelocitySet{3, Qm, FT},
-        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
+        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool;
+        ch2::FT = lat_m.cs2, u_shift::SVector{C, FT} = zero(SVector{C, FT}),
     ) where {Qm, FT, C}
     C_mag = size(g_src, 5)
-    g_mat = _supersonic_mag_matrix(lat_m, bc)
+    g_mat = C_mag > C ? _supersonic_mag_matrix(lat_m, bc, Val(C + 1), ch2, u_shift) :
+        _supersonic_mag_matrix(lat_m, bc, Val(C), ch2, u_shift)
     h = grid.halo
     N_ax = grid.N[axis]
     t1, t2 = axis == 1 ? (2, 3) : (axis == 2 ? (1, 3) : (1, 2))
     N1_tot, N2_tot = grid.N_tot[t1], grid.N_tot[t2]
     k0 = side == 1 ? 0 : (h + N_ax)
-    psi_val = bc.psi_in
-    w_m = lat_m.w
     if !use_ka && backend isa CPU && g_src isa Array
         @_cpu_batch for lin in 1:(N1_tot * N2_tot)
             k1 = mod1(lin, N1_tot)
             k2 = fld1(lin, N1_tot)
             for g in 1:h
-                _write_mag_eq_cell!(g_src, _make_ci_3d(axis, k0 + g, k1, k2), g_mat, C_mag, psi_val, w_m)
+                _write_mag_eq_cell!(g_src, _make_ci_3d(axis, k0 + g, k1, k2), g_mat)
             end
         end
     else
         k = _const_mag_3d_kernel!(backend)
-        k(g_src, g_mat, C_mag, psi_val, w_m, h, N_ax, axis, side; ndrange = (N1_tot, N2_tot))
+        k(g_src, g_mat, h, N_ax, axis, side; ndrange = (N1_tot, N2_tot))
     end
     return nothing
 end
