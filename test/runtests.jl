@@ -21,4 +21,12 @@ using LBM
     @testset "Uniform Grids" begin
         include("test_grids.jl")
     end
+
+    @testset "CPU Polyester vs KA Kernels" begin
+        include("test_cpu_kernels.jl")
+    end
+
+    @testset "Zero-Allocation Scaling" begin
+        include("test_alloc_scaling.jl")
+    end
 end

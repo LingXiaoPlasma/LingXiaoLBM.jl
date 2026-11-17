@@ -96,4 +96,116 @@ export AbstractLBMGrid,
     cell_coords,
     total_size
 
+include("core/Distributions.jl")
+using .Distributions:
+    PopulationBuffer,
+    MagneticPopulationBuffer,
+    MacroscopicFields,
+    StateBundle,
+    active_src,
+    active_dst,
+    allocate_population_buffer,
+    allocate_magnetic_buffer,
+    allocate_macroscopic_fields,
+    allocate_state_bundle
+export PopulationBuffer,
+    MagneticPopulationBuffer,
+    MacroscopicFields,
+    StateBundle,
+    active_src,
+    active_dst,
+    allocate_population_buffer,
+    allocate_magnetic_buffer,
+    allocate_macroscopic_fields,
+    allocate_state_bundle
+
+include("core/Workspace.jl")
+using .Workspace: StepWorkspace, create_step_workspace
+export StepWorkspace, create_step_workspace
+
+include("numerics/Forcing.jl")
+using .Forcing:
+    AbstractForcing,
+    NoForcing,
+    ConstantBodyForce,
+    AbstractForcingScheme,
+    GuoForcing,
+    EDMForcing,
+    has_forcing,
+    eval_body_force,
+    guo_raw_term
+export AbstractForcing,
+    NoForcing,
+    ConstantBodyForce,
+    AbstractForcingScheme,
+    GuoForcing,
+    EDMForcing,
+    has_forcing,
+    eval_body_force,
+    guo_raw_term
+
+include("numerics/TurbulenceLES.jl")
+using .TurbulenceLES: AbstractTurbulenceModel, NoTurbulenceModel, SmagorinskyLES, effective_tau
+export AbstractTurbulenceModel, NoTurbulenceModel, SmagorinskyLES, effective_tau
+
+include("kernels/Equilibrium.jl")
+using .Equilibrium: compute_stress_deviator, equilibrium_hydro
+export compute_stress_deviator, equilibrium_hydro
+
+include("kernels/Collisions.jl")
+using .Collisions:
+    AbstractCollisionModel,
+    BGKCollision,
+    TRTCollision,
+    MRTCollision,
+    HRRCollision,
+    needs_grad_u,
+    collision_tau,
+    mrt_rates,
+    collide_cell
+export AbstractCollisionModel,
+    BGKCollision,
+    TRTCollision,
+    MRTCollision,
+    HRRCollision,
+    needs_grad_u,
+    collision_tau,
+    mrt_rates,
+    collide_cell
+
+include("kernels/Moments.jl")
+using .Moments: extract_hydro_moments
+export extract_hydro_moments
+
+include("physics/Boundaries.jl")
+using .Boundaries:
+    AbstractDomainBC,
+    PeriodicBoundary,
+    DomainBoundaries,
+    apply_population_bcs!,
+    apply_velocity_bcs!
+export AbstractDomainBC,
+    PeriodicBoundary,
+    DomainBoundaries,
+    apply_population_bcs!,
+    apply_velocity_bcs!
+
+include("kernels/KernelsHydroCPU.jl")
+include("kernels/KernelsHydroKA.jl")
+
+include("simulation/Simulation.jl")
+using .SimulationModule:
+    Simulation,
+    init_fields!,
+    step!,
+    run_simulation!,
+    reset_timer!,
+    print_timer
+export Simulation,
+    init_fields!,
+    step!,
+    run_simulation!,
+    reset_timer!,
+    print_timer
+
 end # module LBM
