@@ -1,0 +1,24 @@
+using Test
+using LBM
+
+@testset "LBM.jl Test Suite" begin
+    @testset "Aqua.jl" begin
+        include("test_aqua.jl")
+    end
+
+    @testset "ExplicitImports.jl" begin
+        include("test_explicit_imports.jl")
+    end
+
+    @testset "Units & Normalization" begin
+        include("test_units.jl")
+    end
+
+    @testset "Velocity Sets & Isotropy" begin
+        include("test_lattices.jl")
+    end
+
+    @testset "Uniform Grids" begin
+        include("test_grids.jl")
+    end
+end

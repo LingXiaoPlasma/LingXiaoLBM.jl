@@ -1,0 +1,74 @@
+# Package manifest (do not commit for libraries)
+Manifest.toml
+
+# Test & coverage artifacts
+*.cov
+*.mem
+*.coverage
+/test/Manifest.toml
+
+# Documentation builds (Documenter.jl & DocumenterVitepress.jl)
+/docs/build/
+/docs/build
+/docs/site/
+/docs/site
+/docs/dist/
+/docs/dist
+/docs/Manifest.toml
+/docs/1/
+/docs/1
+/docs/dev/
+/docs/dev
+/docs/stable/
+/docs/stable
+/docs/versions.js
+/docs/siteinfo.js
+/docs/.documenter/
+/docs/.documenter
+/docs/.temp/
+/docs/.temp
+/docs/.cache/
+/docs/.cache
+
+# VitePress cache and build outputs
+**/.vitepress/cache/
+**/.vitepress/cache
+**/.vitepress/dist/
+**/.vitepress/dist
+**/.vitepress/temp/
+**/.vitepress/temp
+
+# Node / npm dependencies and packages
+node_modules/
+package-lock.json
+package.json
+.npm/
+
+# Simulation output artifacts (ParaView VTK & JLD2 checkpoints)
+*.vtr
+*.vti
+*.vts
+*.vtk
+*.vtu
+*.pvtr
+*.pvd
+*.jld2
+*.h5
+*.nc
+
+# OS / Editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+.codebuddy/
+*.swp
+*.bak
+*~
+
+# Benchmark manifests & scratch exploration
+/benchmark/Manifest.toml
+/scratch/
+
+# Local development plans and notes (must remain excluded from git)
+/plans/
