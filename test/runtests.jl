@@ -42,4 +42,12 @@ using LBM
     @testset "Hartmann Channel Flow (1D2C & 2D2C)" begin
         include("test_hartmann.jl")
     end
+
+    @testset "3D Taylor-Green Vortex Convergence" begin
+        include("test_taylor_green_3d.jl")
+    end
+
+    @testset "Reference Fingerprints" begin
+        include("reference_fingerprints.jl")
+    end
 end
