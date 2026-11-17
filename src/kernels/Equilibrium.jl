@@ -6,10 +6,13 @@ using ..TimerUtils: @_fma
 
 export compute_stress_deviator,
     compute_transverse_flux,
+    compute_energy_flux_and_tensor,
     equilibrium_hydro,
     equilibrium_transverse,
     equilibrium_magnetic,
+    equilibrium_energy,
     hermite3_equilibrium_term,
+    hermite3_compressible_equilibrium_term,
     hermite3_hrr_term
 
 """
@@ -348,6 +351,181 @@ When background field splitting is active, `B_evol = B₁` and `B_tot = B₀ + B
             @inbounds w_k * @_fma(inv_cs2, flux, B_evol[α])
         end,
     )
+end
+
+"""
+    hermite3_compressible_equilibrium_term(lat::VelocitySet{D, Q, FT}, i::Int,
+                                           rho::FT, u::SVector{C, FT}, p::FT) -> FT
+
+Evaluate the compressible 3rd-order Hermite off-diagonal equilibrium contraction
+(without `w_i`) incorporating non-isothermal pressure `p != rho * cs2` so that
+`sum_i c_{iα} c_{iβ}^2 f_i^{eq} = ρ u_α u_β^2 + p u_α` for `α != β`.
+"""
+@inline function hermite3_compressible_equilibrium_term(
+        lat::VelocitySet{D, Q, FT}, i::Int, rho::FT, u::SVector{C, FT}, p::FT
+    ) where {D, Q, C, FT <: AbstractFloat}
+    inv_cs6 = lat.inv_cs4 * lat.inv_cs2
+    p_dev = p - rho * lat.cs2
+    if D == 1
+        return zero(FT)
+    elseif D == 2
+        @inbounds u1, u2 = u[1], u[2]
+        a122 = @_fma(rho * u1, u2 * u2, p_dev * u1)
+        a211 = @_fma(rho * u2, u1 * u1, p_dev * u2)
+        return FT(0.5) * inv_cs6 * (
+            @_fma(a122, hermite3(lat, i, 1, 2, 2), a211 * hermite3(lat, i, 2, 1, 1))
+        )
+    else
+        @inbounds u1, u2, u3 = u[1], u[2], u[3]
+        a122 = @_fma(rho * u1, u2 * u2, p_dev * u1)
+        a133 = @_fma(rho * u1, u3 * u3, p_dev * u1)
+        a211 = @_fma(rho * u2, u1 * u1, p_dev * u2)
+        a233 = @_fma(rho * u2, u3 * u3, p_dev * u2)
+        a311 = @_fma(rho * u3, u1 * u1, p_dev * u3)
+        a322 = @_fma(rho * u3, u2 * u2, p_dev * u3)
+        if Q == 19
+            s = @_fma(
+                @_fma(FT(2), a122, a133),
+                hermite3(lat, i, 1, 2, 2),
+                @_fma(
+                    @_fma(FT(2), a133, a122),
+                    hermite3(lat, i, 1, 3, 3),
+                    @_fma(
+                        @_fma(FT(2), a211, a233),
+                        hermite3(lat, i, 2, 1, 1),
+                        @_fma(
+                            @_fma(FT(2), a233, a211),
+                            hermite3(lat, i, 2, 3, 3),
+                            @_fma(
+                                @_fma(FT(2), a311, a322),
+                                hermite3(lat, i, 3, 1, 1),
+                                @_fma(FT(2), a322, a311) * hermite3(lat, i, 3, 2, 2),
+                            ),
+                        ),
+                    ),
+                ),
+            )
+            return (inv_cs6 / FT(3)) * s
+        else
+            s2 = @_fma(
+                a122,
+                hermite3(lat, i, 1, 2, 2),
+                @_fma(
+                    a133,
+                    hermite3(lat, i, 1, 3, 3),
+                    @_fma(
+                        a211,
+                        hermite3(lat, i, 2, 1, 1),
+                        @_fma(
+                            a233,
+                            hermite3(lat, i, 2, 3, 3),
+                            @_fma(a311, hermite3(lat, i, 3, 1, 1), a322 * hermite3(lat, i, 3, 2, 2)),
+                        ),
+                    ),
+                ),
+            )
+            a123 = rho * u1 * u2 * u3
+            return @_fma(inv_cs6, a123 * hermite3(lat, i, 1, 2, 3), FT(0.5) * inv_cs6 * s2)
+        end
+    end
+end
+
+"""
+    compute_energy_flux_and_tensor(E_tot_tilde, rho, u_tilde, p, B_tot, inv_mu0,
+                                   ::Val{D}, ::Val{HasMHD}) -> (q_E, R_E_dev)
+
+Compute conservative total-energy flux `q_E^{(0)}` (in-plane `SVector{D, FT}`) and the
+deviatoric second-order energy flux tensor `R_E^{(0)} - cs2 * E_tot * I` (`SMatrix{D, D, FT}`)
+including ideal-gas enthalpy and conservative MHD Poynting flux.
+"""
+@inline function compute_energy_flux_and_tensor(
+        E_tot_tilde::FT,
+        rho::FT,
+        u_tilde::SVector{C, FT},
+        p::FT,
+        B_tot::SVector{C, FT},
+        inv_mu0::FT,
+        cs2::FT,
+        ::Val{D},
+        ::Val{HasMHD},
+    ) where {D, C, FT <: AbstractFloat, HasMHD}
+    e_mag = if HasMHD
+        b_sq = zero(FT)
+        @inbounds for a in 1:C
+            b_sq = @_fma(B_tot[a], B_tot[a], b_sq)
+        end
+        FT(0.5) * inv_mu0 * b_sq
+    else
+        zero(FT)
+    end
+    H_tot = E_tot_tilde + p + e_mag
+    u_dot_B = if HasMHD
+        s = zero(FT)
+        @inbounds for a in 1:C
+            s = @_fma(u_tilde[a], B_tot[a], s)
+        end
+        s
+    else
+        zero(FT)
+    end
+
+    q_E = SVector{D, FT}(
+        ntuple(Val(D)) do α
+            @inbounds begin
+                val = H_tot * u_tilde[α]
+                HasMHD ? (val - inv_mu0 * u_dot_B * B_tot[α]) : val
+            end
+        end,
+    )
+
+    p_over_rho = p / rho
+    R_E_dev = SMatrix{D, D, FT, D * D}(
+        ntuple(Val(D * D)) do idx
+            α = mod1(idx, D)
+            β = fld1(idx, D)
+            @inbounds begin
+                val = FT(0.5) * (q_E[α] * u_tilde[β] + q_E[β] * u_tilde[α]) + p * u_tilde[α] * u_tilde[β]
+                if α == β
+                    val += p_over_rho * H_tot - cs2 * E_tot_tilde
+                end
+                if HasMHD
+                    val -= p_over_rho * inv_mu0 * B_tot[α] * B_tot[β]
+                end
+                val
+            end
+        end,
+    )
+    return q_E, R_E_dev
+end
+
+"""
+    equilibrium_energy(lat, i, E_tot_tilde, q_E, R_E_dev) -> FT
+
+Evaluate the discrete 2nd-order Hermite equilibrium `h_i^{eq}` for total energy `E_tot_tilde`.
+"""
+@inline function equilibrium_energy(
+        lat::VelocitySet{D, Q, FT},
+        i::Int,
+        E_tot_tilde::FT,
+        q_E::SVector{D, FT},
+        R_E_dev::SMatrix{D, D, FT},
+    ) where {D, Q, FT <: AbstractFloat}
+    cs2 = lat.cs2
+    inv_cs2 = lat.inv_cs2
+    inv_cs4 = lat.inv_cs4
+    c_dot_q = zero(FT)
+    h2_sum = zero(FT)
+    @inbounds for α in 1:D
+        cα = FT(lat.c[α, i])
+        c_dot_q = @_fma(cα, q_E[α], c_dot_q)
+        for β in 1:D
+            cβ = FT(lat.c[β, i])
+            h2 = @_fma(cα, cβ, α == β ? -cs2 : zero(FT))
+            h2_sum = @_fma(R_E_dev[α, β], h2, h2_sum)
+        end
+    end
+    val = @_fma(inv_cs2, c_dot_q, @_fma(FT(0.5) * inv_cs4, h2_sum, E_tot_tilde))
+    @inbounds return lat.w[i] * val
 end
 
 end # module Equilibrium

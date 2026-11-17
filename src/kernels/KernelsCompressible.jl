@@ -1,0 +1,866 @@
+module KernelsCompressible
+
+using Atomix: Atomix
+using KernelAbstractions: @Const, @index, @kernel, synchronize
+using StaticArrays: SMatrix, SVector
+using ..Collisions:
+    AbstractCollisionModel,
+    collide_compressible_cell,
+    collide_compressible_transverse,
+    collide_energy,
+    collide_magnetic
+using ..CompressibleConfig: CompressibleParams
+using ..Equilibrium: compute_transverse_flux
+using ..Forcing: AbstractForcing, eval_body_force
+using ..Grids: UniformGrid, interior_range
+using ..KernelsHydroCPU:
+    _fd_grad_u,
+    _read_pop,
+    _read_scalar,
+    _read_vec,
+    _write_pop!,
+    _write_scalar!,
+    _write_vec!
+using ..KernelsMHDCPU:
+    _read_mag,
+    _write_mag!
+using ..Lattices: VelocitySet
+using ..Moments:
+    extract_compressible_hydro_moments,
+    extract_compressible_primitives,
+    extract_energy_moment,
+    extract_magnetic_moment,
+    extract_transverse_moment
+using ..TimerUtils: @_cpu_batch, @_fma
+using ..TurbulenceLES: AbstractTurbulenceModel
+
+export _pull_pop_shifted,
+    _pull_mag_shifted,
+    _fd_grad_scalar,
+    compressible_pull_moments_cpu!,
+    compressible_pull_moments_ka!,
+    compressible_collide_cpu!,
+    compressible_collide_ka!
+
+# ------------------------------------------------------------------------------
+# Shifted-stencil pull helpers (supports Galilean shift U0 = 0 or U0 != 0)
+# ------------------------------------------------------------------------------
+@inline _pull_at_shifted(src, lat::VelocitySet{1}, I::CartesianIndex{1}, i::Int, U0::SVector{1, Int}) =
+    @inbounds src[I[1] - lat.c[1, i] - U0[1], i]
+@inline _pull_at_shifted(src, lat::VelocitySet{2}, I::CartesianIndex{2}, i::Int, U0::SVector{2, Int}) =
+    @inbounds src[I[1] - lat.c[1, i] - U0[1], I[2] - lat.c[2, i] - U0[2], i]
+@inline _pull_at_shifted(src, lat::VelocitySet{3}, I::CartesianIndex{3}, i::Int, U0::SVector{3, Int}) =
+    @inbounds src[I[1] - lat.c[1, i] - U0[1], I[2] - lat.c[2, i] - U0[2], I[3] - lat.c[3, i] - U0[3], i]
+
+@inline function _pull_pop_shifted(
+        src, lat::VelocitySet{D, Q, FT}, I::CartesianIndex{D}, U0::SVector{D, Int}
+    ) where {D, Q, FT}
+    return SVector{Q, FT}(ntuple(i -> _pull_at_shifted(src, lat, I, i, U0), Val(Q)))
+end
+
+@inline _pull_mag_shifted_at(src, lat::VelocitySet{1}, I::CartesianIndex{1}, k::Int, a::Int, U0::SVector{1, Int}) =
+    @inbounds src[I[1] - lat.c[1, k] - U0[1], k, a]
+@inline _pull_mag_shifted_at(src, lat::VelocitySet{2}, I::CartesianIndex{2}, k::Int, a::Int, U0::SVector{2, Int}) =
+    @inbounds src[I[1] - lat.c[1, k] - U0[1], I[2] - lat.c[2, k] - U0[2], k, a]
+@inline _pull_mag_shifted_at(src, lat::VelocitySet{3}, I::CartesianIndex{3}, k::Int, a::Int, U0::SVector{3, Int}) =
+    @inbounds src[I[1] - lat.c[1, k] - U0[1], I[2] - lat.c[2, k] - U0[2], I[3] - lat.c[3, k] - U0[3], k, a]
+
+@inline function _pull_mag_shifted(
+        src, lat_m::VelocitySet{D, Qm, FT}, I::CartesianIndex{D}, ::Val{C_mag}, U0::SVector{D, Int}
+    ) where {D, Qm, C_mag, FT}
+    return SMatrix{Qm, C_mag, FT, Qm * C_mag}(
+        ntuple(Val(Qm * C_mag)) do idx
+            k = mod1(idx, Qm)
+            a = fld1(idx, Qm)
+            _pull_mag_shifted_at(src, lat_m, I, k, a, U0)
+        end,
+    )
+end
+
+@inline function _fd_grad_scalar(arr, I::CartesianIndex{1}, ::Val{1}, ::Type{FT}) where {FT}
+    ix = I[1]
+    return SVector{1, FT}(FT(0.5) * @inbounds(arr[ix + 1] - arr[ix - 1]))
+end
+
+@inline function _fd_grad_scalar(arr, I::CartesianIndex{2}, ::Val{2}, ::Type{FT}) where {FT}
+    ix, iy = I[1], I[2]
+    return SVector{2, FT}(
+        FT(0.5) * @inbounds(arr[ix + 1, iy] - arr[ix - 1, iy]),
+        FT(0.5) * @inbounds(arr[ix, iy + 1] - arr[ix, iy - 1]),
+    )
+end
+
+@inline function _fd_grad_scalar(arr, I::CartesianIndex{3}, ::Val{3}, ::Type{FT}) where {FT}
+    ix, iy, iz = I[1], I[2], I[3]
+    return SVector{3, FT}(
+        FT(0.5) * @inbounds(arr[ix + 1, iy, iz] - arr[ix - 1, iy, iz]),
+        FT(0.5) * @inbounds(arr[ix, iy + 1, iz] - arr[ix, iy - 1, iz]),
+        FT(0.5) * @inbounds(arr[ix, iy, iz + 1] - arr[ix, iy, iz - 1]),
+    )
+end
+
+# ------------------------------------------------------------------------------
+# Cell-level Pass 1 (Pull + Primitive Recovery)
+# ------------------------------------------------------------------------------
+@inline function _cell_pull_mag_only!(
+        g_dst,
+        g_src,
+        B_arr,
+        I::CartesianIndex{D},
+        lat_m::VelocitySet{D, Qm, FT},
+        cparams::CompressibleParams{D, C, FT, HasMHD, SplitB0, HasGLM},
+        vc::Val{C},
+    ) where {D, Qm, C, FT, HasMHD, SplitB0, HasGLM}
+    g_loc = _pull_mag_shifted(g_src, lat_m, I, vc, cparams.U0)
+    _write_mag!(g_dst, I, g_loc)
+    B_evol = extract_magnetic_moment(g_loc)
+    _write_vec!(B_arr, I, B_evol)
+    return nothing
+end
+
+@inline function _cell_pull_moments_hydro_energy!(
+        f_dst,
+        f_src,
+        phi1_dst,
+        phi1_src,
+        phi2_dst,
+        phi2_src,
+        h_dst,
+        h_src,
+        rho_arr,
+        u_arr,
+        p_arr,
+        T_arr,
+        E_arr,
+        B_arr,
+        B0_arr,
+        floor_hits,
+        I::CartesianIndex{D},
+        lat::VelocitySet{D, Q, FT},
+        lat_t::VelocitySet{D, Qt, FT},
+        cparams::CompressibleParams{D, C, FT, HasMHD, SplitB0},
+        forcing::AbstractForcing,
+        vc::Val{C},
+    ) where {D, Q, Qt, C, FT, HasMHD, SplitB0}
+    U0 = cparams.U0
+    U0_ft = cparams.U0_ft
+    f_loc = _pull_pop_shifted(f_src, lat, I, U0)
+    _write_pop!(f_dst, I, f_loc)
+    F_vec = eval_body_force(forcing, vc, FT)
+    rho, u_in, hit_rho = extract_compressible_hydro_moments(lat, f_loc, F_vec, forcing, cparams.rho_floor)
+
+    phi1_loc = (C - D >= 1 && phi1_src !== nothing) ? _pull_pop_shifted(phi1_src, lat_t, I, U0) :
+        zero(SVector{Qt, FT})
+    if C - D >= 1 && phi1_dst !== nothing && phi1_src !== nothing
+        _write_pop!(phi1_dst, I, phi1_loc)
+    end
+    @inbounds u_t1 = (C - D >= 1 && phi1_src !== nothing) ?
+        extract_transverse_moment(lat_t, phi1_loc, rho, F_vec[D + 1], forcing) : zero(FT)
+
+    phi2_loc = (C - D >= 2 && phi2_src !== nothing) ? _pull_pop_shifted(phi2_src, lat_t, I, U0) :
+        zero(SVector{Qt, FT})
+    if C - D >= 2 && phi2_dst !== nothing && phi2_src !== nothing
+        _write_pop!(phi2_dst, I, phi2_loc)
+    end
+    @inbounds u_t2 = (C - D >= 2 && phi2_src !== nothing) ?
+        extract_transverse_moment(lat_t, phi2_loc, rho, F_vec[D + 2], forcing) : zero(FT)
+
+    u_tilde = SVector{C, FT}(
+        ntuple(a -> a <= D ? @inbounds(u_in[a]) : (a == D + 1 ? u_t1 : u_t2), vc),
+    )
+
+    h_loc = _pull_pop_shifted(h_src, lat, I, U0)
+    _write_pop!(h_dst, I, h_loc)
+    E_tot_tilde = extract_energy_moment(h_loc)
+
+    B_tot = if HasMHD
+        B_evol = _read_vec(B_arr, I, vc, FT)
+        SplitB0 ? (B_evol + _read_vec(B0_arr, I, vc, FT)) : B_evol
+    else
+        zero(SVector{C, FT})
+    end
+
+    p, T, hit_p = extract_compressible_primitives(
+        rho, u_tilde, E_tot_tilde, B_tot,
+        cparams.inv_mu0, cparams.gamma, cparams.R_gas, cparams.p_floor, Val(HasMHD),
+    )
+
+    if hit_rho || hit_p
+        @inbounds Atomix.@atomic floor_hits[1] += 1
+    end
+
+    u_lab = u_tilde + U0_ft
+    u_dot_U0 = zero(FT)
+    U0_sq = zero(FT)
+    @inbounds for d in 1:D
+        u_dot_U0 = @_fma(u_tilde[d], U0_ft[d], u_dot_U0)
+        U0_sq = @_fma(U0_ft[d], U0_ft[d], U0_sq)
+    end
+    E_lab = E_tot_tilde + rho * (u_dot_U0 + FT(0.5) * U0_sq)
+
+    _write_scalar!(rho_arr, I, rho)
+    _write_scalar!(p_arr, I, p)
+    _write_scalar!(T_arr, I, T)
+    _write_scalar!(E_arr, I, E_lab)
+    _write_vec!(u_arr, I, u_lab)
+    return nothing
+end
+
+@inline function _cell_pull_moments_all!(
+        f_dst,
+        f_src,
+        phi1_dst,
+        phi1_src,
+        phi2_dst,
+        phi2_src,
+        h_dst,
+        h_src,
+        g_dst,
+        g_src,
+        rho_arr,
+        u_arr,
+        p_arr,
+        T_arr,
+        E_arr,
+        B_arr,
+        B0_arr,
+        floor_hits,
+        I::CartesianIndex{D},
+        lat::VelocitySet{D, Q, FT},
+        lat_t::VelocitySet{D, Qt, FT},
+        lat_m::VelocitySet{D, Qm, FT},
+        cparams::CompressibleParams{D, C, FT, HasMHD, SplitB0},
+        forcing::AbstractForcing,
+        vc::Val{C},
+    ) where {D, Q, Qt, Qm, C, FT, HasMHD, SplitB0}
+    if HasMHD && g_dst !== nothing && g_src !== nothing
+        _cell_pull_mag_only!(g_dst, g_src, B_arr, I, lat_m, cparams, vc)
+    end
+    _cell_pull_moments_hydro_energy!(
+        f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, h_dst, h_src,
+        rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, B0_arr, floor_hits,
+        I, lat, lat_t, cparams, forcing, vc,
+    )
+    return nothing
+end
+
+# ------------------------------------------------------------------------------
+# Cell-level Pass 2 (Gradients + Transport + Collide)
+# ------------------------------------------------------------------------------
+@inline function _effective_transport_hydro_energy(
+        cparams::CompressibleParams{D, C, FT},
+        rho::FT,
+        p::FT,
+        grad_u::SMatrix{D, C, FT},
+        les::AbstractTurbulenceModel,
+    ) where {D, C, FT}
+    tau_min = FT(0.500001)
+    tau_max = cparams.tau_max
+    mu_base = cparams.constant_transport ? cparams.mu_0_visc : p * (cparams.tau_f - FT(0.5))
+    kappa_base = cparams.constant_transport ?
+        (cparams.cp * cparams.mu_0_visc / cparams.prandtl) :
+        (cparams.cp * p * (cparams.tau_h - FT(0.5)))
+    zeta_base = cparams.zeta_0_visc
+
+    mu_eff = mu_base
+    zeta_eff = zeta_base
+    kappa_eff = kappa_base
+    tau_f_eff = clamp(FT(0.5) + mu_eff / p, tau_min, tau_max)
+    tau_h_eff = clamp(FT(0.5) + kappa_eff / (cparams.cp * p), tau_min, tau_max)
+    sigma_eff = cparams.sigma_hrr
+    return tau_f_eff, tau_h_eff, mu_eff, zeta_eff, kappa_eff, sigma_eff
+end
+
+@inline function _cell_collide_hydro_energy!(
+        f_dst,
+        h_dst,
+        rho_arr,
+        u_arr,
+        p_arr,
+        T_arr,
+        B_arr,
+        B0_arr,
+        I::CartesianIndex{D},
+        lat::VelocitySet{D, Q, FT},
+        cparams::CompressibleParams{D, C, FT, HasMHD, SplitB0},
+        coll::AbstractCollisionModel{FT},
+        forcing::AbstractForcing,
+        les::AbstractTurbulenceModel,
+        vc::Val{C},
+    ) where {D, Q, C, FT, HasMHD, SplitB0}
+    f_loc = _read_pop(f_dst, I, Val(Q), FT)
+    h_loc = _read_pop(h_dst, I, Val(Q), FT)
+    rho = _read_scalar(rho_arr, I)
+    p = _read_scalar(p_arr, I)
+    u_lab = _read_vec(u_arr, I, vc, FT)
+    u_tilde = u_lab - cparams.U0_ft
+    E_tot_tilde = extract_energy_moment(h_loc)
+
+    B_evol = HasMHD ? _read_vec(B_arr, I, vc, FT) : zero(SVector{C, FT})
+    B0_vec = (HasMHD && SplitB0) ? _read_vec(B0_arr, I, vc, FT) : zero(SVector{C, FT})
+    B_tot = B_evol + B0_vec
+
+    grad_u = _fd_grad_u(u_arr, I, vc, FT)
+    grad_T = _fd_grad_scalar(T_arr, I, Val(D), FT)
+    grad_B = HasMHD ? _fd_grad_u(B_arr, I, vc, FT) : zero(SMatrix{D, C, FT, D * C})
+
+    tau_f_eff, tau_h_eff, mu_eff, zeta_eff, kappa_eff, sigma_eff =
+        _effective_transport_hydro_energy(cparams, rho, p, grad_u, les)
+    F_vec = eval_body_force(forcing, vc, FT)
+    Phi_corr = zero(SMatrix{D, D, FT, D * D})
+
+    f_star = collide_compressible_cell(
+        lat, f_loc, rho, u_tilde, p, B_evol, B0_vec, cparams.inv_mu0,
+        F_vec, forcing, grad_u, Phi_corr, tau_f_eff, mu_eff, zeta_eff, sigma_eff,
+        Val(HasMHD), Val(SplitB0),
+    )
+    _write_pop!(f_dst, I, f_star)
+
+    eta_eff = zero(FT)
+    h_star = collide_energy(
+        lat, h_loc, E_tot_tilde, rho, u_tilde, p, B_tot,
+        grad_u, grad_T, grad_B, F_vec, forcing,
+        cparams.inv_mu0, cparams.gamma, cparams.cp,
+        tau_h_eff, mu_eff, zeta_eff, kappa_eff, eta_eff, one(FT),
+        Val(HasMHD),
+    )
+    _write_pop!(h_dst, I, h_star)
+    return nothing
+end
+
+@inline function _cell_collide_transverse_mag!(
+        phi1_dst,
+        phi2_dst,
+        g_dst,
+        rho_arr,
+        u_arr,
+        p_arr,
+        B_arr,
+        B0_arr,
+        I::CartesianIndex{D},
+        lat_t::VelocitySet{D, Qt, FT},
+        lat_m::VelocitySet{D, Qm, FT},
+        cparams::CompressibleParams{D, C, FT, HasMHD, SplitB0},
+        forcing::AbstractForcing,
+        vc::Val{C},
+    ) where {D, Qt, Qm, C, FT, HasMHD, SplitB0}
+    rho = _read_scalar(rho_arr, I)
+    p = _read_scalar(p_arr, I)
+    u_lab = _read_vec(u_arr, I, vc, FT)
+    u_tilde = u_lab - cparams.U0_ft
+    B_evol = HasMHD ? _read_vec(B_arr, I, vc, FT) : zero(SVector{C, FT})
+    B0_vec = (HasMHD && SplitB0) ? _read_vec(B0_arr, I, vc, FT) : zero(SVector{C, FT})
+    B_tot = B_evol + B0_vec
+    F_vec = eval_body_force(forcing, vc, FT)
+
+    if C > D
+        grad_u = _fd_grad_u(u_arr, I, vc, FT)
+        grad_rho = _fd_grad_scalar(rho_arr, I, Val(D), FT)
+        mu_eff = cparams.constant_transport ? cparams.mu_0_visc : p * (cparams.tau_f - FT(0.5))
+
+        if C - D >= 1 && phi1_dst !== nothing
+            phi1_loc = _read_pop(phi1_dst, I, Val(Qt), FT)
+            a1 = D + 1
+            grad_ua1 = SVector{D, FT}(ntuple(β -> @inbounds(grad_u[β, a1]), Val(D)))
+            @inbounds flux1 = compute_transverse_flux(
+                rho, u_tilde[a1], u_tilde, B_evol[a1], B_evol, B0_vec[a1], B0_vec,
+                cparams.inv_mu0, Val(D), Val(HasMHD), Val(SplitB0),
+            )
+            @inbounds phi1_star = collide_compressible_transverse(
+                lat_t, phi1_loc, rho, u_tilde[a1], u_tilde, flux1, grad_ua1, grad_rho,
+                F_vec[a1], F_vec, forcing, mu_eff, cparams.tau_max, one(FT),
+            )
+            _write_pop!(phi1_dst, I, phi1_star)
+        end
+
+        if C - D >= 2 && phi2_dst !== nothing
+            phi2_loc = _read_pop(phi2_dst, I, Val(Qt), FT)
+            a2 = D + 2
+            grad_ua2 = SVector{D, FT}(ntuple(β -> @inbounds(grad_u[β, a2]), Val(D)))
+            @inbounds flux2 = compute_transverse_flux(
+                rho, u_tilde[a2], u_tilde, B_evol[a2], B_evol, B0_vec[a2], B0_vec,
+                cparams.inv_mu0, Val(D), Val(HasMHD), Val(SplitB0),
+            )
+            @inbounds phi2_star = collide_compressible_transverse(
+                lat_t, phi2_loc, rho, u_tilde[a2], u_tilde, flux2, grad_ua2, grad_rho,
+                F_vec[a2], F_vec, forcing, mu_eff, cparams.tau_max, one(FT),
+            )
+            _write_pop!(phi2_dst, I, phi2_star)
+        end
+    end
+
+    if HasMHD && g_dst !== nothing
+        g_loc = _read_mag(g_dst, I, Val(Qm), vc, FT)
+        g_star = collide_magnetic(cparams.tau_g, lat_m, g_loc, u_tilde, B_evol, B_tot)
+        _write_mag!(g_dst, I, g_star)
+    end
+    return nothing
+end
+
+@inline function _cell_collide_all!(
+        f_dst,
+        phi1_dst,
+        phi2_dst,
+        h_dst,
+        g_dst,
+        rho_arr,
+        u_arr,
+        p_arr,
+        T_arr,
+        B_arr,
+        B0_arr,
+        I::CartesianIndex{D},
+        lat::VelocitySet{D, Q, FT},
+        lat_t::VelocitySet{D, Qt, FT},
+        lat_m::VelocitySet{D, Qm, FT},
+        cparams::CompressibleParams{D, C, FT, HasMHD, SplitB0},
+        coll::AbstractCollisionModel{FT},
+        forcing::AbstractForcing,
+        les::AbstractTurbulenceModel,
+        vc::Val{C},
+    ) where {D, Q, Qt, Qm, C, FT, HasMHD, SplitB0}
+    _cell_collide_hydro_energy!(
+        f_dst, h_dst, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr,
+        I, lat, cparams, coll, forcing, les, vc,
+    )
+    if HasMHD || C > D
+        _cell_collide_transverse_mag!(
+            phi1_dst, phi2_dst, g_dst, rho_arr, u_arr, p_arr, B_arr, B0_arr,
+            I, lat_t, lat_m, cparams, forcing, vc,
+        )
+    end
+    return nothing
+end
+
+# ------------------------------------------------------------------------------
+# CPU Polyester drivers (each `@_cpu_batch` keeps captured vars <= 23 -> 0 B!)
+# ------------------------------------------------------------------------------
+function compressible_pull_moments_cpu!(
+        f_dst::Array{FT},
+        f_src::Array{FT},
+        phi1_dst,
+        phi1_src,
+        phi2_dst,
+        phi2_src,
+        h_dst::Array{FT},
+        h_src::Array{FT},
+        g_dst,
+        g_src,
+        rho_arr::Array{FT},
+        u_arr::Array{FT},
+        p_arr::Array{FT},
+        T_arr::Array{FT},
+        E_arr::Array{FT},
+        B_arr::Array{FT},
+        B0_arr::Array{FT},
+        floor_hits::Vector{Int},
+        grid::UniformGrid{1, FT},
+        lat::VelocitySet{1, Q, FT},
+        lat_t::VelocitySet{1, Qt, FT},
+        lat_m::VelocitySet{1, Qm, FT},
+        cparams::CompressibleParams{1, C, FT, HasMHD, SplitB0},
+        forcing::AbstractForcing,
+        vc::Val{C},
+    ) where {Q, Qt, Qm, C, FT, HasMHD, SplitB0}
+    xr = interior_range(grid, 1)
+    if HasMHD && g_dst !== nothing && g_src !== nothing
+        @_cpu_batch for ix in xr
+            _cell_pull_mag_only!(g_dst, g_src, B_arr, CartesianIndex(ix), lat_m, cparams, vc)
+        end
+    end
+    @_cpu_batch for ix in xr
+        _cell_pull_moments_hydro_energy!(
+            f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, h_dst, h_src,
+            rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, B0_arr, floor_hits,
+            CartesianIndex(ix), lat, lat_t, cparams, forcing, vc,
+        )
+    end
+    return nothing
+end
+
+function compressible_pull_moments_cpu!(
+        f_dst::Array{FT},
+        f_src::Array{FT},
+        phi1_dst,
+        phi1_src,
+        phi2_dst,
+        phi2_src,
+        h_dst::Array{FT},
+        h_src::Array{FT},
+        g_dst,
+        g_src,
+        rho_arr::Array{FT},
+        u_arr::Array{FT},
+        p_arr::Array{FT},
+        T_arr::Array{FT},
+        E_arr::Array{FT},
+        B_arr::Array{FT},
+        B0_arr::Array{FT},
+        floor_hits::Vector{Int},
+        grid::UniformGrid{2, FT},
+        lat::VelocitySet{2, Q, FT},
+        lat_t::VelocitySet{2, Qt, FT},
+        lat_m::VelocitySet{2, Qm, FT},
+        cparams::CompressibleParams{2, C, FT, HasMHD, SplitB0},
+        forcing::AbstractForcing,
+        vc::Val{C},
+    ) where {Q, Qt, Qm, C, FT, HasMHD, SplitB0}
+    xr = interior_range(grid, 1)
+    yr = interior_range(grid, 2)
+    if HasMHD && g_dst !== nothing && g_src !== nothing
+        @_cpu_batch for iy in yr
+            for ix in xr
+                _cell_pull_mag_only!(g_dst, g_src, B_arr, CartesianIndex(ix, iy), lat_m, cparams, vc)
+            end
+        end
+    end
+    @_cpu_batch for iy in yr
+        for ix in xr
+            _cell_pull_moments_hydro_energy!(
+                f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, h_dst, h_src,
+                rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, B0_arr, floor_hits,
+                CartesianIndex(ix, iy), lat, lat_t, cparams, forcing, vc,
+            )
+        end
+    end
+    return nothing
+end
+
+function compressible_pull_moments_cpu!(
+        f_dst::Array{FT},
+        f_src::Array{FT},
+        phi1_dst,
+        phi1_src,
+        phi2_dst,
+        phi2_src,
+        h_dst::Array{FT},
+        h_src::Array{FT},
+        g_dst,
+        g_src,
+        rho_arr::Array{FT},
+        u_arr::Array{FT},
+        p_arr::Array{FT},
+        T_arr::Array{FT},
+        E_arr::Array{FT},
+        B_arr::Array{FT},
+        B0_arr::Array{FT},
+        floor_hits::Vector{Int},
+        grid::UniformGrid{3, FT},
+        lat::VelocitySet{3, Q, FT},
+        lat_t::VelocitySet{3, Qt, FT},
+        lat_m::VelocitySet{3, Qm, FT},
+        cparams::CompressibleParams{3, C, FT, HasMHD, SplitB0},
+        forcing::AbstractForcing,
+        vc::Val{C},
+    ) where {Q, Qt, Qm, C, FT, HasMHD, SplitB0}
+    xr = interior_range(grid, 1)
+    Ny = grid.N[2]
+    nyz = Ny * grid.N[3]
+    h = grid.halo
+    if HasMHD && g_dst !== nothing && g_src !== nothing
+        @_cpu_batch for lin_yz in 1:nyz
+            iy = h + mod1(lin_yz, Ny)
+            iz = h + fld1(lin_yz, Ny)
+            for ix in xr
+                _cell_pull_mag_only!(
+                    g_dst, g_src, B_arr, CartesianIndex(ix, iy, iz), lat_m, cparams, vc,
+                )
+            end
+        end
+    end
+    @_cpu_batch for lin_yz in 1:nyz
+        iy = h + mod1(lin_yz, Ny)
+        iz = h + fld1(lin_yz, Ny)
+        for ix in xr
+            _cell_pull_moments_hydro_energy!(
+                f_dst, f_src, nothing, nothing, nothing, nothing, h_dst, h_src,
+                rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, B0_arr, floor_hits,
+                CartesianIndex(ix, iy, iz), lat, lat_t, cparams, forcing, vc,
+            )
+        end
+    end
+    return nothing
+end
+
+function compressible_collide_cpu!(
+        f_dst::Array{FT},
+        phi1_dst,
+        phi2_dst,
+        h_dst::Array{FT},
+        g_dst,
+        rho_arr::Array{FT},
+        u_arr::Array{FT},
+        p_arr::Array{FT},
+        T_arr::Array{FT},
+        B_arr::Array{FT},
+        B0_arr::Array{FT},
+        grid::UniformGrid{1, FT},
+        lat::VelocitySet{1, Q, FT},
+        lat_t::VelocitySet{1, Qt, FT},
+        lat_m::VelocitySet{1, Qm, FT},
+        cparams::CompressibleParams{1, C, FT, HasMHD, SplitB0},
+        coll::AbstractCollisionModel{FT},
+        forcing::AbstractForcing,
+        les::AbstractTurbulenceModel,
+        vc::Val{C},
+    ) where {Q, Qt, Qm, C, FT, HasMHD, SplitB0}
+    xr = interior_range(grid, 1)
+    @_cpu_batch for ix in xr
+        _cell_collide_hydro_energy!(
+            f_dst, h_dst, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr,
+            CartesianIndex(ix), lat, cparams, coll, forcing, les, vc,
+        )
+    end
+    if HasMHD || C > 1
+        @_cpu_batch for ix in xr
+            _cell_collide_transverse_mag!(
+                phi1_dst, phi2_dst, g_dst, rho_arr, u_arr, p_arr, B_arr, B0_arr,
+                CartesianIndex(ix), lat_t, lat_m, cparams, forcing, vc,
+            )
+        end
+    end
+    return nothing
+end
+
+function compressible_collide_cpu!(
+        f_dst::Array{FT},
+        phi1_dst,
+        phi2_dst,
+        h_dst::Array{FT},
+        g_dst,
+        rho_arr::Array{FT},
+        u_arr::Array{FT},
+        p_arr::Array{FT},
+        T_arr::Array{FT},
+        B_arr::Array{FT},
+        B0_arr::Array{FT},
+        grid::UniformGrid{2, FT},
+        lat::VelocitySet{2, Q, FT},
+        lat_t::VelocitySet{2, Qt, FT},
+        lat_m::VelocitySet{2, Qm, FT},
+        cparams::CompressibleParams{2, C, FT, HasMHD, SplitB0},
+        coll::AbstractCollisionModel{FT},
+        forcing::AbstractForcing,
+        les::AbstractTurbulenceModel,
+        vc::Val{C},
+    ) where {Q, Qt, Qm, C, FT, HasMHD, SplitB0}
+    xr = interior_range(grid, 1)
+    yr = interior_range(grid, 2)
+    @_cpu_batch for iy in yr
+        for ix in xr
+            _cell_collide_hydro_energy!(
+                f_dst, h_dst, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr,
+                CartesianIndex(ix, iy), lat, cparams, coll, forcing, les, vc,
+            )
+        end
+    end
+    if HasMHD || C > 2
+        @_cpu_batch for iy in yr
+            for ix in xr
+                _cell_collide_transverse_mag!(
+                    phi1_dst, phi2_dst, g_dst, rho_arr, u_arr, p_arr, B_arr, B0_arr,
+                    CartesianIndex(ix, iy), lat_t, lat_m, cparams, forcing, vc,
+                )
+            end
+        end
+    end
+    return nothing
+end
+
+function compressible_collide_cpu!(
+        f_dst::Array{FT},
+        phi1_dst,
+        phi2_dst,
+        h_dst::Array{FT},
+        g_dst,
+        rho_arr::Array{FT},
+        u_arr::Array{FT},
+        p_arr::Array{FT},
+        T_arr::Array{FT},
+        B_arr::Array{FT},
+        B0_arr::Array{FT},
+        grid::UniformGrid{3, FT},
+        lat::VelocitySet{3, Q, FT},
+        lat_t::VelocitySet{3, Qt, FT},
+        lat_m::VelocitySet{3, Qm, FT},
+        cparams::CompressibleParams{3, C, FT, HasMHD, SplitB0},
+        coll::AbstractCollisionModel{FT},
+        forcing::AbstractForcing,
+        les::AbstractTurbulenceModel,
+        vc::Val{C},
+    ) where {Q, Qt, Qm, C, FT, HasMHD, SplitB0}
+    xr = interior_range(grid, 1)
+    Ny = grid.N[2]
+    nyz = Ny * grid.N[3]
+    h = grid.halo
+    @_cpu_batch for lin_yz in 1:nyz
+        iy = h + mod1(lin_yz, Ny)
+        iz = h + fld1(lin_yz, Ny)
+        for ix in xr
+            _cell_collide_hydro_energy!(
+                f_dst, h_dst, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr,
+                CartesianIndex(ix, iy, iz), lat, cparams, coll, forcing, les, vc,
+            )
+        end
+    end
+    if HasMHD
+        @_cpu_batch for lin_yz in 1:nyz
+            iy = h + mod1(lin_yz, Ny)
+            iz = h + fld1(lin_yz, Ny)
+            for ix in xr
+                _cell_collide_transverse_mag!(
+                    nothing, nothing, g_dst, rho_arr, u_arr, p_arr, B_arr, B0_arr,
+                    CartesianIndex(ix, iy, iz), lat_t, lat_m, cparams, forcing, vc,
+                )
+            end
+        end
+    end
+    return nothing
+end
+
+# ------------------------------------------------------------------------------
+# KernelAbstractions (KA) GPU/CPU parity drivers
+# ------------------------------------------------------------------------------
+@inline _offset_ci(I::CartesianIndex{1}, h::Int) = @inbounds CartesianIndex(I[1] + h)
+@inline _offset_ci(I::CartesianIndex{2}, h::Int) = @inbounds CartesianIndex(I[1] + h, I[2] + h)
+@inline _offset_ci(I::CartesianIndex{3}, h::Int) = @inbounds CartesianIndex(I[1] + h, I[2] + h, I[3] + h)
+
+@kernel function _compressible_pull_moments_kernel!(
+        f_dst,
+        @Const(f_src),
+        phi1_dst,
+        phi1_src,
+        phi2_dst,
+        phi2_src,
+        h_dst,
+        @Const(h_src),
+        g_dst,
+        g_src,
+        rho_arr,
+        u_arr,
+        p_arr,
+        T_arr,
+        E_arr,
+        B_arr,
+        @Const(B0_arr),
+        floor_hits,
+        halo::Int,
+        lat::VelocitySet{D, Q, FT},
+        lat_t::VelocitySet{D, Qt, FT},
+        lat_m::VelocitySet{D, Qm, FT},
+        cparams::CompressibleParams{D, C, FT},
+        forcing::AbstractForcing,
+        vc::Val{C},
+    ) where {D, Q, Qt, Qm, C, FT}
+    I_int = @index(Global, Cartesian)
+    I = _offset_ci(I_int, halo)
+    _cell_pull_moments_all!(
+        f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, h_dst, h_src, g_dst, g_src,
+        rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, B0_arr, floor_hits,
+        I, lat, lat_t, lat_m, cparams, forcing, vc,
+    )
+end
+
+@kernel function _compressible_collide_kernel!(
+        f_dst,
+        phi1_dst,
+        phi2_dst,
+        h_dst,
+        g_dst,
+        @Const(rho_arr),
+        @Const(u_arr),
+        @Const(p_arr),
+        @Const(T_arr),
+        @Const(B_arr),
+        @Const(B0_arr),
+        halo::Int,
+        lat::VelocitySet{D, Q, FT},
+        lat_t::VelocitySet{D, Qt, FT},
+        lat_m::VelocitySet{D, Qm, FT},
+        cparams::CompressibleParams{D, C, FT},
+        coll::AbstractCollisionModel{FT},
+        forcing::AbstractForcing,
+        les::AbstractTurbulenceModel,
+        vc::Val{C},
+    ) where {D, Q, Qt, Qm, C, FT}
+    I_int = @index(Global, Cartesian)
+    I = _offset_ci(I_int, halo)
+    _cell_collide_all!(
+        f_dst, phi1_dst, phi2_dst, h_dst, g_dst,
+        rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr,
+        I, lat, lat_t, lat_m, cparams, coll, forcing, les, vc,
+    )
+end
+
+function compressible_pull_moments_ka!(
+        backend,
+        f_dst,
+        f_src,
+        phi1_dst,
+        phi1_src,
+        phi2_dst,
+        phi2_src,
+        h_dst,
+        h_src,
+        g_dst,
+        g_src,
+        rho_arr,
+        u_arr,
+        p_arr,
+        T_arr,
+        E_arr,
+        B_arr,
+        B0_arr,
+        floor_hits,
+        grid::UniformGrid{D, FT},
+        lat::VelocitySet{D, Q, FT},
+        lat_t::VelocitySet{D, Qt, FT},
+        lat_m::VelocitySet{D, Qm, FT},
+        cparams::CompressibleParams{D, C, FT},
+        forcing::AbstractForcing,
+        vc::Val{C},
+    ) where {D, Q, Qt, Qm, C, FT}
+    k = _compressible_pull_moments_kernel!(backend)
+    k(
+        f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, h_dst, h_src, g_dst, g_src,
+        rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, B0_arr, floor_hits,
+        grid.halo, lat, lat_t, lat_m, cparams, forcing, vc; ndrange = grid.N,
+    )
+    synchronize(backend)
+    return nothing
+end
+
+function compressible_collide_ka!(
+        backend,
+        f_dst,
+        phi1_dst,
+        phi2_dst,
+        h_dst,
+        g_dst,
+        rho_arr,
+        u_arr,
+        p_arr,
+        T_arr,
+        B_arr,
+        B0_arr,
+        grid::UniformGrid{D, FT},
+        lat::VelocitySet{D, Q, FT},
+        lat_t::VelocitySet{D, Qt, FT},
+        lat_m::VelocitySet{D, Qm, FT},
+        cparams::CompressibleParams{D, C, FT},
+        coll::AbstractCollisionModel{FT},
+        forcing::AbstractForcing,
+        les::AbstractTurbulenceModel,
+        vc::Val{C},
+    ) where {D, Q, Qt, Qm, C, FT}
+    k = _compressible_collide_kernel!(backend)
+    k(
+        f_dst, phi1_dst, phi2_dst, h_dst, g_dst,
+        rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr,
+        grid.halo, lat, lat_t, lat_m, cparams, coll, forcing, les, vc; ndrange = grid.N,
+    )
+    synchronize(backend)
+    return nothing
+end
+
+end # module KernelsCompressible

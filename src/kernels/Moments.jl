@@ -6,8 +6,11 @@ using ..Forcing: AbstractForcing, has_forcing
 using ..TimerUtils: @_fma
 
 export extract_hydro_moments,
+    extract_compressible_hydro_moments,
     extract_transverse_moment,
     extract_magnetic_moment,
+    extract_energy_moment,
+    extract_compressible_primitives,
     diagnose_current_density
 
 """
@@ -125,6 +128,96 @@ non-equilibrium moment of Dellar's vector distribution `g_k` without finite diff
     J3 = _scaled_curl_term(lat_m, g_loc, g_eq, inv_pref, 1, 2) -
         _scaled_curl_term(lat_m, g_loc, g_eq, inv_pref, 2, 1)
     return SVector{3, FT}(J1, J2, J3)
+end
+
+"""
+    extract_compressible_hydro_moments(lat, f_loc, F, forcing, rho_floor) -> (rho, u_in, hit_rho)
+
+Compute density `rho` (floored at `rho_floor`) and shifted-frame velocity `u_in`.
+"""
+@inline function extract_compressible_hydro_moments(
+        lat::VelocitySet{D, Q, FT},
+        f_loc::SVector{Q, FT},
+        F::SVector{C, FT},
+        forcing::AbstractForcing,
+        rho_floor::FT,
+    ) where {D, Q, C, FT <: AbstractFloat}
+    rho_raw = zero(FT)
+    @inbounds for i in 1:Q
+        rho_raw += f_loc[i]
+    end
+    hit_rho = rho_raw < rho_floor
+    rho = max(rho_raw, rho_floor)
+    inv_rho = one(FT) / rho
+    has_f = has_forcing(forcing)
+    u_in = SVector{D, FT}(
+        ntuple(Val(D)) do α
+            mom = zero(FT)
+            @inbounds for i in 1:Q
+                mom = @_fma(FT(lat.c[α, i]), f_loc[i], mom)
+            end
+            if has_f
+                @inbounds mom = @_fma(FT(0.5), F[α], mom)
+            end
+            mom * inv_rho
+        end,
+    )
+    return rho, u_in, hit_rho
+end
+
+"""
+    extract_energy_moment(h_loc::SVector{Q, FT}) -> FT
+
+Compute total energy density `rho E = sum_{i=1}^Q h_i` in the lattice reference frame.
+"""
+@inline function extract_energy_moment(
+        h_loc::SVector{Q, FT}
+    ) where {Q, FT <: AbstractFloat}
+    E = zero(FT)
+    @inbounds for i in 1:Q
+        E += h_loc[i]
+    end
+    return E
+end
+
+"""
+    extract_compressible_primitives(rho, u_tilde, E_tot_tilde, B_tot,
+                                    inv_mu0, gamma, R_gas, p_floor, ::Val{HasMHD})
+        -> (p, T, hit_p)
+
+Recover pressure `p` and temperature `T` from conserved energy `E_tot_tilde`, kinetic
+energy in the shifted frame, and magnetic energy (when `HasMHD`), clamping `p >= p_floor`.
+"""
+@inline function extract_compressible_primitives(
+        rho::FT,
+        u_tilde::SVector{C, FT},
+        E_tot_tilde::FT,
+        B_tot::SVector{C, FT},
+        inv_mu0::FT,
+        gamma::FT,
+        R_gas::FT,
+        p_floor::FT,
+        ::Val{HasMHD},
+    ) where {C, FT <: AbstractFloat, HasMHD}
+    u_sq = zero(FT)
+    @inbounds for a in 1:C
+        u_sq = @_fma(u_tilde[a], u_tilde[a], u_sq)
+    end
+    e_kin = FT(0.5) * rho * u_sq
+    e_mag = if HasMHD
+        b_sq = zero(FT)
+        @inbounds for a in 1:C
+            b_sq = @_fma(B_tot[a], B_tot[a], b_sq)
+        end
+        FT(0.5) * inv_mu0 * b_sq
+    else
+        zero(FT)
+    end
+    p_raw = (gamma - one(FT)) * (E_tot_tilde - e_kin - e_mag)
+    hit_p = p_raw < p_floor
+    p = max(p_raw, p_floor)
+    T = p / (rho * R_gas)
+    return p, T, hit_p
 end
 
 end # module Moments

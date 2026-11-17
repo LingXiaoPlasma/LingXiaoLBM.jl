@@ -120,4 +120,44 @@ end
             end
         end
     end
+
+    @testset "Compressible Hydro & MHD (2D2C, 2D3C, 3D3C) 0 B" begin
+        bcs2 = DomainBoundaries(
+            2;
+            faces = (
+                PeriodicBoundary(),
+                PeriodicBoundary(),
+                ThermalWallBoundary(:isothermal, 1.0; n_comp = 2),
+                ThermalWallBoundary(:isothermal, 1.05; u_wall = (0.05, 0.0)),
+            ),
+        )
+        sim2 = Simulation(
+            CPU();
+            dim = 2,
+            N = (6, 8),
+            collision = HRRCollision(; tau = 0.9),
+            bcs = bcs2,
+            compressible = true,
+            gamma = 1.4,
+            prandtl = 0.71,
+        )
+        init_fields!(sim2; rho = 1.0, u = 0.0, T = 1.0)
+        @test _measure_step_alloc(sim2) == 0
+
+        for (dim, nc, N) in ((2, 3, (6, 6)), (3, 3, (6, 6, 6)))
+            sim_cmhd = Simulation(
+                CPU();
+                dim = dim,
+                n_comp = nc,
+                N = N,
+                collision = HRRCollision(; tau = 0.8),
+                compressible = true,
+                mhd = true,
+                field_splitting = UniformBackgroundField(ntuple(a -> a == 1 ? 0.04 : 0.0, nc)),
+                tau_g = 0.75,
+            )
+            init_fields!(sim_cmhd; rho = 1.0, u = 0.0, T = 1.0, B = 0.0)
+            @test _measure_step_alloc(sim_cmhd) == 0
+        end
+    end
 end

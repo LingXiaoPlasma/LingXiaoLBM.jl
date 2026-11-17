@@ -148,20 +148,30 @@ include("numerics/TurbulenceLES.jl")
 using .TurbulenceLES: AbstractTurbulenceModel, NoTurbulenceModel, SmagorinskyLES, effective_tau
 export AbstractTurbulenceModel, NoTurbulenceModel, SmagorinskyLES, effective_tau
 
+include("numerics/CompressibleConfig.jl")
+using .CompressibleConfig: CompressibleParams
+export CompressibleParams
+
 include("kernels/Equilibrium.jl")
 using .Equilibrium:
+    compute_energy_flux_and_tensor,
     compute_stress_deviator,
     compute_transverse_flux,
+    equilibrium_energy,
     equilibrium_hydro,
     equilibrium_magnetic,
     equilibrium_transverse,
+    hermite3_compressible_equilibrium_term,
     hermite3_equilibrium_term,
     hermite3_hrr_term
-export compute_stress_deviator,
+export compute_energy_flux_and_tensor,
+    compute_stress_deviator,
     compute_transverse_flux,
+    equilibrium_energy,
     equilibrium_hydro,
     equilibrium_magnetic,
     equilibrium_transverse,
+    hermite3_compressible_equilibrium_term,
     hermite3_equilibrium_term,
     hermite3_hrr_term
 
@@ -176,8 +186,11 @@ using .Collisions:
     collision_tau,
     mrt_rates,
     collide_cell,
+    collide_compressible_cell,
     collide_transverse,
-    collide_magnetic
+    collide_compressible_transverse,
+    collide_magnetic,
+    collide_energy
 export AbstractCollisionModel,
     BGKCollision,
     TRTCollision,
@@ -187,18 +200,27 @@ export AbstractCollisionModel,
     collision_tau,
     mrt_rates,
     collide_cell,
+    collide_compressible_cell,
     collide_transverse,
-    collide_magnetic
+    collide_compressible_transverse,
+    collide_magnetic,
+    collide_energy
 
 include("kernels/Moments.jl")
 using .Moments:
     extract_hydro_moments,
+    extract_compressible_hydro_moments,
     extract_transverse_moment,
     extract_magnetic_moment,
+    extract_energy_moment,
+    extract_compressible_primitives,
     diagnose_current_density
 export extract_hydro_moments,
+    extract_compressible_hydro_moments,
     extract_transverse_moment,
     extract_magnetic_moment,
+    extract_energy_moment,
+    extract_compressible_primitives,
     diagnose_current_density
 
 include("physics/FieldSplitting.jl")
@@ -225,6 +247,7 @@ using .Boundaries:
     AbstractDomainBC,
     PeriodicBoundary,
     BounceBackBoundary,
+    ThermalWallBoundary,
     FreeSlipBoundary,
     RegularizedInflowBoundary,
     RegularizedOutflowBoundary,
@@ -234,12 +257,16 @@ using .Boundaries:
     DomainBoundaries,
     materialize_bcs,
     apply_population_bcs!,
+    apply_compressible_population_bcs!,
     apply_transverse_bcs!,
     apply_magnetic_bcs!,
-    apply_velocity_bcs!
+    apply_energy_bcs!,
+    apply_velocity_bcs!,
+    apply_compressible_macro_bcs!
 export AbstractDomainBC,
     PeriodicBoundary,
     BounceBackBoundary,
+    ThermalWallBoundary,
     FreeSlipBoundary,
     RegularizedInflowBoundary,
     RegularizedOutflowBoundary,
@@ -249,14 +276,18 @@ export AbstractDomainBC,
     DomainBoundaries,
     materialize_bcs,
     apply_population_bcs!,
+    apply_compressible_population_bcs!,
     apply_transverse_bcs!,
     apply_magnetic_bcs!,
-    apply_velocity_bcs!
+    apply_energy_bcs!,
+    apply_velocity_bcs!,
+    apply_compressible_macro_bcs!
 
 include("kernels/KernelsHydroCPU.jl")
 include("kernels/KernelsHydroKA.jl")
 include("kernels/KernelsMHDCPU.jl")
 include("kernels/KernelsMHDKA.jl")
+include("kernels/KernelsCompressible.jl")
 
 include("simulation/Simulation.jl")
 using .SimulationModule:

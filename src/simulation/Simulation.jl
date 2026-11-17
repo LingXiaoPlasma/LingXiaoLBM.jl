@@ -5,6 +5,9 @@ using StaticArrays: SMatrix, SVector
 using TimerOutputs: TimerOutput, reset_timer!, print_timer
 using ..Boundaries:
     DomainBoundaries,
+    apply_compressible_macro_bcs!,
+    apply_compressible_population_bcs!,
+    apply_energy_bcs!,
     apply_magnetic_bcs!,
     apply_population_bcs!,
     apply_transverse_bcs!,
@@ -12,19 +15,28 @@ using ..Boundaries:
     materialize_bcs
 using ..Collisions:
     AbstractCollisionModel, HRRCollision, collision_tau, needs_grad_u
+using ..CompressibleConfig: CompressibleParams
 using ..Distributions:
     active_dst, active_src, allocate_state_bundle
 using ..Equilibrium:
+    compute_energy_flux_and_tensor,
     compute_stress_deviator,
     compute_transverse_flux,
+    equilibrium_energy,
     equilibrium_hydro,
     equilibrium_magnetic,
-    equilibrium_transverse
+    equilibrium_transverse,
+    hermite3_compressible_equilibrium_term
 using ..FieldSplitting:
     AbstractBackgroundField, NoBackgroundField, evaluate_B0, has_field_splitting, populate_B0!
 using ..Forcing:
     AbstractForcing, AbstractForcingScheme, GuoForcing, NoForcing
 using ..Grids: UniformGrid, cell_coord, interior_ranges
+using ..KernelsCompressible:
+    compressible_collide_cpu!,
+    compressible_collide_ka!,
+    compressible_pull_moments_cpu!,
+    compressible_pull_moments_ka!
 using ..KernelsHydroCPU:
     _write_pop!,
     _write_scalar!,
@@ -88,6 +100,7 @@ mutable struct Simulation{
         UnitsT,
         Backend,
         Work,
+        CompParams,
     }
     grid::Grid
     lattice::Lat
@@ -102,6 +115,7 @@ mutable struct Simulation{
     field_splitting::BgField
     tau_g::FT
     inv_mu0::FT
+    comp_params::CompParams
     units::UnitsT
     backend::Backend
     work::Work
@@ -167,6 +181,29 @@ function Simulation(
         field_splitting::AbstractBackgroundField = NoBackgroundField(),
         tau_g::Union{Nothing, Real} = nothing,
         mu0::Union{Nothing, Real} = nothing,
+        compressible::Bool = false,
+        gamma::Real = 1.4,
+        prandtl::Real = 0.71,
+        R_gas::Union{Nothing, Real} = nothing,
+        mu_visc::Union{Nothing, Real} = nothing,
+        zeta_visc::Real = 0.0,
+        constant_transport::Bool = true,
+        cubic_defect::Bool = true,
+        shock_sensor::Bool = false,
+        glm::Bool = false,
+        glm_alpha::Real = 0.2,
+        glm_ch::Union{Nothing, Real} = nothing,
+        tau_psi::Real = 0.8,
+        rho_floor::Real = 1.0e-8,
+        p_floor::Real = 1.0e-8,
+        chi_th::Real = 0.02,
+        chi_sat::Real = 0.25,
+        c_art_bulk::Real = 0.5,
+        c_art_shear::Real = 0.15,
+        c_art_kappa::Real = 0.2,
+        c_art_eta::Real = 0.2,
+        tau_max::Real = 5.0,
+        U0::Union{Nothing, Tuple{Vararg{Integer}}, SVector{<:Any, <:Integer}, AbstractVector{<:Integer}} = nothing,
         units::Union{Nothing, LBMUnits} = nothing,
         use_ka_on_cpu::Bool = false,
         enable_timer::Bool = false,
@@ -182,7 +219,14 @@ function Simulation(
     lat_t = C > D ? (transverse_lattice === nothing ? _default_transverse_lattice(D, lat, FT) : transverse_lattice) : lat
     lat_m = mhd ? (magnetic_lattice === nothing ? _default_magnetic_lattice(D, FT) : magnetic_lattice) : lat
 
-    halo_req = max(lat.halo, lat_t.halo, lat_m.halo)
+    U0_vec = U0 === nothing ? zero(SVector{D, Int}) : begin
+            length(U0) == D || throw(ArgumentError("U0 must have length D=$D, got $(length(U0))"))
+            SVector{D, Int}(ntuple(d -> Int(U0[d]), D))
+        end
+    use_glm = mhd && glm
+    use_sensor = compressible && shock_sensor
+
+    halo_req = max(lat.halo, lat_t.halo, lat_m.halo) + (compressible ? maximum(abs, U0_vec) : 0)
     N_tup = N isa Integer ? ntuple(_ -> Int(N), D) : NTuple{D, Int}(Int.(N))
     grid = UniformGrid(N_tup; halo = halo_req, bounds = bounds, dx = dx, FT = FT)
 
@@ -215,6 +259,50 @@ function Simulation(
         units
     end
 
+    cparams = if compressible
+        gamma_val = FT(gamma)
+        gamma_val > one(FT) || throw(ArgumentError("gamma must be > 1, got $gamma_val"))
+        pr_val = FT(prandtl)
+        pr_val > zero(FT) || throw(ArgumentError("prandtl must be > 0, got $pr_val"))
+        R_val = R_gas === nothing ? lat.cs2 : FT(R_gas)
+        R_val > zero(FT) || throw(ArgumentError("R_gas must be > 0, got $R_val"))
+        mu_0_val = mu_visc === nothing ? (R_val * (tau_f_val - FT(0.5))) : FT(mu_visc)
+        tau_h_val = FT(0.5) + (tau_f_val - FT(0.5)) / pr_val
+        sigma_val = coll isa HRRCollision ? FT(coll.sigma) : FT(0.98)
+        ch_val = glm_ch === nothing ? sqrt(lat_m.cs2) : FT(glm_ch)
+        d_psi = use_glm ? exp(-FT(glm_alpha) * ch_val) : one(FT)
+        CompressibleParams{D, C, FT, mhd, split_b0, use_glm, use_sensor}(
+            ;
+            gamma = gamma_val,
+            R_gas = R_val,
+            prandtl = pr_val,
+            mu_0_visc = mu_0_val,
+            zeta_0_visc = FT(zeta_visc),
+            tau_f = tau_f_val,
+            tau_h = tau_h_val,
+            tau_g = tau_g_val,
+            tau_psi = FT(tau_psi),
+            sigma_hrr = sigma_val,
+            inv_mu0 = inv_mu0_val,
+            rho_floor = FT(rho_floor),
+            p_floor = FT(p_floor),
+            glm_ch2 = ch_val * ch_val,
+            glm_damping = d_psi,
+            chi_th = FT(chi_th),
+            chi_sat = FT(chi_sat),
+            c_art_bulk = FT(c_art_bulk),
+            c_art_shear = FT(c_art_shear),
+            c_art_kappa = FT(c_art_kappa),
+            c_art_eta = FT(c_art_eta),
+            tau_max = FT(tau_max),
+            constant_transport = constant_transport,
+            cubic_corr = cubic_defect,
+            U0 = U0_vec,
+        )
+    else
+        nothing
+    end
+
     state = allocate_state_bundle(
         backend,
         grid,
@@ -222,10 +310,14 @@ function Simulation(
         Val(C);
         lat_trans = C > D ? lat_t : nothing,
         lat_m = mhd ? lat_m : nothing,
+        compressible = compressible,
         mhd = mhd,
         field_splitting = split_b0,
+        glm = use_glm,
+        shock_sensor = use_sensor,
     )
-    work = create_step_workspace(backend, grid, Val(C); need_grad_u = needs_grad_u(coll))
+    need_grad = needs_grad_u(coll) || compressible
+    work = create_step_workspace(backend, grid, Val(C); need_grad_u = need_grad)
     timer = enable_timer ? TimerOutput() : nothing
 
     return Simulation{
@@ -248,6 +340,7 @@ function Simulation(
         typeof(units_resolved),
         typeof(backend),
         typeof(work),
+        typeof(cparams),
     }(
         grid,
         lat,
@@ -262,6 +355,7 @@ function Simulation(
         field_splitting,
         tau_g_val,
         inv_mu0_val,
+        cparams,
         units_resolved,
         backend,
         work,
@@ -288,21 +382,27 @@ end
 end
 
 """
-    init_fields!(sim::Simulation{D, C, FT, HasMHD, SplitB0}; rho=1.0, u=0.0, B=0.0)
+    init_fields!(sim::Simulation{D, C, FT, HasMHD, SplitB0};
+                 rho=1.0, u=0.0, p=nothing, T=nothing, B=0.0, psi=0.0)
 
 Initialize macroscopic fields, background `B0`, and post-collision equilibrium populations
-`(f*, ϕ*, g*)` consistently across all grid points (and synchronize boundary ghost halos).
+`(f*, ϕ*, [h*,] g*)` consistently across all grid points (and synchronize boundary ghost halos).
 """
 function init_fields!(
         sim::Simulation{D, C, FT, HasMHD, SplitB0};
         rho::Union{Real, Function} = one(FT),
         u::Union{Real, NTuple{C, Real}, SVector{C, <:Real}, AbstractVector{<:Real}, Function} = ntuple(_ -> zero(FT), C),
+        p::Union{Nothing, Real, Function} = nothing,
+        T::Union{Nothing, Real, Function} = nothing,
         B::Union{Real, NTuple{C, Real}, SVector{C, <:Real}, AbstractVector{<:Real}, Function} = ntuple(_ -> zero(FT), C),
+        psi::Union{Real, Function} = zero(FT),
     ) where {D, C, FT, HasMHD, SplitB0}
     grid = sim.grid
     lat = sim.lattice
     lat_t = sim.transverse_lattice
     lat_m = sim.magnetic_lattice
+    cparams = sim.comp_params
+    is_comp = cparams !== nothing
     f_src = active_src(sim.state.f, sim.parity)
     f_dst = active_dst(sim.state.f, sim.parity)
     fields = sim.state.fields
@@ -313,12 +413,15 @@ function init_fields!(
     if HasMHD && SplitB0
         populate_B0!(fields.B0, grid, sim.field_splitting, Val(C))
     end
+    fill!(sim.work.floor_hits, 0)
 
     is_host = sim.backend isa CPU && f_src isa Array
     f_host = is_host ? f_src : zeros(FT, size(f_src)...)
     rho_host = is_host ? fields.rho : zeros(FT, size(fields.rho)...)
     u_host = is_host ? fields.u : zeros(FT, size(fields.u)...)
     p_host = is_host ? fields.p : zeros(FT, size(fields.p)...)
+    T_host = is_comp ? (is_host ? fields.T : zeros(FT, size(fields.T)...)) : zeros(FT, ntuple(_ -> 0, D)...)
+    E_host = is_comp ? (is_host ? fields.E_tot : zeros(FT, size(fields.E_tot)...)) : zeros(FT, ntuple(_ -> 0, D)...)
     B_host = HasMHD ? (is_host ? fields.B : zeros(FT, size(fields.B)...)) : zeros(FT, ntuple(_ -> 0, D)..., C)
 
     phi1_src = (C - D >= 1) ? active_src(sim.state.phi[1], sim.parity) : nothing
@@ -328,19 +431,37 @@ function init_fields!(
     phi1_host = phi1_src === nothing ? nothing : (is_host ? phi1_src : zeros(FT, size(phi1_src)...))
     phi2_host = phi2_src === nothing ? nothing : (is_host ? phi2_src : zeros(FT, size(phi2_src)...))
 
+    h_src = is_comp ? active_src(sim.state.h, sim.parity) : nothing
+    h_dst = is_comp ? active_dst(sim.state.h, sim.parity) : nothing
+    h_host = h_src === nothing ? nothing : (is_host ? h_src : zeros(FT, size(h_src)...))
+
     g_src = HasMHD ? active_src(sim.state.g, sim.parity) : nothing
     g_dst = HasMHD ? active_dst(sim.state.g, sim.parity) : nothing
     g_host = g_src === nothing ? nothing : (is_host ? g_src : zeros(FT, size(g_src)...))
 
-    h = grid.halo
+    h_w = grid.halo
     inv_mu0 = sim.inv_mu0
     for I in CartesianIndices(interior_ranges(grid))
-        x = SVector{D, FT}(ntuple(d -> cell_coord(grid, d, I[d] - h), Val(D)))
+        x = SVector{D, FT}(ntuple(d -> cell_coord(grid, d, I[d] - h_w), Val(D)))
         rho_val = rho isa Function ? FT(rho(x)) : FT(rho)
         u_val = _coerce_vec(u, x, Val(C), FT)
         B_val = HasMHD ? _coerce_vec(B, x, Val(C), FT) : zero(SVector{C, FT})
         B0_val = (HasMHD && SplitB0) ? evaluate_B0(sim.field_splitting, x, Val(C)) : zero(SVector{C, FT})
-        p_val = rho_val * lat.cs2
+
+        u_tilde = is_comp ? (u_val - cparams.U0_ft) : u_val
+        p_val, T_val = if is_comp
+            if p !== nothing
+                pv = p isa Function ? FT(p(x)) : FT(p)
+                (pv, pv / (rho_val * cparams.R_gas))
+            elseif T !== nothing
+                tv = T isa Function ? FT(T(x)) : FT(T)
+                (rho_val * cparams.R_gas * tv, tv)
+            else
+                (rho_val * cparams.R_gas, one(FT))
+            end
+        else
+            (p === nothing ? rho_val * lat.cs2 : (p isa Function ? FT(p(x)) : FT(p)), one(FT))
+        end
 
         _write_scalar!(rho_host, I, rho_val)
         _write_scalar!(p_host, I, p_val)
@@ -350,39 +471,72 @@ function init_fields!(
         end
 
         pi_dev = compute_stress_deviator(
-            rho_val, u_val, p_val, B_val, B0_val, inv_mu0, lat.cs2,
+            rho_val, u_tilde, p_val, B_val, B0_val, inv_mu0, lat.cs2,
             Val(D), Val(HasMHD), Val(SplitB0),
         )
         f_eq = SVector{Q, FT}(
-            ntuple(i -> equilibrium_hydro(lat, i, rho_val, u_val, pi_dev, Val(false)), Val(Q)),
+            ntuple(Val(Q)) do i
+                base = equilibrium_hydro(lat, i, rho_val, u_tilde, pi_dev, Val(false))
+                if is_comp && D > 1
+                    @inbounds base + lat.w[i] * hermite3_compressible_equilibrium_term(lat, i, rho_val, u_tilde, p_val)
+                else
+                    base
+                end
+            end,
         )
         _write_pop!(f_host, I, f_eq)
+
+        if is_comp && h_host !== nothing
+            B_tot = B_val + B0_val
+            u_sq_tilde = zero(FT)
+            u_sq_lab = zero(FT)
+            b_sq_tot = zero(FT)
+            @inbounds for a in 1:C
+                u_sq_tilde += u_tilde[a] * u_tilde[a]
+                u_sq_lab += u_val[a] * u_val[a]
+                if HasMHD
+                    b_sq_tot += B_tot[a] * B_tot[a]
+                end
+            end
+            e_mag = HasMHD ? FT(0.5) * inv_mu0 * b_sq_tot : zero(FT)
+            E_tilde = p_val / (cparams.gamma - one(FT)) + FT(0.5) * rho_val * u_sq_tilde + e_mag
+            E_lab = p_val / (cparams.gamma - one(FT)) + FT(0.5) * rho_val * u_sq_lab + e_mag
+            _write_scalar!(T_host, I, T_val)
+            _write_scalar!(E_host, I, E_lab)
+            q_E, R_E_dev = compute_energy_flux_and_tensor(
+                E_tilde, rho_val, u_tilde, p_val, B_tot, inv_mu0, lat.cs2, Val(D), Val(HasMHD),
+            )
+            h_eq = SVector{Q, FT}(
+                ntuple(i -> equilibrium_energy(lat, i, E_tilde, q_E, R_E_dev), Val(Q)),
+            )
+            _write_pop!(h_host, I, h_eq)
+        end
 
         if C - D >= 1 && phi1_host !== nothing
             a = D + 1
             flux1 = compute_transverse_flux(
-                rho_val, u_val[a], u_val, B_val[a], B_val, B0_val[a], B0_val,
+                rho_val, u_tilde[a], u_tilde, B_val[a], B_val, B0_val[a], B0_val,
                 inv_mu0, Val(D), Val(HasMHD), Val(SplitB0),
             )
             phi1_eq = SVector{Qt, FT}(
-                ntuple(k -> equilibrium_transverse(lat_t, k, rho_val * u_val[a], flux1), Val(Qt)),
+                ntuple(k -> equilibrium_transverse(lat_t, k, rho_val * u_tilde[a], flux1), Val(Qt)),
             )
             _write_pop!(phi1_host, I, phi1_eq)
         end
         if C - D >= 2 && phi2_host !== nothing
             a = D + 2
             flux2 = compute_transverse_flux(
-                rho_val, u_val[a], u_val, B_val[a], B_val, B0_val[a], B0_val,
+                rho_val, u_tilde[a], u_tilde, B_val[a], B_val, B0_val[a], B0_val,
                 inv_mu0, Val(D), Val(HasMHD), Val(SplitB0),
             )
             phi2_eq = SVector{Qt, FT}(
-                ntuple(k -> equilibrium_transverse(lat_t, k, rho_val * u_val[a], flux2), Val(Qt)),
+                ntuple(k -> equilibrium_transverse(lat_t, k, rho_val * u_tilde[a], flux2), Val(Qt)),
             )
             _write_pop!(phi2_host, I, phi2_eq)
         end
         if HasMHD && g_host !== nothing
             B_tot = B_val + B0_val
-            g_eq_vecs = ntuple(k -> equilibrium_magnetic(lat_m, k, u_val, B_val, B_tot), Val(Qm))
+            g_eq_vecs = ntuple(k -> equilibrium_magnetic(lat_m, k, u_tilde, B_val, B_tot), Val(Qm))
             g_mat = SMatrix{Qm, C, FT, Qm * C}(
                 ntuple(Val(Qm * C)) do idx
                     k = mod1(idx, Qm)
@@ -399,6 +553,11 @@ function init_fields!(
         copyto!(fields.rho, rho_host)
         copyto!(fields.u, u_host)
         copyto!(fields.p, p_host)
+        if is_comp
+            copyto!(fields.T, T_host)
+            copyto!(fields.E_tot, E_host)
+            h_src !== nothing && copyto!(h_src, h_host)
+        end
         HasMHD && copyto!(fields.B, B_host)
         phi1_src !== nothing && copyto!(phi1_src, phi1_host)
         phi2_src !== nothing && copyto!(phi2_src, phi2_host)
@@ -406,13 +565,21 @@ function init_fields!(
     end
 
     copyto!(f_dst, f_src)
+    h_src !== nothing && copyto!(h_dst, h_src)
     phi1_src !== nothing && copyto!(phi1_dst, phi1_src)
     phi2_src !== nothing && copyto!(phi2_dst, phi2_src)
     g_src !== nothing && copyto!(g_dst, g_src)
 
-    apply_population_bcs!(
-        f_src, fields.rho, fields.u, grid, lat, sim.bcs, Val(C), sim.backend; use_ka = sim.use_ka_on_cpu
-    )
+    if is_comp
+        apply_compressible_population_bcs!(
+            f_src, fields.rho, fields.u, fields.p, grid, lat, sim.bcs, cparams, Val(C), sim.backend;
+            use_ka = sim.use_ka_on_cpu,
+        )
+    else
+        apply_population_bcs!(
+            f_src, fields.rho, fields.u, grid, lat, sim.bcs, Val(C), sim.backend; use_ka = sim.use_ka_on_cpu
+        )
+    end
     if C - D >= 1 && phi1_src !== nothing
         apply_transverse_bcs!(
             phi1_src, fields.rho, fields.u, fields.B, fields.B0, inv_mu0, grid, lat_t, sim.bcs,
@@ -425,13 +592,127 @@ function init_fields!(
             D + 2, Val(C), Val(HasMHD), Val(SplitB0), sim.backend; use_ka = sim.use_ka_on_cpu,
         )
     end
+    if is_comp && h_src !== nothing
+        apply_energy_bcs!(
+            h_src, fields.rho, fields.u, fields.p, fields.B, fields.B0,
+            grid, lat, sim.bcs, cparams, Val(C), sim.backend; use_ka = sim.use_ka_on_cpu,
+        )
+    end
     if HasMHD && g_src !== nothing
         apply_magnetic_bcs!(
             g_src, grid, lat_m, sim.bcs, Val(C), sim.backend; use_ka = sim.use_ka_on_cpu
         )
     end
-    apply_velocity_bcs!(fields.u, grid, sim.bcs, Val(C), sim.backend; use_ka = sim.use_ka_on_cpu)
+    if is_comp
+        apply_compressible_macro_bcs!(
+            fields.rho, fields.u, fields.p, fields.T, fields.B, grid, sim.bcs,
+            cparams, Val(C), sim.backend; use_ka = sim.use_ka_on_cpu,
+        )
+    else
+        apply_velocity_bcs!(fields.u, grid, sim.bcs, Val(C), sim.backend; use_ka = sim.use_ka_on_cpu)
+    end
     return sim
+end
+
+function _step_compressible!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, C, FT, HasMHD, SplitB0}
+    grid = sim.grid
+    lat = sim.lattice
+    lat_t = sim.transverse_lattice
+    lat_m = sim.magnetic_lattice
+    cparams = sim.comp_params
+    f_src = active_src(sim.state.f, sim.parity)
+    f_dst = active_dst(sim.state.f, sim.parity)
+    h_src = active_src(sim.state.h, sim.parity)
+    h_dst = active_dst(sim.state.h, sim.parity)
+    fields = sim.state.fields
+    use_cpu_fast = !sim.use_ka_on_cpu && sim.backend isa CPU && f_src isa Array
+    vc = Val(C)
+    vmhd = Val(HasMHD)
+    vsplit = Val(SplitB0)
+    inv_mu0 = sim.inv_mu0
+
+    phi1_dst, phi1_src, phi2_dst, phi2_src = if C - D == 0
+        (nothing, nothing, nothing, nothing)
+    elseif C - D == 1
+        (active_dst(sim.state.phi[1], sim.parity), active_src(sim.state.phi[1], sim.parity), nothing, nothing)
+    else
+        (
+            active_dst(sim.state.phi[1], sim.parity),
+            active_src(sim.state.phi[1], sim.parity),
+            active_dst(sim.state.phi[2], sim.parity),
+            active_src(sim.state.phi[2], sim.parity),
+        )
+    end
+    g_dst = HasMHD ? active_dst(sim.state.g, sim.parity) : nothing
+    g_src = HasMHD ? active_src(sim.state.g, sim.parity) : nothing
+
+    @optional_timeit sim.timer "comp_bcs" begin
+        apply_compressible_population_bcs!(
+            f_src, fields.rho, fields.u, fields.p, grid, lat, sim.bcs, cparams, vc, sim.backend;
+            use_ka = sim.use_ka_on_cpu,
+        )
+        if C - D >= 1 && phi1_src !== nothing
+            apply_transverse_bcs!(
+                phi1_src, fields.rho, fields.u, fields.B, fields.B0, inv_mu0, grid, lat_t,
+                sim.bcs, D + 1, vc, vmhd, vsplit, sim.backend; use_ka = sim.use_ka_on_cpu,
+            )
+        end
+        if C - D >= 2 && phi2_src !== nothing
+            apply_transverse_bcs!(
+                phi2_src, fields.rho, fields.u, fields.B, fields.B0, inv_mu0, grid, lat_t,
+                sim.bcs, D + 2, vc, vmhd, vsplit, sim.backend; use_ka = sim.use_ka_on_cpu,
+            )
+        end
+        apply_energy_bcs!(
+            h_src, fields.rho, fields.u, fields.p, fields.B, fields.B0,
+            grid, lat, sim.bcs, cparams, vc, sim.backend; use_ka = sim.use_ka_on_cpu,
+        )
+        if HasMHD && g_src !== nothing
+            apply_magnetic_bcs!(
+                g_src, grid, lat_m, sim.bcs, vc, sim.backend; use_ka = sim.use_ka_on_cpu,
+            )
+        end
+    end
+
+    @optional_timeit sim.timer "comp_pull_moments" begin
+        if use_cpu_fast
+            compressible_pull_moments_cpu!(
+                f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, h_dst, h_src, g_dst, g_src,
+                fields.rho, fields.u, fields.p, fields.T, fields.E_tot, fields.B, fields.B0,
+                sim.work.floor_hits, grid, lat, lat_t, lat_m, cparams, sim.forcing, vc,
+            )
+        else
+            compressible_pull_moments_ka!(
+                sim.backend, f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, h_dst, h_src,
+                g_dst, g_src, fields.rho, fields.u, fields.p, fields.T, fields.E_tot, fields.B,
+                fields.B0, sim.work.floor_hits, grid, lat, lat_t, lat_m, cparams, sim.forcing, vc,
+            )
+        end
+    end
+
+    @optional_timeit sim.timer "comp_macro_bcs" begin
+        apply_compressible_macro_bcs!(
+            fields.rho, fields.u, fields.p, fields.T, fields.B, grid, sim.bcs,
+            cparams, vc, sim.backend; use_ka = sim.use_ka_on_cpu,
+        )
+    end
+
+    @optional_timeit sim.timer "comp_collide" begin
+        if use_cpu_fast
+            compressible_collide_cpu!(
+                f_dst, phi1_dst, phi2_dst, h_dst, g_dst,
+                fields.rho, fields.u, fields.p, fields.T, fields.B, fields.B0,
+                grid, lat, lat_t, lat_m, cparams, sim.collision, sim.forcing, sim.les, vc,
+            )
+        else
+            compressible_collide_ka!(
+                sim.backend, f_dst, phi1_dst, phi2_dst, h_dst, g_dst,
+                fields.rho, fields.u, fields.p, fields.T, fields.B, fields.B0,
+                grid, lat, lat_t, lat_m, cparams, sim.collision, sim.forcing, sim.les, vc,
+            )
+        end
+    end
+    return nothing
 end
 
 """
@@ -440,6 +721,17 @@ end
 Advance the simulation by one lattice time step `Δt_lat = 1` (`sim.dt` in physical time).
 """
 function step!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, C, FT, HasMHD, SplitB0}
+    if sim.comp_params !== nothing
+        _step_compressible!(sim)
+        if !(sim.backend isa CPU)
+            synchronize(sim.backend)
+        end
+        sim.parity = !sim.parity
+        sim.step += 1
+        sim.t += sim.dt
+        return sim
+    end
+
     grid = sim.grid
     lat = sim.lattice
     f_src = active_src(sim.state.f, sim.parity)

@@ -47,6 +47,10 @@ using LBM
         include("test_taylor_green_3d.jl")
     end
 
+    @testset "Compressible Thermal Couette" begin
+        include("test_thermal_couette.jl")
+    end
+
     @testset "Reference Fingerprints" begin
         include("reference_fingerprints.jl")
     end
