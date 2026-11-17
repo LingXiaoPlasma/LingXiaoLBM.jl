@@ -1,0 +1,709 @@
+using Adapt
+using KernelAbstractions
+using LBM
+using StaticArrays
+using Test
+
+function _compare_sim_parity(sim_c, sim_g, tol)
+    ir = interior_ranges(sim_c.grid)
+    rho_c = Array(sim_c.state.fields.rho)[ir...]
+    rho_g = Array(sim_g.state.fields.rho)[ir...]
+    @test eltype(rho_g) === typeof(sim_g.t)
+    @test maximum(abs, rho_c .- rho_g) <= tol
+
+    u_c = Array(sim_c.state.fields.u)[ir..., :]
+    u_g = Array(sim_g.state.fields.u)[ir..., :]
+    @test maximum(abs, u_c .- u_g) <= tol
+
+    if !isempty(sim_c.state.fields.B)
+        B_c = Array(sim_c.state.fields.B)[ir..., :]
+        B_g = Array(sim_g.state.fields.B)[ir..., :]
+        @test maximum(abs, B_c .- B_g) <= tol
+    end
+    if !isempty(sim_c.state.fields.E_tot)
+        E_c = Array(sim_c.state.fields.E_tot)[ir...]
+        E_g = Array(sim_g.state.fields.E_tot)[ir...]
+        @test maximum(abs, E_c .- E_g) <= tol
+    end
+    if !isempty(sim_c.state.fields.psi)
+        psi_c = Array(sim_c.state.fields.psi)[ir...]
+        psi_g = Array(sim_g.state.fields.psi)[ir...]
+        @test maximum(abs, psi_c .- psi_g) <= tol
+    end
+    return nothing
+end
+
+function _cuda_available()
+    Base.find_package("CUDA") === nothing && return false
+    try
+        Base.eval(@__MODULE__, :(import CUDA))
+        cuda_mod = getfield(@__MODULE__, :CUDA)
+        return Base.invokelatest(() -> cuda_mod.functional())
+    catch err
+        @warn "CUDA.jl is present but could not be loaded; skipping device tests" exception = err
+        return false
+    end
+end
+
+function _run_cuda_device_tests(cuda_mod)
+    gpu = cuda_mod.CUDABackend()
+    cpu = CPU()
+
+    ext = Base.get_extension(LBM, :LBMCUDAExt)
+    @test ext !== nothing
+    @test occursin("CUDA", device_kind(gpu))
+
+    ws = device_workspace(gpu, Float64, 4, 4)
+    @test ws isa cuda_mod.CuArray
+    @test size(ws) == (4, 4)
+
+    hb = pinned_buffer(gpu, Float32, 8)
+    @test hb isa Vector{Float32}
+    @test length(hb) == 8
+
+    src_dev = cuda_mod.zeros(Float64, 4)
+    dst_host = ones(Float64, 4)
+    stage_to_host!(dst_host, src_dev)
+    @test all(iszero, dst_host)
+    @test LBM.device_synchronize(gpu) === nothing
+
+    cuda_mod.allowscalar(false)
+
+    for (FT, tol) in ((Float64, 1.0e-12), (Float32, 1.0e-5))
+        # 1. 1D3C Alfven Wave + UniformBackgroundField
+        let
+            build1(be) = begin
+                bg = UniformBackgroundField((FT(0.1), FT(0), FT(0)); FT = FT)
+                s = Simulation(
+                    be;
+                    dim = 1,
+                    n_comp = 3,
+                    N = 32,
+                    bounds = ((FT(0), FT(1)),),
+                    collision = TRTCollision(; tau = FT(0.6), FT = FT),
+                    mhd = true,
+                    tau_g = FT(0.6),
+                    field_splitting = bg,
+                    use_ka_on_cpu = true,
+                    FT = FT,
+                )
+                init_fields!(
+                    s;
+                    rho = FT(1),
+                    u = x -> (
+                        FT(0), FT(1.0e-3) * sin(FT(2 * pi) * x[1]), FT(1.0e-3) * cos(FT(2 * pi) * x[1]),
+                    ),
+                    B = x -> (
+                        FT(0), -FT(1.0e-3) * sin(FT(2 * pi) * x[1]), -FT(1.0e-3) * cos(FT(2 * pi) * x[1]),
+                    ),
+                )
+                s
+            end
+            sc = build1(cpu)
+            sg = build1(gpu)
+            run_simulation!(sc; nsteps = 15)
+            run_simulation!(sg; nsteps = 15)
+            LBM.device_synchronize(gpu)
+            _compare_sim_parity(sc, sg, tol)
+            @test Adapt.adapt(Array, sg.state).f.a isa Array
+            @test Adapt.adapt(Array, sg.work).grad_u isa Array
+        end
+
+        # 2. 1D3C Brio-Wu Compressible MHD + ShockSensor + GLM
+        let
+            Su = FT(8.0)
+            build2(be) = begin
+                bcs = DomainBoundaries(
+                    1;
+                    faces = (
+                        ExtrapolationOutflowBoundary(; FT = FT),
+                        ExtrapolationOutflowBoundary(; FT = FT),
+                    ),
+                )
+                s = Simulation(
+                    be;
+                    dim = 1,
+                    n_comp = 3,
+                    N = 64,
+                    bounds = ((FT(0), FT(1)),),
+                    collision = HRRCollision(; tau = FT(0.52), sigma = FT(0.98), FT = FT),
+                    bcs = bcs,
+                    mhd = true,
+                    tau_g = FT(0.52),
+                    compressible = true,
+                    gamma = FT(2.0),
+                    shock_sensor = true,
+                    cubic_defect = true,
+                    glm = true,
+                    use_ka_on_cpu = true,
+                    FT = FT,
+                )
+                init_fields!(
+                    s;
+                    rho = x -> x[1] < FT(0.5) ? FT(1.0) : FT(0.125),
+                    u = (FT(0), FT(0), FT(0)),
+                    p = x -> (x[1] < FT(0.5) ? FT(1.0) : FT(0.1)) / (Su * Su),
+                    B = x -> (
+                        FT(0.75) / Su,
+                        (x[1] < FT(0.5) ? FT(0.8) : -FT(0.8)) / Su,
+                        (x[1] < FT(0.5) ? FT(0.6) : -FT(0.6)) / Su,
+                    ),
+                )
+                s
+            end
+            sc = build2(cpu)
+            sg = build2(gpu)
+            run_simulation!(sc; nsteps = 15)
+            run_simulation!(sg; nsteps = 15)
+            LBM.device_synchronize(gpu)
+            @test sc.work.floor_hits[1] == 0
+            @test Array(sg.work.floor_hits)[1] == 0
+            _compare_sim_parity(sc, sg, tol)
+            @test Adapt.adapt(Array, sg.state).f.a isa Array
+            @test Adapt.adapt(Array, sg.work).grad_u isa Array
+        end
+
+        # 3a. 1D2C Non-Periodic ThermalWallBoundary (isothermal & adiabatic) Compressible MHD
+        let
+            build3a(be) = begin
+                bcs = DomainBoundaries(
+                    1;
+                    faces = (
+                        ThermalWallBoundary(:isothermal, FT(1.0); dim = 1, n_comp = 2, FT = FT),
+                        ThermalWallBoundary(
+                            :adiabatic; dim = 1, n_comp = 2, u_wall = (FT(0), FT(0.02)), FT = FT
+                        ),
+                    ),
+                )
+                s = Simulation(
+                    be;
+                    dim = 1,
+                    n_comp = 2,
+                    N = 24,
+                    bounds = ((FT(0), FT(1)),),
+                    collision = HRRCollision(; tau = FT(0.65), FT = FT),
+                    bcs = bcs,
+                    mhd = true,
+                    tau_g = FT(0.65),
+                    compressible = true,
+                    gamma = FT(5 / 3),
+                    shock_sensor = true,
+                    cubic_defect = true,
+                    glm = true,
+                    use_ka_on_cpu = true,
+                    FT = FT,
+                )
+                init_fields!(s; rho = FT(1), u = (FT(0), FT(0.01)), T = FT(1), B = (FT(0.05), FT(0.02)))
+                s
+            end
+            sc = build3a(cpu)
+            sg = build3a(gpu)
+            run_simulation!(sc; nsteps = 10)
+            run_simulation!(sg; nsteps = 10)
+            LBM.device_synchronize(gpu)
+            _compare_sim_parity(sc, sg, tol)
+            @test Adapt.adapt(Array, sg.state).f.a isa Array
+            @test Adapt.adapt(Array, sg.work).grad_u isa Array
+        end
+
+        # 3b. 1D2C RegularizedInflowBoundary + Sponge ExtrapolationOutflowBoundary Isothermal MHD
+        let
+            build3b(be) = begin
+                bcs = DomainBoundaries(
+                    1;
+                    faces = (
+                        RegularizedInflowBoundary((FT(0.02), FT(0.01)); FT = FT),
+                        ExtrapolationOutflowBoundary(; sponge_width = 4, sigma_sponge = FT(0.2), FT = FT),
+                    ),
+                )
+                s = Simulation(
+                    be;
+                    dim = 1,
+                    n_comp = 2,
+                    N = 24,
+                    bounds = ((FT(0), FT(1)),),
+                    collision = TRTCollision(; tau = FT(0.7), FT = FT),
+                    bcs = bcs,
+                    mhd = true,
+                    tau_g = FT(0.7),
+                    use_ka_on_cpu = true,
+                    FT = FT,
+                )
+                init_fields!(s; rho = FT(1), u = (FT(0.02), FT(0.01)), B = (FT(0.03), FT(0.01)))
+                s
+            end
+            sc = build3b(cpu)
+            sg = build3b(gpu)
+            run_simulation!(sc; nsteps = 10)
+            run_simulation!(sg; nsteps = 10)
+            LBM.device_synchronize(gpu)
+            _compare_sim_parity(sc, sg, tol)
+            @test Adapt.adapt(Array, sg.state).f.a isa Array
+            @test Adapt.adapt(Array, sg.work).grad_u isa Array
+        end
+
+        # 3c. 1D2C SupersonicInflowBoundary + ExtrapolationOutflowBoundary + SplitB0
+        let
+            build3c(be) = begin
+                bcs = DomainBoundaries(
+                    1;
+                    faces = (
+                        SupersonicInflowBoundary(
+                            FT(1.0), (FT(0.25), FT(0.02)), FT(0.15);
+                            B_in = (FT(0.1), FT(0.05)), dim = 1, n_comp = 2, FT = FT,
+                        ),
+                        ExtrapolationOutflowBoundary(; FT = FT),
+                    ),
+                )
+                bg = UniformBackgroundField((FT(0.05), FT(0)); FT = FT)
+                s = Simulation(
+                    be;
+                    dim = 1,
+                    n_comp = 2,
+                    N = 24,
+                    bounds = ((FT(0), FT(1)),),
+                    collision = HRRCollision(; tau = FT(0.6), FT = FT),
+                    bcs = bcs,
+                    mhd = true,
+                    tau_g = FT(0.6),
+                    compressible = true,
+                    gamma = FT(5 / 3),
+                    shock_sensor = true,
+                    cubic_defect = true,
+                    glm = true,
+                    field_splitting = bg,
+                    use_ka_on_cpu = true,
+                    FT = FT,
+                )
+                init_fields!(
+                    s;
+                    rho = FT(1.0),
+                    u = (FT(0.25), FT(0.02)),
+                    p = FT(0.15),
+                    B = (FT(0.1), FT(0.05)),
+                )
+                s
+            end
+            sc = build3c(cpu)
+            sg = build3c(gpu)
+            run_simulation!(sc; nsteps = 10)
+            run_simulation!(sg; nsteps = 10)
+            LBM.device_synchronize(gpu)
+            _compare_sim_parity(sc, sg, tol)
+            @test Adapt.adapt(Array, sg.state).f.a isa Array
+            @test Adapt.adapt(Array, sg.work).grad_u isa Array
+        end
+
+        # 4. 2D2C Bouzidi Cylinder + Callable RegularizedInflowBoundary + Sponge Outflow
+        let
+            build4(be) = begin
+                bcs = DomainBoundaries(
+                    2;
+                    faces = (
+                        RegularizedInflowBoundary(x -> (FT(0.12) * x[2] * (FT(1) - x[2]), FT(0))),
+                        ExtrapolationOutflowBoundary(; sponge_width = 6, sigma_sponge = FT(0.2), FT = FT),
+                        BounceBackBoundary((FT(0), FT(0)); FT = FT),
+                        BounceBackBoundary((FT(0), FT(0)); FT = FT),
+                    ),
+                )
+                obs = CylinderObstacle((FT(0.5), FT(0.48)), FT(0.15); FT = FT)
+                s = Simulation(
+                    be;
+                    dim = 2,
+                    N = (32, 16),
+                    bounds = ((FT(0), FT(2)), (FT(0), FT(1))),
+                    collision = TRTCollision(; tau = FT(0.65), FT = FT),
+                    bcs = bcs,
+                    obstacles = obs,
+                    use_ka_on_cpu = true,
+                    FT = FT,
+                )
+                init_fields!(s; rho = FT(1), u = (FT(0.02), FT(0)))
+                s
+            end
+            sc = build4(cpu)
+            sg = build4(gpu)
+            run_simulation!(sc; nsteps = 15)
+            run_simulation!(sg; nsteps = 15)
+            LBM.device_synchronize(gpu)
+            _compare_sim_parity(sc, sg, tol)
+            @test maximum(abs, compute_obstacle_force(sc) .- compute_obstacle_force(sg)) <= tol
+            @test abs(compute_obstacle_torque(sc) - compute_obstacle_torque(sg)) <= tol
+        end
+
+        # 5. 2D2C Compressible Orszag-Tang + ShockSensor + GLM
+        let
+            build5(be) = begin
+                s = Simulation(
+                    be;
+                    dim = 2,
+                    n_comp = 2,
+                    N = (24, 24),
+                    bounds = ((FT(0), FT(2 * pi)), (FT(0), FT(2 * pi))),
+                    collision = HRRCollision(; tau = FT(0.54), FT = FT),
+                    mhd = true,
+                    tau_g = FT(0.54),
+                    compressible = true,
+                    gamma = FT(5 / 3),
+                    cubic_defect = true,
+                    shock_sensor = true,
+                    glm = true,
+                    use_ka_on_cpu = true,
+                    FT = FT,
+                )
+                init_fields!(
+                    s;
+                    rho = FT(1),
+                    u = x -> (-FT(0.15) * sin(x[2]), FT(0.15) * sin(x[1])),
+                    p = FT(0.25),
+                    B = x -> (-FT(0.12) * sin(x[2]), FT(0.12) * sin(FT(2) * x[1])),
+                )
+                s
+            end
+            sc = build5(cpu)
+            sg = build5(gpu)
+            run_simulation!(sc; nsteps = 15)
+            run_simulation!(sg; nsteps = 15)
+            LBM.device_synchronize(gpu)
+            _compare_sim_parity(sc, sg, tol)
+            @test Adapt.adapt(Array, sg.state).f.a isa Array
+            @test Adapt.adapt(Array, sg.work).grad_u isa Array
+        end
+
+        # 6. 3D3C Taylor-Green Vortex (HRRCollision)
+        let
+            build6(be) = begin
+                s = Simulation(
+                    be;
+                    dim = 3,
+                    n_comp = 3,
+                    N = (12, 12, 12),
+                    bounds = ((FT(0), FT(2 * pi)), (FT(0), FT(2 * pi)), (FT(0), FT(2 * pi))),
+                    collision = HRRCollision(; tau = FT(0.65), FT = FT),
+                    use_ka_on_cpu = true,
+                    FT = FT,
+                )
+                init_fields!(
+                    s;
+                    rho = FT(1),
+                    u = x -> (
+                        FT(0.02) * sin(x[1]) * cos(x[2]) * cos(x[3]),
+                        -FT(0.02) * cos(x[1]) * sin(x[2]) * cos(x[3]),
+                        FT(0),
+                    ),
+                )
+                s
+            end
+            sc = build6(cpu)
+            sg = build6(gpu)
+            run_simulation!(sc; nsteps = 8)
+            run_simulation!(sg; nsteps = 8)
+            LBM.device_synchronize(gpu)
+            _compare_sim_parity(sc, sg, tol)
+            @test Adapt.adapt(Array, sg.state).f.a isa Array
+            @test Adapt.adapt(Array, sg.work).grad_u isa Array
+        end
+
+        # 7. 3D3C Compressible Orszag-Tang + GLM
+        let
+            build7(be) = begin
+                s = Simulation(
+                    be;
+                    dim = 3,
+                    n_comp = 3,
+                    N = (12, 12, 12),
+                    bounds = ((FT(0), FT(2 * pi)), (FT(0), FT(2 * pi)), (FT(0), FT(2 * pi))),
+                    collision = HRRCollision(; tau = FT(0.56), FT = FT),
+                    mhd = true,
+                    tau_g = FT(0.56),
+                    compressible = true,
+                    gamma = FT(5 / 3),
+                    cubic_defect = true,
+                    shock_sensor = true,
+                    glm = true,
+                    use_ka_on_cpu = true,
+                    FT = FT,
+                )
+                init_fields!(
+                    s;
+                    rho = FT(1),
+                    u = x -> (
+                        -FT(0.1) * sin(x[2]), FT(0.1) * sin(x[1]), FT(0.05) * sin(x[3]),
+                    ),
+                    p = FT(0.25),
+                    B = x -> (
+                        -FT(0.1) * sin(x[2]), FT(0.1) * sin(FT(2) * x[1]), FT(0.04) * cos(x[3]),
+                    ),
+                )
+                s
+            end
+            sc = build7(cpu)
+            sg = build7(gpu)
+            run_simulation!(sc; nsteps = 8)
+            run_simulation!(sg; nsteps = 8)
+            LBM.device_synchronize(gpu)
+            _compare_sim_parity(sc, sg, tol)
+            @test Adapt.adapt(Array, sg.state).f.a isa Array
+            @test Adapt.adapt(Array, sg.work).grad_u isa Array
+        end
+
+        # 8. 3D3C Supersonic Magnetized Sphere + DipoleField + Callbacks + JLD2/VTK I/O
+        let
+            build8(be) = begin
+                dip = DipoleField(
+                    (FT(0), FT(0), -FT(0.18) * FT(0.28)^3), (FT(-0.2), FT(0), FT(0));
+                    r_min = FT(0.08), FT = FT,
+                )
+                obs = SphereObstacle(
+                    (FT(-0.2), FT(0), FT(0)), FT(0.28);
+                    thermal_bc = :adiabatic, magnetic_bc = :insulating, FT = FT,
+                )
+                p_inf = FT(0.18)^2 / FT(5 / 3)
+                bcs = DomainBoundaries(
+                    3;
+                    faces = (
+                        SupersonicInflowBoundary(
+                            FT(1), (FT(0.27), FT(0), FT(0)), p_inf;
+                            B_in = (FT(0), FT(0), FT(0.015)), dim = 3, n_comp = 3, FT = FT,
+                        ),
+                        ExtrapolationOutflowBoundary(; FT = FT),
+                        ExtrapolationOutflowBoundary(; FT = FT),
+                        ExtrapolationOutflowBoundary(; FT = FT),
+                        ExtrapolationOutflowBoundary(; FT = FT),
+                        ExtrapolationOutflowBoundary(; FT = FT),
+                    ),
+                )
+                s = Simulation(
+                    be;
+                    dim = 3,
+                    n_comp = 3,
+                    N = (16, 12, 12),
+                    bounds = ((FT(-1), FT(1)), (FT(-0.75), FT(0.75)), (FT(-0.75), FT(0.75))),
+                    collision = HRRCollision(; tau = FT(0.56), FT = FT),
+                    bcs = bcs,
+                    mhd = true,
+                    tau_g = FT(0.58),
+                    compressible = true,
+                    gamma = FT(5 / 3),
+                    cubic_defect = true,
+                    shock_sensor = true,
+                    glm = true,
+                    field_splitting = dip,
+                    obstacles = obs,
+                    use_ka_on_cpu = true,
+                    FT = FT,
+                )
+                init_fields!(
+                    s; rho = FT(1), u = (FT(0.27), FT(0), FT(0)), p = p_inf, B = (FT(0), FT(0), FT(0.015)),
+                )
+                s
+            end
+            sc = build8(cpu)
+            sg = build8(gpu)
+            cb_cons = ConservationCallback(4)
+            cb_sum = SummaryCallback(4; io = devnull)
+            run_simulation!(sc; nsteps = 8)
+            run_simulation!(sg; nsteps = 8, callbacks = (cb_cons, cb_sum))
+            LBM.device_synchronize(gpu)
+            @test length(cb_cons.history) == 2
+            _compare_sim_parity(sc, sg, tol)
+            @test abs(compute_total_mass(sc) - compute_total_mass(sg)) <= tol
+            @test abs(compute_total_energy(sc) - compute_total_energy(sg)) <= tol
+            @test abs(compute_divergence_B(sc).l2 - compute_divergence_B(sg).l2) <= tol
+            @test maximum(abs, compute_obstacle_force(sc) .- compute_obstacle_force(sg)) <= tol
+
+            mktempdir() do d
+                ckpt = save_checkpoint(sg, joinpath(d, "gpu_ckpt_$(FT).jld2"))
+                sg_res = load_checkpoint(ckpt, gpu)
+                run_simulation!(sg; nsteps = 3)
+                run_simulation!(sg_res; nsteps = 3)
+                LBM.device_synchronize(gpu)
+                @test maximum(abs, Array(sg.state.fields.rho) .- Array(sg_res.state.fields.rho)) == zero(FT)
+                @test maximum(abs, Array(sg.state.fields.B) .- Array(sg_res.state.fields.B)) == zero(FT)
+
+                vtk_files = write_vtk_fields(sg, joinpath(d, "gpu_field_$(FT)"))
+                vtk_data = load_vtk_fields(vtk_files[1])
+                ir = interior_ranges(sg.grid)
+                @test eltype(vtk_data.rho) === Float64
+                @test maximum(abs, vtk_data.rho .- Float64.(Array(sg.state.fields.rho)[ir...])) <=
+                    Float64(eps(FT)) * 10.0
+            end
+        end
+
+        GC.gc(true)
+        cuda_mod.reclaim()
+    end
+    return nothing
+end
+
+@testset "BackendServices, Adapt Structures & Float32 Host Parity" begin
+    @testset "BackendServices CPU Defaults & isbits Adapt" begin
+        ws = device_workspace(CPU(), Float64, 4, 4)
+        @test ws isa Matrix{Float64}
+        @test size(ws) == (4, 4)
+        @test all(iszero, ws)
+
+        pb1 = pinned_buffer(Float32, 8)
+        pb2 = pinned_buffer(CPU(), Float32, 8)
+        @test pb1 isa Vector{Float32}
+        @test pb2 isa Vector{Float32}
+        @test length(pb1) == 8 && length(pb2) == 8
+
+        src = Float64[1.0, 2.0, 3.0, 4.0]
+        dst = zeros(Float64, 4)
+        stage_to_host!(dst, src)
+        @test dst == src
+        @test LBM.device_synchronize(CPU()) === nothing
+        @test device_kind(CPU()) isa String
+
+        @test isbitstype(typeof(UniformGrid((8, 8))))
+        @test isbitstype(typeof(D1Q3()))
+        @test isbitstype(typeof(D2Q9()))
+        @test isbitstype(typeof(D3Q19()))
+        @test isbitstype(typeof(D3Q27()))
+        @test isbitstype(typeof(D3Q7()))
+        @test isbitstype(typeof(BGKCollision()))
+        @test isbitstype(typeof(TRTCollision()))
+        @test isbitstype(typeof(MRTCollision()))
+        @test isbitstype(typeof(HRRCollision()))
+        @test isbitstype(typeof(UniformBackgroundField((0.1, 0.0, 0.0))))
+        @test isbitstype(typeof(LineDipole2D((0.0, -0.01))))
+        @test isbitstype(typeof(DipoleField((0.0, 0.0, -0.01))))
+
+        bcs = DomainBoundaries(
+            2;
+            faces = (
+                RegularizedInflowBoundary(x -> (0.05 * x[2], 0.0, 0.0)),
+                ExtrapolationOutflowBoundary(; sponge_width = 4, sigma_sponge = 0.2),
+                BounceBackBoundary((0.0, 0.0, 0.0)),
+                BounceBackBoundary((0.0, 0.0, 0.0)),
+            ),
+        )
+        obs = CylinderObstacle((0.4, 0.5), 0.12)
+        sim = Simulation(
+            CPU();
+            dim = 2,
+            n_comp = 3,
+            N = (16, 12),
+            bounds = ((0.0, 1.0), (0.0, 0.75)),
+            bcs = bcs,
+            mhd = true,
+            tau_g = 0.7,
+            compressible = true,
+            shock_sensor = true,
+            glm = true,
+            obstacles = obs,
+        )
+        @test isbitstype(typeof(sim.comp_params))
+        @test Adapt.adapt(Array, sim.grid) === sim.grid
+        @test Adapt.adapt(Array, sim.state) isa StateBundle
+        @test Adapt.adapt(Array, sim.work) isa StepWorkspace
+        @test Adapt.adapt(Array, sim.bcs) isa DomainBoundaries
+        @test Adapt.adapt(Array, sim.obstacles) isa ObstacleBundle
+        @test Adapt.adapt(Array, sim.obstacles.links_f) isa BoundaryLinkList
+        @test Adapt.adapt(Array, sim.obstacles.links_t) isa BoundaryLinkList
+        @test Adapt.adapt(Array, sim.obstacles.solid_bmap) isa SolidBoundaryMap
+    end
+
+    @testset "Float32 vs Float64 Host KA Parity" begin
+        # 1D3C Brio-Wu (exercising 1D KA boundary kernels in Float32 & Float64)
+        let
+            run_bw(FT) = begin
+                Su = FT(8.0)
+                bcs = DomainBoundaries(
+                    1;
+                    faces = (
+                        ExtrapolationOutflowBoundary(; FT = FT),
+                        ExtrapolationOutflowBoundary(; FT = FT),
+                    ),
+                )
+                s = Simulation(
+                    CPU();
+                    dim = 1,
+                    n_comp = 3,
+                    N = 64,
+                    bounds = ((FT(0), FT(1)),),
+                    collision = HRRCollision(; tau = FT(0.52), sigma = FT(0.98), FT = FT),
+                    bcs = bcs,
+                    mhd = true,
+                    tau_g = FT(0.52),
+                    compressible = true,
+                    gamma = FT(2.0),
+                    shock_sensor = true,
+                    cubic_defect = true,
+                    glm = true,
+                    use_ka_on_cpu = true,
+                    FT = FT,
+                )
+                init_fields!(
+                    s;
+                    rho = x -> x[1] < FT(0.5) ? FT(1.0) : FT(0.125),
+                    u = (FT(0), FT(0), FT(0)),
+                    p = x -> (x[1] < FT(0.5) ? FT(1.0) : FT(0.1)) / (Su * Su),
+                    B = x -> (
+                        FT(0.75) / Su,
+                        (x[1] < FT(0.5) ? FT(0.8) : -FT(0.8)) / Su,
+                        (x[1] < FT(0.5) ? FT(0.6) : -FT(0.6)) / Su,
+                    ),
+                )
+                run_simulation!(s; nsteps = 15)
+                s
+            end
+            s64 = run_bw(Float64)
+            s32 = run_bw(Float32)
+            @test eltype(s32.state.fields.rho) === Float32
+            @test s64.work.floor_hits[1] == 0
+            @test s32.work.floor_hits[1] == 0
+            ir = interior_ranges(s64.grid)
+            @test maximum(abs, Float64.(s32.state.fields.rho[ir...]) .- s64.state.fields.rho[ir...]) < 1.0e-4
+            @test maximum(abs, Float64.(s32.state.fields.B[ir..., :]) .- s64.state.fields.B[ir..., :]) < 1.0e-4
+        end
+
+        # 2D2C Bouzidi Cylinder (Float32 vs Float64)
+        let
+            run_cyl(FT) = begin
+                bcs = DomainBoundaries(
+                    2;
+                    faces = (
+                        RegularizedInflowBoundary(x -> (FT(0.12) * x[2] * (FT(1) - x[2]), FT(0))),
+                        ExtrapolationOutflowBoundary(; sponge_width = 6, sigma_sponge = FT(0.2), FT = FT),
+                        BounceBackBoundary((FT(0), FT(0)); FT = FT),
+                        BounceBackBoundary((FT(0), FT(0)); FT = FT),
+                    ),
+                )
+                obs = CylinderObstacle((FT(0.5), FT(0.48)), FT(0.15); FT = FT)
+                s = Simulation(
+                    CPU();
+                    dim = 2,
+                    N = (32, 16),
+                    bounds = ((FT(0), FT(2)), (FT(0), FT(1))),
+                    collision = TRTCollision(; tau = FT(0.65), FT = FT),
+                    bcs = bcs,
+                    obstacles = obs,
+                    use_ka_on_cpu = true,
+                    FT = FT,
+                )
+                init_fields!(s; rho = FT(1), u = (FT(0.02), FT(0)))
+                run_simulation!(s; nsteps = 10)
+                s
+            end
+            s64 = run_cyl(Float64)
+            s32 = run_cyl(Float32)
+            @test eltype(s32.state.fields.rho) === Float32
+            ir = interior_ranges(s64.grid)
+            @test maximum(abs, Float64.(s32.state.fields.rho[ir...]) .- s64.state.fields.rho[ir...]) < 1.0e-4
+            @test maximum(abs, Float64.(s32.state.fields.u[ir..., :]) .- s64.state.fields.u[ir..., :]) < 1.0e-4
+        end
+    end
+end
+
+const _HAS_FUNCTIONAL_CUDA = _cuda_available()
+
+@testset "LBMCUDAExt GPU Parity (FP64 & FP32, allowscalar=false)" begin
+    if !_HAS_FUNCTIONAL_CUDA
+        @test_skip "CUDA.jl unavailable or no functional device"
+    else
+        cuda_mod = getfield(@__MODULE__, :CUDA)
+        Base.invokelatest(_run_cuda_device_tests, cuda_mod)
+    end
+end

@@ -1158,6 +1158,16 @@ function _apply_face_pop_bc!(
     return nothing
 end
 
+@kernel function _bb_face_1d_kernel!(
+        pop_src, @Const(rho_arr), lat::VelocitySet{1, Q, FT}, u_wall::SVector{C, FT},
+        k_b::Int, inward_sign::Int
+    ) where {Q, C, FT}
+    idx = @index(Global, Linear)
+    if idx == 1
+        _cell_bounce_back!(pop_src, rho_arr, CartesianIndex(k_b), lat, u_wall, 1, inward_sign)
+    end
+end
+
 function _apply_face_pop_bc!(
         bc::WallBounceDomainBC,
         pop_src,
@@ -1174,7 +1184,12 @@ function _apply_face_pop_bc!(
     h = grid.halo
     k_b = side == 1 ? (h + 1) : (h + grid.N[1])
     inward = side == 1 ? 1 : -1
-    _cell_bounce_back!(pop_src, rho_arr, CartesianIndex(k_b), lat, bc.u_wall, 1, inward)
+    if !use_ka && backend isa CPU && pop_src isa Array
+        _cell_bounce_back!(pop_src, rho_arr, CartesianIndex(k_b), lat, bc.u_wall, 1, inward)
+    else
+        k = _bb_face_1d_kernel!(backend)
+        k(pop_src, rho_arr, lat, bc.u_wall, k_b, inward; ndrange = (1,))
+    end
     return nothing
 end
 
@@ -1244,6 +1259,15 @@ function _apply_face_pop_bc!(
     return nothing
 end
 
+@kernel function _fs_face_1d_kernel!(
+        pop_src, lat::VelocitySet{1, Q, FT}, refl::SVector{Q, Int}, k_b::Int, inward_sign::Int
+    ) where {Q, FT}
+    idx = @index(Global, Linear)
+    if idx == 1
+        _cell_free_slip!(pop_src, CartesianIndex(k_b), lat, refl, 1, inward_sign)
+    end
+end
+
 function _apply_face_pop_bc!(
         ::FreeSlipBoundary,
         pop_src,
@@ -1261,7 +1285,12 @@ function _apply_face_pop_bc!(
     k_b = side == 1 ? (h + 1) : (h + grid.N[1])
     inward = side == 1 ? 1 : -1
     refl = _specular_map(lat, 1)
-    _cell_free_slip!(pop_src, CartesianIndex(k_b), lat, refl, 1, inward)
+    if !use_ka && backend isa CPU && pop_src isa Array
+        _cell_free_slip!(pop_src, CartesianIndex(k_b), lat, refl, 1, inward)
+    else
+        k = _fs_face_1d_kernel!(backend)
+        k(pop_src, lat, refl, k_b, inward; ndrange = (1,))
+    end
     return nothing
 end
 
@@ -1338,6 +1367,15 @@ end
 @inline _pop_reg_spec(bc::RegularizedInflowBoundary) = bc.profile
 @inline _pop_reg_spec(bc::RegularizedOutflowBoundary) = bc
 
+@kernel function _reg_face_1d_kernel!(
+        pop_src, @Const(u_arr), lat::VelocitySet{1, Q, FT}, spec, k_b::Int, inward_sign::Int, vc::Val{C}
+    ) where {Q, FT, C}
+    idx = @index(Global, Linear)
+    if idx == 1
+        _cell_regularized_bc!(pop_src, u_arr, CartesianIndex(k_b), lat, spec, 1, inward_sign, 1, 1, vc)
+    end
+end
+
 function _apply_face_pop_bc!(
         bc::Union{RegularizedInflowBoundary, RegularizedOutflowBoundary},
         pop_src,
@@ -1355,7 +1393,12 @@ function _apply_face_pop_bc!(
     k_b = side == 1 ? (h + 1) : (h + grid.N[1])
     inward = side == 1 ? 1 : -1
     spec = _pop_reg_spec(bc)
-    _cell_regularized_bc!(pop_src, u_arr, CartesianIndex(k_b), lat, spec, 1, inward, 1, 1, vc)
+    if !use_ka && backend isa CPU && pop_src isa Array
+        _cell_regularized_bc!(pop_src, u_arr, CartesianIndex(k_b), lat, spec, 1, inward, 1, 1, vc)
+    else
+        k = _reg_face_1d_kernel!(backend)
+        k(pop_src, u_arr, lat, spec, k_b, inward, vc; ndrange = (1,))
+    end
     return nothing
 end
 
@@ -1643,6 +1686,13 @@ function _apply_face_vel_bc!(::PeriodicBoundary, u, grid, axis, side, vc, backen
     return nothing
 end
 
+@kernel function _vel_face_1d_kernel!(u, vspec, k_g::Int, k_b::Int, k_2::Int, vc::Val{C}) where {C}
+    idx = @index(Global, Linear)
+    if idx == 1
+        _set_ghost_u_cell!(u, CartesianIndex(k_g), CartesianIndex(k_b), CartesianIndex(k_2), vspec, 1, vc)
+    end
+end
+
 function _apply_face_vel_bc!(
         bc::NonPeriodicDomainBC, u, grid::UniformGrid{1, FT}, axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool
     ) where {FT, C}
@@ -1652,7 +1702,12 @@ function _apply_face_vel_bc!(
     k_g = side == 1 ? h : (h + Nx + 1)
     k_2 = side == 1 ? min(h + 2, h + Nx) : max(h + Nx - 1, h + 1)
     vspec = _vel_bc_spec(bc)
-    _set_ghost_u_cell!(u, CartesianIndex(k_g), CartesianIndex(k_b), CartesianIndex(k_2), vspec, 1, vc)
+    if !use_ka && backend isa CPU && u isa Array
+        _set_ghost_u_cell!(u, CartesianIndex(k_g), CartesianIndex(k_b), CartesianIndex(k_2), vspec, 1, vc)
+    else
+        k = _vel_face_1d_kernel!(backend)
+        k(u, vspec, k_g, k_b, k_2, vc; ndrange = (1,))
+    end
     return nothing
 end
 
@@ -1726,6 +1781,9 @@ function apply_velocity_bcs!(
     else
         _apply_face_vel_bc!(bcs.faces[1], u, grid, 1, 1, vc, backend, use_ka)
         _apply_face_vel_bc!(bcs.faces[2], u, grid, 1, 2, vc, backend, use_ka)
+    end
+    if use_ka || !(backend isa CPU)
+        synchronize(backend)
     end
     return nothing
 end
@@ -1939,6 +1997,15 @@ function _apply_face_phi_bc!(
     return nothing
 end
 
+@kernel function _phi_abb_face_1d_kernel!(
+        phi_src, @Const(rho_arr), lat_t::VelocitySet{1, Qt, FT}, u_wa::FT, k_b::Int, inward_sign::Int
+    ) where {Qt, FT}
+    idx = @index(Global, Linear)
+    if idx == 1
+        _cell_phi_abb!(phi_src, rho_arr, CartesianIndex(k_b), lat_t, u_wa, 1, inward_sign)
+    end
+end
+
 function _apply_face_phi_bc!(
         bc::WallBounceDomainBC, phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0,
         grid::UniformGrid{1, FT}, lat_t::VelocitySet{1, Qt, FT},
@@ -1948,7 +2015,12 @@ function _apply_face_phi_bc!(
     k_b = side == 1 ? (h + 1) : (h + grid.N[1])
     inward = side == 1 ? 1 : -1
     @inbounds u_wa = FT(bc.u_wall[a_comp])
-    _cell_phi_abb!(phi_src, rho_arr, CartesianIndex(k_b), lat_t, u_wa, 1, inward)
+    if !use_ka && backend isa CPU && phi_src isa Array
+        _cell_phi_abb!(phi_src, rho_arr, CartesianIndex(k_b), lat_t, u_wa, 1, inward)
+    else
+        k = _phi_abb_face_1d_kernel!(backend)
+        k(phi_src, rho_arr, lat_t, u_wa, k_b, inward; ndrange = (1,))
+    end
     return nothing
 end
 
@@ -1981,11 +2053,7 @@ function _apply_face_phi_bc!(
         grid::UniformGrid{1, FT}, lat_t::VelocitySet{1, Qt, FT},
         axis::Int, side::Int, a_comp::Int, vc::Val{C}, vmhd, vsplit, backend, use_ka::Bool
     ) where {Qt, FT, C}
-    h = grid.halo
-    k_b = side == 1 ? (h + 1) : (h + grid.N[1])
-    inward = side == 1 ? 1 : -1
-    refl = _specular_map(lat_t, 1)
-    _cell_free_slip!(phi_src, CartesianIndex(k_b), lat_t, refl, 1, inward)
+    _apply_face_pop_bc!(FreeSlipBoundary(), phi_src, rho_arr, u_arr, grid, lat_t, axis, side, vc, backend, use_ka)
     return nothing
 end
 
@@ -1998,6 +2066,20 @@ function _apply_face_phi_bc!(
     return nothing
 end
 
+@kernel function _phi_reg_1d_kernel!(
+        phi_src, @Const(rho_arr), @Const(u_arr), @Const(B_arr), @Const(B0_arr), inv_mu0::FT,
+        lat_t::VelocitySet{1, Qt, FT}, spec, k_b::Int, inward_sign::Int, a_comp::Int,
+        vc::Val{C}, vmhd::Val{HasMHD}, vsplit::Val{SplitB0}
+    ) where {Qt, FT, C, HasMHD, SplitB0}
+    idx = @index(Global, Linear)
+    if idx == 1
+        _cell_phi_reg_bc!(
+            phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, CartesianIndex(k_b), lat_t, spec,
+            1, inward_sign, 1, 1, a_comp, vc, vmhd, vsplit,
+        )
+    end
+end
+
 function _apply_face_phi_bc!(
         bc::Union{RegularizedInflowBoundary, RegularizedOutflowBoundary},
         phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0::FT,
@@ -2008,10 +2090,18 @@ function _apply_face_phi_bc!(
     k_b = side == 1 ? (h + 1) : (h + grid.N[1])
     inward = side == 1 ? 1 : -1
     spec = _pop_reg_spec(bc)
-    _cell_phi_reg_bc!(
-        phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, CartesianIndex(k_b), lat_t, spec,
-        1, inward, 1, 1, a_comp, vc, vmhd, vsplit,
-    )
+    if !use_ka && backend isa CPU && phi_src isa Array
+        _cell_phi_reg_bc!(
+            phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, CartesianIndex(k_b), lat_t, spec,
+            1, inward, 1, 1, a_comp, vc, vmhd, vsplit,
+        )
+    else
+        k = _phi_reg_1d_kernel!(backend)
+        k(
+            phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, lat_t, spec, k_b, inward,
+            a_comp, vc, vmhd, vsplit; ndrange = (1,),
+        )
+    end
     return nothing
 end
 
@@ -2549,6 +2639,15 @@ function _apply_face_mag_bc!(
     return nothing
 end
 
+@kernel function _mag_face_1d_kernel!(
+        g_src, lat_m::VelocitySet{1, Qm, FT}, refl::SVector{Qm, Int}, mspec, k_b::Int, inward_sign::Int, vc::Val{C}
+    ) where {Qm, FT, C}
+    idx = @index(Global, Linear)
+    if idx == 1
+        _cell_mag_face_bc!(g_src, CartesianIndex(k_b), lat_m, refl, mspec, 1, inward_sign, vc)
+    end
+end
+
 function _apply_face_mag_bc!(
         bc::NonPeriodicDomainBC, g_src, grid::UniformGrid{1, FT}, lat_m::VelocitySet{1, Qm, FT},
         axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool
@@ -2558,7 +2657,12 @@ function _apply_face_mag_bc!(
     inward = side == 1 ? 1 : -1
     refl = _specular_map(lat_m, 1)
     mspec = _mag_bc_spec(bc)
-    _cell_mag_face_bc!(g_src, CartesianIndex(k_b), lat_m, refl, mspec, 1, inward, vc)
+    if !use_ka && backend isa CPU && g_src isa Array
+        _cell_mag_face_bc!(g_src, CartesianIndex(k_b), lat_m, refl, mspec, 1, inward, vc)
+    else
+        k = _mag_face_1d_kernel!(backend)
+        k(g_src, lat_m, refl, mspec, k_b, inward, vc; ndrange = (1,))
+    end
     return nothing
 end
 
@@ -3169,19 +3273,42 @@ function _apply_face_energy_bc!(
     return nothing
 end
 
+@kernel function _energy_face_1d_kernel!(
+        h_src, @Const(rho_arr), @Const(u_arr), @Const(p_arr), @Const(B_arr), @Const(B0_arr),
+        lat::VelocitySet{1, Q, FT}, refl::SVector{Q, Int}, bc,
+        cparams::CompressibleParams{1, C, FT}, k_b::Int, inward_sign::Int, vc::Val{C}
+    ) where {Q, C, FT}
+    idx = @index(Global, Linear)
+    if idx == 1
+        _cell_energy_face_bc!(
+            h_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, CartesianIndex(k_b), lat, refl, bc, cparams,
+            1, inward_sign, vc,
+        )
+    end
+end
+
 function _apply_face_energy_bc!(
         bc::NonPeriodicDomainBC, h_src, rho_arr, u_arr, p_arr, B_arr, B0_arr,
         grid::UniformGrid{1, FT}, lat::VelocitySet{1, Q, FT},
         cparams::CompressibleParams{1, C, FT}, axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool
     ) where {Q, C, FT}
+    if bc isa FreeSlipBoundary
+        _apply_face_pop_bc!(bc, h_src, rho_arr, u_arr, grid, lat, axis, side, vc, backend, use_ka)
+        return nothing
+    end
     h = grid.halo
     k_b = side == 1 ? (h + 1) : (h + grid.N[1])
     inward = side == 1 ? 1 : -1
     refl = _specular_map(lat, 1)
-    _cell_energy_face_bc!(
-        h_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, CartesianIndex(k_b), lat, refl, bc, cparams,
-        1, inward, vc,
-    )
+    if !use_ka && backend isa CPU && h_src isa Array
+        _cell_energy_face_bc!(
+            h_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, CartesianIndex(k_b), lat, refl, bc, cparams,
+            1, inward, vc,
+        )
+    else
+        k = _energy_face_1d_kernel!(backend)
+        k(h_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, lat, refl, bc, cparams, k_b, inward, vc; ndrange = (1,))
+    end
     return nothing
 end
 
@@ -3564,6 +3691,20 @@ function _apply_face_comp_macro_bc!(
     return nothing
 end
 
+@kernel function _comp_macro_1d_kernel!(
+        rho_arr, u_arr, p_arr, T_arr, B_arr, bc, cparams::CompressibleParams{1, C, FT},
+        k_g::Int, k_b::Int, k_2::Int, vc::Val{C}
+    ) where {C, FT}
+    idx = @index(Global, Linear)
+    if idx == 1
+        _set_ghost_macro_cell!(
+            rho_arr, u_arr, p_arr, T_arr, B_arr,
+            CartesianIndex(k_g), CartesianIndex(k_b), CartesianIndex(k_2),
+            bc, cparams, 1, vc,
+        )
+    end
+end
+
 function _apply_face_comp_macro_bc!(
         bc::NonPeriodicDomainBC, rho_arr, u_arr, p_arr, T_arr, B_arr,
         grid::UniformGrid{1, FT}, cparams::CompressibleParams{1, C, FT},
@@ -3574,11 +3715,16 @@ function _apply_face_comp_macro_bc!(
     k_b = side == 1 ? (h + 1) : (h + Nx)
     k_g = side == 1 ? h : (h + Nx + 1)
     k_2 = side == 1 ? min(h + 2, h + Nx) : max(h + Nx - 1, h + 1)
-    _set_ghost_macro_cell!(
-        rho_arr, u_arr, p_arr, T_arr, B_arr,
-        CartesianIndex(k_g), CartesianIndex(k_b), CartesianIndex(k_2),
-        bc, cparams, 1, vc,
-    )
+    if !use_ka && backend isa CPU && rho_arr isa Array
+        _set_ghost_macro_cell!(
+            rho_arr, u_arr, p_arr, T_arr, B_arr,
+            CartesianIndex(k_g), CartesianIndex(k_b), CartesianIndex(k_2),
+            bc, cparams, 1, vc,
+        )
+    else
+        k = _comp_macro_1d_kernel!(backend)
+        k(rho_arr, u_arr, p_arr, T_arr, B_arr, bc, cparams, k_g, k_b, k_2, vc; ndrange = (1,))
+    end
     return nothing
 end
 
@@ -3672,6 +3818,16 @@ function _apply_face_psi_bc!(::PeriodicBoundary, psi_arr, grid, axis::Int, side:
     return nothing
 end
 
+@kernel function _psi_face_1d_kernel!(psi_arr, val_or_copy, is_inflow::Bool, h::Int, k_b::Int, k0::Int)
+    idx = @index(Global, Linear)
+    if idx == 1
+        pv = is_inflow ? val_or_copy : _get_rho(psi_arr, CartesianIndex(k_b))
+        @inbounds for g in 1:h
+            _set_scalar!(psi_arr, CartesianIndex(k0 + g), pv)
+        end
+    end
+end
+
 function _apply_face_psi_bc!(
         bc::Union{NonPeriodicDomainBC, SupersonicInflowBoundary, ExtrapolationOutflowBoundary},
         psi_arr, grid::UniformGrid{1, FT}, axis::Int, side::Int, backend, use_ka::Bool
@@ -3680,9 +3836,16 @@ function _apply_face_psi_bc!(
     Nx = grid.N[1]
     k_b = side == 1 ? (h + 1) : (h + Nx)
     k0 = side == 1 ? 0 : (h + Nx)
-    pv = bc isa SupersonicInflowBoundary ? FT(bc.psi_in) : _get_rho(psi_arr, CartesianIndex(k_b))
-    for g in 1:h
-        _set_scalar!(psi_arr, CartesianIndex(k0 + g), pv)
+    is_inflow = bc isa SupersonicInflowBoundary
+    cval = is_inflow ? FT(bc.psi_in) : zero(FT)
+    if !use_ka && backend isa CPU && psi_arr isa Array
+        pv = is_inflow ? cval : _get_rho(psi_arr, CartesianIndex(k_b))
+        for g in 1:h
+            _set_scalar!(psi_arr, CartesianIndex(k0 + g), pv)
+        end
+    else
+        k = _psi_face_1d_kernel!(backend)
+        k(psi_arr, cval, is_inflow, h, k_b, k0; ndrange = (1,))
     end
     return nothing
 end
@@ -3947,6 +4110,16 @@ end
     _cell_compressible_bounce_back!(pop_src, rho_arr, p_arr, I_b, lat, bc, cparams, axis, inward_sign)
 end
 
+@kernel function _comp_bb_face_1d_kernel!(
+        pop_src, @Const(rho_arr), @Const(p_arr), lat::VelocitySet{1, Q, FT}, bc,
+        cparams::CompressibleParams{1, C, FT}, k_b::Int, inward_sign::Int
+    ) where {Q, C, FT}
+    idx = @index(Global, Linear)
+    if idx == 1
+        _cell_compressible_bounce_back!(pop_src, rho_arr, p_arr, CartesianIndex(k_b), lat, bc, cparams, 1, inward_sign)
+    end
+end
+
 function _apply_face_comp_pop_bc!(
         bc::WallBounceDomainBC,
         pop_src,
@@ -3965,9 +4138,14 @@ function _apply_face_comp_pop_bc!(
     h = grid.halo
     k_b = side == 1 ? (h + 1) : (h + grid.N[1])
     inward = side == 1 ? 1 : -1
-    _cell_compressible_bounce_back!(
-        pop_src, rho_arr, p_arr, CartesianIndex(k_b), lat, bc, cparams, 1, inward,
-    )
+    if !use_ka && backend isa CPU && pop_src isa Array
+        _cell_compressible_bounce_back!(
+            pop_src, rho_arr, p_arr, CartesianIndex(k_b), lat, bc, cparams, 1, inward,
+        )
+    else
+        k = _comp_bb_face_1d_kernel!(backend)
+        k(pop_src, rho_arr, p_arr, lat, bc, cparams, k_b, inward; ndrange = (1,))
+    end
     return nothing
 end
 
@@ -4288,13 +4466,23 @@ end
     end
 end
 
+@kernel function _const_pop_1d_kernel!(pop_src, pop_eq::SVector{Q, FT}, k0::Int) where {Q, FT}
+    g = @index(Global, Linear)
+    _write_pop_vec_cell!(pop_src, CartesianIndex(k0 + g), pop_eq)
+end
+
 function _fill_const_pop_face!(
         pop_src, pop_eq::SVector{Q, FT}, grid::UniformGrid{1, FT}, axis::Int, side::Int, backend, use_ka::Bool
     ) where {Q, FT}
     h = grid.halo
     k0 = side == 1 ? 0 : (h + grid.N[1])
-    for g in 1:h
-        _write_pop_vec_cell!(pop_src, CartesianIndex(k0 + g), pop_eq)
+    if !use_ka && backend isa CPU && pop_src isa Array
+        for g in 1:h
+            _write_pop_vec_cell!(pop_src, CartesianIndex(k0 + g), pop_eq)
+        end
+    else
+        k = _const_pop_1d_kernel!(backend)
+        k(pop_src, pop_eq, k0; ndrange = (h,))
     end
     return nothing
 end
@@ -4343,6 +4531,11 @@ function _fill_const_pop_face!(
     return nothing
 end
 
+@kernel function _extrap_pop_1d_kernel!(pop_src, Q::Int, k_b::Int, k0::Int)
+    g = @index(Global, Linear)
+    _copy_pop_cell!(pop_src, CartesianIndex(k0 + g), CartesianIndex(k_b), Q)
+end
+
 function _extrap_pop_face!(
         pop_src, grid::UniformGrid{1, FT}, Q::Int, axis::Int, side::Int, backend, use_ka::Bool
     ) where {FT}
@@ -4350,9 +4543,14 @@ function _extrap_pop_face!(
     Nx = grid.N[1]
     k_b = side == 1 ? (h + 1) : (h + Nx)
     k0 = side == 1 ? 0 : (h + Nx)
-    I_b = CartesianIndex(k_b)
-    for g in 1:h
-        _copy_pop_cell!(pop_src, CartesianIndex(k0 + g), I_b, Q)
+    if !use_ka && backend isa CPU && pop_src isa Array
+        I_b = CartesianIndex(k_b)
+        for g in 1:h
+            _copy_pop_cell!(pop_src, CartesianIndex(k0 + g), I_b, Q)
+        end
+    else
+        k = _extrap_pop_1d_kernel!(backend)
+        k(pop_src, Q, k_b, k0; ndrange = (h,))
     end
     return nothing
 end
@@ -4475,6 +4673,24 @@ end
     end
 end
 
+@kernel function _sponge_pop_1d_kernel!(
+        pop_src,
+        @Const(u_arr),
+        lat::VelocitySet{1, Q, FT},
+        k_edge::Int,
+        step_in::Int,
+        outward_sign::Int,
+        W::Int,
+        sigma::FT,
+        vc::Val{C},
+    ) where {Q, FT, C}
+    idx = @index(Global, Linear)
+    dist = idx - 1
+    inv_W = one(FT) / FT(W)
+    s = sigma * ((FT(W - dist) * inv_W)^2)
+    _sponge_cell!(pop_src, u_arr, CartesianIndex(k_edge + step_in * dist), lat, 1, outward_sign, s, vc)
+end
+
 function _sponge_pop_face!(
         pop_src,
         u_arr,
@@ -4494,10 +4710,15 @@ function _sponge_pop_face!(
     k_edge = side == 1 ? (h + 1) : (h + grid.N[1])
     step_in = side == 1 ? 1 : -1
     outward_sign = side == 1 ? -1 : 1
-    inv_W = one(FT) / FT(W)
-    for dist in 0:(W - 1)
-        s = sigma * ((FT(W - dist) * inv_W)^2)
-        _sponge_cell!(pop_src, u_arr, CartesianIndex(k_edge + step_in * dist), lat, 1, outward_sign, s, vc)
+    if !use_ka && backend isa CPU && pop_src isa Array
+        inv_W = one(FT) / FT(W)
+        for dist in 0:(W - 1)
+            s = sigma * ((FT(W - dist) * inv_W)^2)
+            _sponge_cell!(pop_src, u_arr, CartesianIndex(k_edge + step_in * dist), lat, 1, outward_sign, s, vc)
+        end
+    else
+        k = _sponge_pop_1d_kernel!(backend)
+        k(pop_src, u_arr, lat, k_edge, step_in, outward_sign, W, sigma, vc; ndrange = (W,))
     end
     return nothing
 end
@@ -4685,6 +4906,16 @@ end
     end
 end
 
+@kernel function _supersonic_split_energy_1d_kernel!(
+        h_src, @Const(B0_arr), bc::SupersonicInflowBoundary{C, FT},
+        lat::VelocitySet{1, Q, FT}, cparams::CompressibleParams{1, C, FT}, k0::Int, vc::Val{C}
+    ) where {Q, C, FT}
+    g = @index(Global, Linear)
+    Ig = CartesianIndex(k0 + g)
+    B0_vec = _read_u_vec(B0_arr, Ig, vc)
+    _write_pop_vec_cell!(h_src, Ig, _supersonic_energy_cell(lat, bc, cparams, B0_vec))
+end
+
 function _apply_split_supersonic_energy_face!(
         bc::SupersonicInflowBoundary{C, FT}, h_src, B0_arr,
         grid::UniformGrid{1, FT}, lat::VelocitySet{1, Q, FT},
@@ -4692,10 +4923,15 @@ function _apply_split_supersonic_energy_face!(
     ) where {Q, C, FT}
     h = grid.halo
     k0 = side == 1 ? 0 : (h + grid.N[1])
-    for g in 1:h
-        Ig = CartesianIndex(k0 + g)
-        B0_vec = _read_u_vec(B0_arr, Ig, vc)
-        _write_pop_vec_cell!(h_src, Ig, _supersonic_energy_cell(lat, bc, cparams, B0_vec))
+    if !use_ka && backend isa CPU && h_src isa Array
+        for g in 1:h
+            Ig = CartesianIndex(k0 + g)
+            B0_vec = _read_u_vec(B0_arr, Ig, vc)
+            _write_pop_vec_cell!(h_src, Ig, _supersonic_energy_cell(lat, bc, cparams, B0_vec))
+        end
+    else
+        k = _supersonic_split_energy_1d_kernel!(backend)
+        k(h_src, B0_arr, bc, lat, cparams, k0, vc; ndrange = (h,))
     end
     return nothing
 end
@@ -4874,6 +5110,11 @@ end
     end
 end
 
+@kernel function _extrap_mag_1d_kernel!(g_src, Qm::Int, C_mag::Int, k_b::Int, k0::Int)
+    g = @index(Global, Linear)
+    _copy_mag_cell!(g_src, CartesianIndex(k0 + g), CartesianIndex(k_b), Qm, C_mag)
+end
+
 function _apply_face_mag_bc!(
         ::ExtrapolationOutflowBoundary, g_src, grid::UniformGrid{1, FT}, lat_m::VelocitySet{1, Qm, FT},
         axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
@@ -4883,9 +5124,14 @@ function _apply_face_mag_bc!(
     Nx = grid.N[1]
     k_b = side == 1 ? (h + 1) : (h + Nx)
     k0 = side == 1 ? 0 : (h + Nx)
-    I_b = CartesianIndex(k_b)
-    for g in 1:h
-        _copy_mag_cell!(g_src, CartesianIndex(k0 + g), I_b, Qm, C_mag)
+    if !use_ka && backend isa CPU && g_src isa Array
+        I_b = CartesianIndex(k_b)
+        for g in 1:h
+            _copy_mag_cell!(g_src, CartesianIndex(k0 + g), I_b, Qm, C_mag)
+        end
+    else
+        k = _extrap_mag_1d_kernel!(backend)
+        k(g_src, Qm, C_mag, k_b, k0; ndrange = (h,))
     end
     return nothing
 end
@@ -4969,6 +5215,11 @@ function _supersonic_mag_matrix(
     )
 end
 
+@kernel function _const_mag_1d_kernel!(g_src, g_mat::SMatrix{Qm, C_mag, FT}, k0::Int) where {Qm, C_mag, FT}
+    g = @index(Global, Linear)
+    _write_mag_eq_cell!(g_src, CartesianIndex(k0 + g), g_mat)
+end
+
 function _apply_face_mag_bc!(
         bc::SupersonicInflowBoundary{C, FT}, g_src, grid::UniformGrid{1, FT}, lat_m::VelocitySet{1, Qm, FT},
         axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool;
@@ -4979,8 +5230,13 @@ function _apply_face_mag_bc!(
         _supersonic_mag_matrix(lat_m, bc, Val(C), ch2, u_shift)
     h = grid.halo
     k0 = side == 1 ? 0 : (h + grid.N[1])
-    for g in 1:h
-        _write_mag_eq_cell!(g_src, CartesianIndex(k0 + g), g_mat)
+    if !use_ka && backend isa CPU && g_src isa Array
+        for g in 1:h
+            _write_mag_eq_cell!(g_src, CartesianIndex(k0 + g), g_mat)
+        end
+    else
+        k = _const_mag_1d_kernel!(backend)
+        k(g_src, g_mat, k0; ndrange = (h,))
     end
     return nothing
 end
@@ -5082,6 +5338,16 @@ end
     end
 end
 
+@kernel function _open_vel_1d_kernel!(u, spec, k_b::Int, k0::Int, vc::Val{C}) where {C}
+    g = @index(Global, Linear)
+    I_g = CartesianIndex(k0 + g)
+    if spec isa SupersonicInflowBoundary
+        _write_vec_cell!(u, I_g, spec.u_in)
+    else
+        _copy_vec_cell!(u, I_g, CartesianIndex(k_b), vc)
+    end
+end
+
 function _apply_face_vel_bc!(
         bc::Union{SupersonicInflowBoundary, ExtrapolationOutflowBoundary},
         u, grid::UniformGrid{1, FT}, axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
@@ -5090,14 +5356,19 @@ function _apply_face_vel_bc!(
     Nx = grid.N[1]
     k_b = side == 1 ? (h + 1) : (h + Nx)
     k0 = side == 1 ? 0 : (h + Nx)
-    I_b = CartesianIndex(k_b)
-    for g in 1:h
-        I_g = CartesianIndex(k0 + g)
-        if bc isa SupersonicInflowBoundary
-            _write_vec_cell!(u, I_g, bc.u_in)
-        else
-            _copy_vec_cell!(u, I_g, I_b, vc)
+    if !use_ka && backend isa CPU && u isa Array
+        I_b = CartesianIndex(k_b)
+        for g in 1:h
+            I_g = CartesianIndex(k0 + g)
+            if bc isa SupersonicInflowBoundary
+                _write_vec_cell!(u, I_g, bc.u_in)
+            else
+                _copy_vec_cell!(u, I_g, I_b, vc)
+            end
         end
+    else
+        k = _open_vel_1d_kernel!(backend)
+        k(u, bc, k_b, k0, vc; ndrange = (h,))
     end
     return nothing
 end
@@ -5219,6 +5490,14 @@ end
     end
 end
 
+@kernel function _open_macro_1d_kernel!(
+        rho_arr, u_arr, p_arr, T_arr, B_arr, bc, cparams::CompressibleParams{1, C, FT},
+        k_b::Int, k0::Int, vc::Val{C}
+    ) where {C, FT}
+    g = @index(Global, Linear)
+    _open_macro_cell!(rho_arr, u_arr, p_arr, T_arr, B_arr, CartesianIndex(k0 + g), CartesianIndex(k_b), bc, cparams, vc)
+end
+
 function _apply_face_comp_macro_bc!(
         bc::Union{SupersonicInflowBoundary, ExtrapolationOutflowBoundary},
         rho_arr, u_arr, p_arr, T_arr, B_arr,
@@ -5229,9 +5508,14 @@ function _apply_face_comp_macro_bc!(
     Nx = grid.N[1]
     k_b = side == 1 ? (h + 1) : (h + Nx)
     k0 = side == 1 ? 0 : (h + Nx)
-    I_b = CartesianIndex(k_b)
-    for g in 1:h
-        _open_macro_cell!(rho_arr, u_arr, p_arr, T_arr, B_arr, CartesianIndex(k0 + g), I_b, bc, cparams, vc)
+    if !use_ka && backend isa CPU && rho_arr isa Array
+        I_b = CartesianIndex(k_b)
+        for g in 1:h
+            _open_macro_cell!(rho_arr, u_arr, p_arr, T_arr, B_arr, CartesianIndex(k0 + g), I_b, bc, cparams, vc)
+        end
+    else
+        k = _open_macro_1d_kernel!(backend)
+        k(rho_arr, u_arr, p_arr, T_arr, B_arr, bc, cparams, k_b, k0, vc; ndrange = (h,))
     end
     return nothing
 end

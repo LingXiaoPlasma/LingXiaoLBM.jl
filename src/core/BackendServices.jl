@@ -1,6 +1,6 @@
 module BackendServices
 
-using KernelAbstractions: CPU, synchronize
+using KernelAbstractions: CPU, KernelAbstractions, get_backend, synchronize
 
 export device_workspace, pinned_buffer, stage_to_host!, device_synchronize, device_kind
 
@@ -19,12 +19,8 @@ function device_workspace(backend, ::Type{T}, dims::Integer...) where {T}
 end
 
 @inline function allocate_backend(backend, ::Type{T}, dims::Integer...) where {T}
-    return KernelAbstractions_allocate(backend, T, dims...)
+    return KernelAbstractions.allocate(backend, T, dims...)
 end
-
-import KernelAbstractions
-@inline KernelAbstractions_allocate(backend, ::Type{T}, dims::Integer...) where {T} =
-    KernelAbstractions.allocate(backend, T, dims...)
 
 """
     pinned_buffer(::Type{T}, dims...) -> AbstractArray
@@ -44,6 +40,10 @@ completion on asynchronous backends.
 """
 function stage_to_host!(dst::AbstractArray, src::AbstractArray)
     copyto!(dst, src)
+    be = get_backend(src)
+    if !(be isa CPU)
+        synchronize(be)
+    end
     return dst
 end
 

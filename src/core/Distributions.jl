@@ -1,6 +1,6 @@
 module Distributions
 
-using Adapt: @adapt_structure
+using Adapt: Adapt
 using KernelAbstractions: KernelAbstractions
 using ..Grids: UniformGrid
 using ..Lattices: VelocitySet
@@ -28,7 +28,11 @@ struct PopulationBuffer{D, Q, FT <: AbstractFloat, Arr <: AbstractArray{FT}}
     b::Arr
 end
 
-@adapt_structure PopulationBuffer
+function Adapt.adapt_structure(to, buf::PopulationBuffer{D, Q, FT}) where {D, Q, FT}
+    a = Adapt.adapt(to, buf.a)
+    b = Adapt.adapt(to, buf.b)
+    return PopulationBuffer{D, Q, FT, typeof(a)}(a, b)
+end
 
 @inline active_src(buf::PopulationBuffer, parity::Bool) = parity ? buf.b : buf.a
 @inline active_dst(buf::PopulationBuffer, parity::Bool) = parity ? buf.a : buf.b
@@ -43,7 +47,13 @@ struct MagneticPopulationBuffer{D, Qm, C_mag, FT <: AbstractFloat, Arr <: Abstra
     b::Arr
 end
 
-@adapt_structure MagneticPopulationBuffer
+function Adapt.adapt_structure(
+        to, buf::MagneticPopulationBuffer{D, Qm, C_mag, FT}
+    ) where {D, Qm, C_mag, FT}
+    a = Adapt.adapt(to, buf.a)
+    b = Adapt.adapt(to, buf.b)
+    return MagneticPopulationBuffer{D, Qm, C_mag, FT, typeof(a)}(a, b)
+end
 
 @inline active_src(buf::MagneticPopulationBuffer, parity::Bool) = parity ? buf.b : buf.a
 @inline active_dst(buf::MagneticPopulationBuffer, parity::Bool) = parity ? buf.a : buf.b
@@ -67,7 +77,20 @@ struct MacroscopicFields{D, C, FT <: AbstractFloat, SArr <: AbstractArray{FT}, V
     shock_sensor::SArr
 end
 
-@adapt_structure MacroscopicFields
+function Adapt.adapt_structure(to, fld::MacroscopicFields{D, C, FT}) where {D, C, FT}
+    rho = Adapt.adapt(to, fld.rho)
+    u = Adapt.adapt(to, fld.u)
+    p = Adapt.adapt(to, fld.p)
+    T = Adapt.adapt(to, fld.T)
+    E_tot = Adapt.adapt(to, fld.E_tot)
+    B = Adapt.adapt(to, fld.B)
+    B0 = Adapt.adapt(to, fld.B0)
+    psi = Adapt.adapt(to, fld.psi)
+    sensor = Adapt.adapt(to, fld.shock_sensor)
+    return MacroscopicFields{D, C, FT, typeof(rho), typeof(u)}(
+        rho, u, p, T, E_tot, B, B0, psi, sensor,
+    )
+end
 
 """
     StateBundle{D, C, FT<:AbstractFloat, FBuf, PhiBuf, HBuf, GBuf, Fields}
@@ -83,7 +106,16 @@ struct StateBundle{D, C, FT <: AbstractFloat, FBuf, PhiBuf, HBuf, GBuf, Fields}
     fields::Fields
 end
 
-@adapt_structure StateBundle
+function Adapt.adapt_structure(to, st::StateBundle{D, C, FT}) where {D, C, FT}
+    f = Adapt.adapt(to, st.f)
+    phi = st.phi === nothing ? nothing : Adapt.adapt(to, st.phi)
+    h = st.h === nothing ? nothing : Adapt.adapt(to, st.h)
+    g = st.g === nothing ? nothing : Adapt.adapt(to, st.g)
+    fields = Adapt.adapt(to, st.fields)
+    return StateBundle{D, C, FT, typeof(f), typeof(phi), typeof(h), typeof(g), typeof(fields)}(
+        f, phi, h, g, fields,
+    )
+end
 
 function allocate_population_buffer(
         backend, grid::UniformGrid{D, FT}, ::VelocitySet{D, Q, FT}

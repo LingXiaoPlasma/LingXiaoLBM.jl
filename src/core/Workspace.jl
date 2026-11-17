@@ -1,6 +1,6 @@
 module Workspace
 
-using Adapt: @adapt_structure
+using Adapt: Adapt
 using KernelAbstractions: KernelAbstractions
 using ..Grids: UniformGrid
 
@@ -18,7 +18,11 @@ struct StepWorkspace{D, C, FT <: AbstractFloat, GradArr <: AbstractArray{FT}, In
     floor_hits::IntArr
 end
 
-@adapt_structure StepWorkspace
+function Adapt.adapt_structure(to, ws::StepWorkspace{D, C, FT}) where {D, C, FT}
+    grad_u = Adapt.adapt(to, ws.grad_u)
+    floor_hits = Adapt.adapt(to, ws.floor_hits)
+    return StepWorkspace{D, C, FT, typeof(grad_u), typeof(floor_hits)}(grad_u, floor_hits)
+end
 
 function create_step_workspace(
         backend,

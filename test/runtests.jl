@@ -87,6 +87,10 @@ using LBM
         include("test_magnetized_obstacle.jl")
     end
 
+    @testset "GPU Extension & Precision Parity" begin
+        include("test_gpu_backend.jl")
+    end
+
     @testset "Reference Fingerprints" begin
         include("reference_fingerprints.jl")
     end
