@@ -274,5 +274,66 @@ end
             init_fields!(sim_u0; rho = 1.0, u = (0.95, 0.0), p = 0.1444 / 1.4)
             @test _measure_step_alloc(sim_u0) == 0
         end
+
+        @testset "Curved Obstacles (Hydro, HRR, MHD & Compressible) 0 B" begin
+            cyl2 = CylinderObstacle((0.5, 0.5), 0.18; velocity = (0.01, 0.0), omega = 0.02, thermal_bc = :isothermal, T_wall = 1.05)
+            for coll in (TRTCollision(; tau = 0.8), HRRCollision(; tau = 0.8))
+                sim_obs2 = Simulation(
+                    CPU();
+                    dim = 2,
+                    N = (24, 24),
+                    bounds = ((0.0, 1.0), (0.0, 1.0)),
+                    collision = coll,
+                    obstacles = cyl2,
+                    obstacle_mode = :bouzidi_linear,
+                )
+                init_fields!(sim_obs2; rho = 1.0, u = (0.02, 0.0))
+                @test _measure_step_alloc(sim_obs2) == 0
+            end
+
+            sim_obs_mhd = Simulation(
+                CPU();
+                dim = 2,
+                n_comp = 3,
+                N = (24, 24),
+                bounds = ((0.0, 1.0), (0.0, 1.0)),
+                collision = HRRCollision(; tau = 0.75),
+                mhd = true,
+                tau_g = 0.75,
+                obstacles = cyl2,
+                obstacle_mode = :bouzidi_quadratic,
+            )
+            init_fields!(sim_obs_mhd; rho = 1.0, u = (0.01, 0.0, 0.0), B = (0.02, 0.01, 0.0))
+            @test _measure_step_alloc(sim_obs_mhd) == 0
+
+            sim_obs_comp = Simulation(
+                CPU();
+                dim = 2,
+                n_comp = 2,
+                N = (24, 24),
+                bounds = ((0.0, 1.0), (0.0, 1.0)),
+                collision = HRRCollision(; tau = 0.8),
+                compressible = true,
+                shock_sensor = true,
+                obstacles = cyl2,
+            )
+            init_fields!(sim_obs_comp; rho = 1.0, u = (0.01, 0.0), T = 1.0)
+            @test _measure_step_alloc(sim_obs_comp) == 0
+
+            sph3 = SphereObstacle((0.5, 0.5, 0.5), 0.18; omega = (0.0, 0.0, 0.02))
+            sim_obs3 = Simulation(
+                CPU();
+                dim = 3,
+                n_comp = 3,
+                N = (14, 14, 14),
+                bounds = ((0.0, 1.0), (0.0, 1.0), (0.0, 1.0)),
+                collision = HRRCollision(; tau = 0.8),
+                mhd = true,
+                tau_g = 0.8,
+                obstacles = sph3,
+            )
+            init_fields!(sim_obs3; rho = 1.0, u = (0.01, 0.0, 0.0), B = (0.0, 0.02, 0.0))
+            @test _measure_step_alloc(sim_obs3) == 0
+        end
     end
 end

@@ -298,6 +298,66 @@ export AbstractDomainBC,
     apply_velocity_bcs!,
     apply_compressible_macro_bcs!
 
+include("physics/Obstacles.jl")
+using .Obstacles:
+    AbstractObstacle,
+    BoxObstacle,
+    CompositeObstacle,
+    CustomSDFObstacle,
+    CylinderObstacle,
+    EllipsoidObstacle,
+    MaskObstacle,
+    SphereObstacle,
+    UnionObstacle,
+    is_solid,
+    obstacle_magnetic_bc,
+    obstacle_normal,
+    obstacle_temperature,
+    obstacle_velocity,
+    signed_distance
+export AbstractObstacle,
+    BoxObstacle,
+    CompositeObstacle,
+    CustomSDFObstacle,
+    CylinderObstacle,
+    EllipsoidObstacle,
+    MaskObstacle,
+    SphereObstacle,
+    UnionObstacle,
+    is_solid,
+    obstacle_magnetic_bc,
+    obstacle_normal,
+    obstacle_temperature,
+    obstacle_velocity,
+    signed_distance
+
+include("physics/Bouzidi.jl")
+using .Bouzidi:
+    BoundaryLinkList,
+    ObstacleBundle,
+    SolidBoundaryMap,
+    apply_obstacle_energy_bcs!,
+    apply_obstacle_macro_bcs!,
+    apply_obstacle_magnetic_bcs!,
+    apply_obstacle_pop_bcs!,
+    apply_obstacle_transverse_bcs!,
+    build_boundary_links,
+    build_obstacle_bundle,
+    compute_obstacle_force,
+    compute_obstacle_torque
+export BoundaryLinkList,
+    ObstacleBundle,
+    SolidBoundaryMap,
+    apply_obstacle_energy_bcs!,
+    apply_obstacle_macro_bcs!,
+    apply_obstacle_magnetic_bcs!,
+    apply_obstacle_pop_bcs!,
+    apply_obstacle_transverse_bcs!,
+    build_boundary_links,
+    build_obstacle_bundle,
+    compute_obstacle_force,
+    compute_obstacle_torque
+
 include("numerics/CubicDefect.jl")
 using .CubicDefect: delta_Q_diag, compute_cubic_defect_tensor
 export delta_Q_diag, compute_cubic_defect_tensor

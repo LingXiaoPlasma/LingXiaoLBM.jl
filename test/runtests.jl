@@ -67,6 +67,10 @@ using LBM
         include("test_galilean_supersonic.jl")
     end
 
+    @testset "SDF Obstacles & Bouzidi Curved Walls" begin
+        include("test_bouzidi_obstacles.jl")
+    end
+
     @testset "Reference Fingerprints" begin
         include("reference_fingerprints.jl")
     end

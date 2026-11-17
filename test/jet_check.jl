@@ -174,6 +174,38 @@ function main()
     init_fields!(sim_u0; rho = 1.0, u = (0.95, 0.0), p = 0.38^2 / 1.4)
     JET.@test_opt target_modules = (LBM,) _run_step(sim_u0)
 
+    # Phase 3 SDF Obstacles & Bouzidi Curved-Wall Closures (Hydro & Compressible MHD + GLM)
+    cyl_obs = CylinderObstacle((0.5, 0.5), 0.18; omega = 0.02, thermal_bc = :isothermal, T_wall = 1.05)
+    for coll in (TRTCollision(; tau = 0.8), HRRCollision(; tau = 0.8))
+        sim_obs = Simulation(
+            ;
+            dim = 2,
+            N = (16, 16),
+            bounds = ((0.0, 1.0), (0.0, 1.0)),
+            collision = coll,
+            obstacles = cyl_obs,
+            obstacle_mode = :bouzidi_linear,
+        )
+        init_fields!(sim_obs; rho = 1.0, u = (0.01, 0.0))
+        JET.@test_opt target_modules = (LBM,) _run_step(sim_obs)
+    end
+    sim_obs_cmhd = Simulation(
+        ;
+        dim = 2,
+        n_comp = 3,
+        N = (16, 16),
+        bounds = ((0.0, 1.0), (0.0, 1.0)),
+        collision = HRRCollision(; tau = 0.7),
+        mhd = true,
+        tau_g = 0.7,
+        compressible = true,
+        glm = true,
+        shock_sensor = true,
+        obstacles = cyl_obs,
+    )
+    init_fields!(sim_obs_cmhd; rho = 1.0, u = (0.01, 0.0, 0.0), T = 1.0, B = (0.02, 0.01, 0.0))
+    JET.@test_opt target_modules = (LBM,) _run_step(sim_obs_cmhd)
+
     println("All JET.@test_opt checks passed!")
     return length(reports)
 end

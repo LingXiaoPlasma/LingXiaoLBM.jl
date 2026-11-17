@@ -46,6 +46,7 @@ export step_mhd_ka!,
         vc::Val{C},
         vmhd::Val{HasMHD},
         vsplit::Val{SplitB0},
+        @Const(solid_mask),
     ) where {D, Q, Qt, Qm, FT, C, HasMHD, SplitB0}
     I_int = @index(Global, Cartesian)
     I = _offset_ci(I_int, halo)
@@ -53,7 +54,7 @@ export step_mhd_ka!,
         f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src,
         rho_arr, u_arr, p_arr, B_arr, B0_arr, I,
         lat, lat_t, lat_m, coll, tau_g, inv_mu0, forcing, scheme, les,
-        vc, vmhd, vsplit,
+        vc, vmhd, vsplit, solid_mask,
     )
 end
 
@@ -77,13 +78,14 @@ end
         forcing::AbstractForcing,
         vc::Val{C},
         vmhd::Val{HasMHD},
+        @Const(solid_mask),
     ) where {D, Q, Qt, Qm, FT, C, HasMHD}
     I_int = @index(Global, Cartesian)
     I = _offset_ci(I_int, halo)
     _cell_hrr_pull_moments_mhd!(
         f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src,
         rho_arr, u_arr, p_arr, B_arr, I,
-        lat, lat_t, lat_m, forcing, vc, vmhd,
+        lat, lat_t, lat_m, forcing, vc, vmhd, solid_mask,
     )
 end
 
@@ -111,13 +113,14 @@ end
         vc::Val{C},
         vmhd::Val{HasMHD},
         vsplit::Val{SplitB0},
+        @Const(solid_mask),
     ) where {D, Q, Qt, Qm, FT, C, HasMHD, SplitB0}
     I_int = @index(Global, Cartesian)
     I = _offset_ci(I_int, halo)
     _cell_hrr_collide_mhd!(
         f_dst, phi1_dst, phi2_dst, g_dst, rho_arr, u_arr, p_arr, B_arr, B0_arr, grad_u, I,
         lat, lat_t, lat_m, coll, tau_g, inv_mu0, forcing, scheme, les,
-        vc, vmhd, vsplit,
+        vc, vmhd, vsplit, solid_mask,
     )
 end
 
@@ -149,13 +152,14 @@ function step_mhd_ka!(
         vc::Val{C},
         vmhd::Val{HasMHD},
         vsplit::Val{SplitB0},
+        solid_mask = nothing,
     ) where {D, Q, Qt, Qm, FT, C, HasMHD, SplitB0}
     k = _mhd_pull_collide_kernel!(backend)
     k(
         f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src,
         rho_arr, u_arr, p_arr, B_arr, B0_arr, grid.halo,
         lat, lat_t, lat_m, coll, tau_g, inv_mu0, forcing, scheme, les,
-        vc, vmhd, vsplit; ndrange = grid.N,
+        vc, vmhd, vsplit, solid_mask; ndrange = grid.N,
     )
     synchronize(backend)
     return nothing
@@ -182,12 +186,13 @@ function hrr_pull_moments_mhd_ka!(
         forcing::AbstractForcing,
         vc::Val{C},
         vmhd::Val{HasMHD},
+        solid_mask = nothing,
     ) where {D, Q, Qt, Qm, FT, C, HasMHD}
     k = _hrr_pull_moments_mhd_kernel!(backend)
     k(
         f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src,
         rho_arr, u_arr, p_arr, B_arr, grid.halo,
-        lat, lat_t, lat_m, forcing, vc, vmhd; ndrange = grid.N,
+        lat, lat_t, lat_m, forcing, vc, vmhd, solid_mask; ndrange = grid.N,
     )
     synchronize(backend)
     return nothing
@@ -218,12 +223,13 @@ function hrr_collide_mhd_ka!(
         vc::Val{C},
         vmhd::Val{HasMHD},
         vsplit::Val{SplitB0},
+        solid_mask = nothing,
     ) where {D, Q, Qt, Qm, FT, C, HasMHD, SplitB0}
     k = _hrr_collide_mhd_kernel!(backend)
     k(
         f_dst, phi1_dst, phi2_dst, g_dst, rho_arr, u_arr, p_arr, B_arr, B0_arr, grad_u,
         grid.halo, lat, lat_t, lat_m, coll, tau_g, inv_mu0, forcing, scheme, les,
-        vc, vmhd, vsplit; ndrange = grid.N,
+        vc, vmhd, vsplit, solid_mask; ndrange = grid.N,
     )
     synchronize(backend)
     return nothing

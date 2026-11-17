@@ -40,11 +40,12 @@ end
         scheme::AbstractForcingScheme,
         les::AbstractTurbulenceModel,
         ::Val{C},
+        @Const(solid_mask),
     ) where {D, Q, FT, C}
     I_int = @index(Global, Cartesian)
     I = _offset_ci(I_int, halo)
     _cell_pull_collide_hydro!(
-        f_dst, f_src, rho_arr, u_arr, p_arr, I, lat, coll, forcing, scheme, les, Val(C)
+        f_dst, f_src, rho_arr, u_arr, p_arr, I, lat, coll, forcing, scheme, les, Val(C), solid_mask
     )
 end
 
@@ -58,20 +59,21 @@ end
         lat::VelocitySet{D, Q, FT},
         forcing::AbstractForcing,
         ::Val{C},
+        @Const(solid_mask),
     ) where {D, Q, FT, C}
     I_int = @index(Global, Cartesian)
     I = _offset_ci(I_int, halo)
     _cell_hrr_pull_moments_hydro!(
-        f_dst, f_src, rho_arr, u_arr, p_arr, I, lat, forcing, Val(C)
+        f_dst, f_src, rho_arr, u_arr, p_arr, I, lat, forcing, Val(C), solid_mask
     )
 end
 
 @kernel function _fd_grad_u_kernel!(
-        grad_u, @Const(u_arr), halo::Int, vc::Val{C}
+        grad_u, @Const(u_arr), halo::Int, vc::Val{C}, @Const(solid_mask)
     ) where {C}
     I_int = @index(Global, Cartesian)
     I = _offset_ci(I_int, halo)
-    _cell_fd_grad_u!(grad_u, u_arr, I, vc)
+    _cell_fd_grad_u!(grad_u, u_arr, I, vc, solid_mask)
 end
 
 @kernel function _hrr_collide_kernel!(
@@ -87,11 +89,12 @@ end
         scheme::AbstractForcingScheme,
         les::AbstractTurbulenceModel,
         ::Val{C},
+        @Const(solid_mask),
     ) where {D, Q, FT, C}
     I_int = @index(Global, Cartesian)
     I = _offset_ci(I_int, halo)
     _cell_hrr_collide_hydro!(
-        f_dst, rho_arr, u_arr, p_arr, grad_u, I, lat, coll, forcing, scheme, les, Val(C)
+        f_dst, rho_arr, u_arr, p_arr, grad_u, I, lat, coll, forcing, scheme, les, Val(C), solid_mask
     )
 end
 
@@ -109,10 +112,11 @@ function step_hydro_ka!(
         scheme::AbstractForcingScheme,
         les::AbstractTurbulenceModel,
         ::Val{C},
+        solid_mask = nothing,
     ) where {D, Q, FT, C}
     k = _hydro_pull_collide_kernel!(backend)
     k(
-        f_dst, f_src, rho_arr, u_arr, p_arr, grid.halo, lat, coll, forcing, scheme, les, Val(C);
+        f_dst, f_src, rho_arr, u_arr, p_arr, grid.halo, lat, coll, forcing, scheme, les, Val(C), solid_mask;
         ndrange = grid.N,
     )
     synchronize(backend)
@@ -130,18 +134,19 @@ function hrr_pull_moments_hydro_ka!(
         lat::VelocitySet{D, Q, FT},
         forcing::AbstractForcing,
         ::Val{C},
+        solid_mask = nothing,
     ) where {D, Q, FT, C}
     k = _hrr_pull_moments_kernel!(backend)
-    k(f_dst, f_src, rho_arr, u_arr, p_arr, grid.halo, lat, forcing, Val(C); ndrange = grid.N)
+    k(f_dst, f_src, rho_arr, u_arr, p_arr, grid.halo, lat, forcing, Val(C), solid_mask; ndrange = grid.N)
     synchronize(backend)
     return nothing
 end
 
 function compute_grad_u_ka!(
-        backend, grad_u, u_arr, grid::UniformGrid{D, FT}, vc::Val{C}
+        backend, grad_u, u_arr, grid::UniformGrid{D, FT}, vc::Val{C}, solid_mask = nothing
     ) where {D, FT, C}
     k = _fd_grad_u_kernel!(backend)
-    k(grad_u, u_arr, grid.halo, vc; ndrange = grid.N)
+    k(grad_u, u_arr, grid.halo, vc, solid_mask; ndrange = grid.N)
     synchronize(backend)
     return nothing
 end
@@ -160,10 +165,11 @@ function hrr_collide_hydro_ka!(
         scheme::AbstractForcingScheme,
         les::AbstractTurbulenceModel,
         ::Val{C},
+        solid_mask = nothing,
     ) where {D, Q, FT, C}
     k = _hrr_collide_kernel!(backend)
     k(
-        f_dst, rho_arr, u_arr, p_arr, grad_u, grid.halo, lat, coll, forcing, scheme, les, Val(C);
+        f_dst, rho_arr, u_arr, p_arr, grad_u, grid.halo, lat, coll, forcing, scheme, les, Val(C), solid_mask;
         ndrange = grid.N,
     )
     synchronize(backend)

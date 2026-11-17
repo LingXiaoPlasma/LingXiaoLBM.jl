@@ -246,7 +246,11 @@ end
         scheme::AbstractForcingScheme,
         les::AbstractTurbulenceModel,
         ::Val{C},
+        solid_mask = nothing,
     ) where {D, Q, C, FT}
+    if solid_mask !== nothing && @inbounds(solid_mask[I])
+        return nothing
+    end
     f_loc = _pull_pop(f_src, lat, I)
     F_vec = eval_body_force(forcing, Val(C), FT)
     rho, u_in = extract_hydro_moments(lat, f_loc, F_vec, forcing)
@@ -291,7 +295,11 @@ end
         lat::VelocitySet{D, Q, FT},
         forcing::AbstractForcing,
         ::Val{C},
+        solid_mask = nothing,
     ) where {D, Q, C, FT}
+    if solid_mask !== nothing && @inbounds(solid_mask[I])
+        return nothing
+    end
     f_loc = _pull_pop(f_src, lat, I)
     _write_pop!(f_dst, I, f_loc)
     F_vec = eval_body_force(forcing, Val(C), FT)
@@ -302,7 +310,10 @@ end
     return nothing
 end
 
-@inline function _cell_fd_grad_u!(grad_u, u_arr, I::CartesianIndex{D}, vc::Val{C}) where {D, C}
+@inline function _cell_fd_grad_u!(grad_u, u_arr, I::CartesianIndex{D}, vc::Val{C}, solid_mask = nothing) where {D, C}
+    if solid_mask !== nothing && @inbounds(solid_mask[I])
+        return nothing
+    end
     FT = eltype(u_arr)
     g = _fd_grad_u(u_arr, I, vc, FT)
     _write_grad_u!(grad_u, I, g)
@@ -322,7 +333,11 @@ end
         scheme::AbstractForcingScheme,
         les::AbstractTurbulenceModel,
         ::Val{C},
+        solid_mask = nothing,
     ) where {D, Q, C, FT}
+    if solid_mask !== nothing && @inbounds(solid_mask[I])
+        return nothing
+    end
     f_loc = _read_pop(f_dst, I, Val(Q), FT)
     rho = _read_scalar(rho_arr, I)
     u_full = _read_vec(u_arr, I, Val(C), FT)
@@ -370,11 +385,12 @@ function step_hydro_cpu!(
         scheme::AbstractForcingScheme,
         les::AbstractTurbulenceModel,
         vc::Val{C},
+        solid_mask = nothing,
     ) where {Q, FT, C}
     xr = interior_range(grid, 1)
     @_cpu_batch for ix in xr
         _cell_pull_collide_hydro!(
-            f_dst, f_src, rho_arr, u_arr, p_arr, CartesianIndex(ix), lat, coll, forcing, scheme, les, vc
+            f_dst, f_src, rho_arr, u_arr, p_arr, CartesianIndex(ix), lat, coll, forcing, scheme, les, vc, solid_mask
         )
     end
     return nothing
@@ -393,13 +409,14 @@ function step_hydro_cpu!(
         scheme::AbstractForcingScheme,
         les::AbstractTurbulenceModel,
         vc::Val{C},
+        solid_mask = nothing,
     ) where {Q, FT, C}
     xr = interior_range(grid, 1)
     yr = interior_range(grid, 2)
     @_cpu_batch for iy in yr
         for ix in xr
             _cell_pull_collide_hydro!(
-                f_dst, f_src, rho_arr, u_arr, p_arr, CartesianIndex(ix, iy), lat, coll, forcing, scheme, les, vc
+                f_dst, f_src, rho_arr, u_arr, p_arr, CartesianIndex(ix, iy), lat, coll, forcing, scheme, les, vc, solid_mask
             )
         end
     end
@@ -419,6 +436,7 @@ function step_hydro_cpu!(
         scheme::AbstractForcingScheme,
         les::AbstractTurbulenceModel,
         vc::Val{C},
+        solid_mask = nothing,
     ) where {Q, FT, C}
     xr = interior_range(grid, 1)
     Ny = grid.N[2]
@@ -429,7 +447,7 @@ function step_hydro_cpu!(
         iz = h + fld1(lin_yz, Ny)
         for ix in xr
             _cell_pull_collide_hydro!(
-                f_dst, f_src, rho_arr, u_arr, p_arr, CartesianIndex(ix, iy, iz), lat, coll, forcing, scheme, les, vc
+                f_dst, f_src, rho_arr, u_arr, p_arr, CartesianIndex(ix, iy, iz), lat, coll, forcing, scheme, les, vc, solid_mask
             )
         end
     end
@@ -446,11 +464,12 @@ function hrr_pull_moments_hydro_cpu!(
         lat::VelocitySet{1, Q, FT},
         forcing::AbstractForcing,
         vc::Val{C},
+        solid_mask = nothing,
     ) where {Q, FT, C}
     xr = interior_range(grid, 1)
     @_cpu_batch for ix in xr
         _cell_hrr_pull_moments_hydro!(
-            f_dst, f_src, rho_arr, u_arr, p_arr, CartesianIndex(ix), lat, forcing, vc
+            f_dst, f_src, rho_arr, u_arr, p_arr, CartesianIndex(ix), lat, forcing, vc, solid_mask
         )
     end
     return nothing
@@ -466,13 +485,14 @@ function hrr_pull_moments_hydro_cpu!(
         lat::VelocitySet{2, Q, FT},
         forcing::AbstractForcing,
         vc::Val{C},
+        solid_mask = nothing,
     ) where {Q, FT, C}
     xr = interior_range(grid, 1)
     yr = interior_range(grid, 2)
     @_cpu_batch for iy in yr
         for ix in xr
             _cell_hrr_pull_moments_hydro!(
-                f_dst, f_src, rho_arr, u_arr, p_arr, CartesianIndex(ix, iy), lat, forcing, vc
+                f_dst, f_src, rho_arr, u_arr, p_arr, CartesianIndex(ix, iy), lat, forcing, vc, solid_mask
             )
         end
     end
@@ -489,6 +509,7 @@ function hrr_pull_moments_hydro_cpu!(
         lat::VelocitySet{3, Q, FT},
         forcing::AbstractForcing,
         vc::Val{C},
+        solid_mask = nothing,
     ) where {Q, FT, C}
     xr = interior_range(grid, 1)
     Ny = grid.N[2]
@@ -499,7 +520,7 @@ function hrr_pull_moments_hydro_cpu!(
         iz = h + fld1(lin_yz, Ny)
         for ix in xr
             _cell_hrr_pull_moments_hydro!(
-                f_dst, f_src, rho_arr, u_arr, p_arr, CartesianIndex(ix, iy, iz), lat, forcing, vc
+                f_dst, f_src, rho_arr, u_arr, p_arr, CartesianIndex(ix, iy, iz), lat, forcing, vc, solid_mask
             )
         end
     end
@@ -507,30 +528,30 @@ function hrr_pull_moments_hydro_cpu!(
 end
 
 function compute_grad_u_cpu!(
-        grad_u::Array{FT}, u_arr::Array{FT}, grid::UniformGrid{1, FT}, vc::Val{C}
+        grad_u::Array{FT}, u_arr::Array{FT}, grid::UniformGrid{1, FT}, vc::Val{C}, solid_mask = nothing
     ) where {FT, C}
     xr = interior_range(grid, 1)
     @_cpu_batch for ix in xr
-        _cell_fd_grad_u!(grad_u, u_arr, CartesianIndex(ix), vc)
+        _cell_fd_grad_u!(grad_u, u_arr, CartesianIndex(ix), vc, solid_mask)
     end
     return nothing
 end
 
 function compute_grad_u_cpu!(
-        grad_u::Array{FT}, u_arr::Array{FT}, grid::UniformGrid{2, FT}, vc::Val{C}
+        grad_u::Array{FT}, u_arr::Array{FT}, grid::UniformGrid{2, FT}, vc::Val{C}, solid_mask = nothing
     ) where {FT, C}
     xr = interior_range(grid, 1)
     yr = interior_range(grid, 2)
     @_cpu_batch for iy in yr
         for ix in xr
-            _cell_fd_grad_u!(grad_u, u_arr, CartesianIndex(ix, iy), vc)
+            _cell_fd_grad_u!(grad_u, u_arr, CartesianIndex(ix, iy), vc, solid_mask)
         end
     end
     return nothing
 end
 
 function compute_grad_u_cpu!(
-        grad_u::Array{FT}, u_arr::Array{FT}, grid::UniformGrid{3, FT}, vc::Val{C}
+        grad_u::Array{FT}, u_arr::Array{FT}, grid::UniformGrid{3, FT}, vc::Val{C}, solid_mask = nothing
     ) where {FT, C}
     xr = interior_range(grid, 1)
     Ny = grid.N[2]
@@ -540,7 +561,7 @@ function compute_grad_u_cpu!(
         iy = h + mod1(lin_yz, Ny)
         iz = h + fld1(lin_yz, Ny)
         for ix in xr
-            _cell_fd_grad_u!(grad_u, u_arr, CartesianIndex(ix, iy, iz), vc)
+            _cell_fd_grad_u!(grad_u, u_arr, CartesianIndex(ix, iy, iz), vc, solid_mask)
         end
     end
     return nothing
@@ -559,11 +580,12 @@ function hrr_collide_hydro_cpu!(
         scheme::AbstractForcingScheme,
         les::AbstractTurbulenceModel,
         vc::Val{C},
+        solid_mask = nothing,
     ) where {Q, FT, C}
     xr = interior_range(grid, 1)
     @_cpu_batch for ix in xr
         _cell_hrr_collide_hydro!(
-            f_dst, rho_arr, u_arr, p_arr, grad_u, CartesianIndex(ix), lat, coll, forcing, scheme, les, vc
+            f_dst, rho_arr, u_arr, p_arr, grad_u, CartesianIndex(ix), lat, coll, forcing, scheme, les, vc, solid_mask
         )
     end
     return nothing
@@ -582,13 +604,14 @@ function hrr_collide_hydro_cpu!(
         scheme::AbstractForcingScheme,
         les::AbstractTurbulenceModel,
         vc::Val{C},
+        solid_mask = nothing,
     ) where {Q, FT, C}
     xr = interior_range(grid, 1)
     yr = interior_range(grid, 2)
     @_cpu_batch for iy in yr
         for ix in xr
             _cell_hrr_collide_hydro!(
-                f_dst, rho_arr, u_arr, p_arr, grad_u, CartesianIndex(ix, iy), lat, coll, forcing, scheme, les, vc
+                f_dst, rho_arr, u_arr, p_arr, grad_u, CartesianIndex(ix, iy), lat, coll, forcing, scheme, les, vc, solid_mask
             )
         end
     end
@@ -608,6 +631,7 @@ function hrr_collide_hydro_cpu!(
         scheme::AbstractForcingScheme,
         les::AbstractTurbulenceModel,
         vc::Val{C},
+        solid_mask = nothing,
     ) where {Q, FT, C}
     xr = interior_range(grid, 1)
     Ny = grid.N[2]
@@ -618,7 +642,7 @@ function hrr_collide_hydro_cpu!(
         iz = h + fld1(lin_yz, Ny)
         for ix in xr
             _cell_hrr_collide_hydro!(
-                f_dst, rho_arr, u_arr, p_arr, grad_u, CartesianIndex(ix, iy, iz), lat, coll, forcing, scheme, les, vc
+                f_dst, rho_arr, u_arr, p_arr, grad_u, CartesianIndex(ix, iy, iz), lat, coll, forcing, scheme, les, vc, solid_mask
             )
         end
     end

@@ -2344,7 +2344,7 @@ end
         I_b::CartesianIndex{D},
         lat_m::VelocitySet{D, Qm, FT},
         refl::SVector{Qm, Int},
-        ::BounceBackBoundary,
+        ::Union{BounceBackBoundary, ThermalWallBoundary},
         axis::Int,
         inward_sign::Int,
         ::Val{C},

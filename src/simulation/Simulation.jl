@@ -9,6 +9,7 @@ using ..Boundaries:
     DomainBoundaries,
     FreeSlipBoundary,
     InsulatingWallBoundary,
+    PeriodicBoundary,
     ThermalWallBoundary,
     apply_compressible_macro_bcs!,
     apply_compressible_population_bcs!,
@@ -18,6 +19,13 @@ using ..Boundaries:
     apply_transverse_bcs!,
     apply_velocity_bcs!,
     materialize_bcs
+using ..Bouzidi:
+    apply_obstacle_energy_bcs!,
+    apply_obstacle_macro_bcs!,
+    apply_obstacle_magnetic_bcs!,
+    apply_obstacle_pop_bcs!,
+    apply_obstacle_transverse_bcs!,
+    build_obstacle_bundle
 using ..Collisions:
     AbstractCollisionModel, HRRCollision, collision_tau, needs_grad_u
 using ..CompressibleConfig: CompressibleParams
@@ -102,6 +110,7 @@ mutable struct Simulation{
         Scheme,
         LES,
         BCs,
+        Obs,
         BgField,
         UnitsT,
         Backend,
@@ -118,6 +127,7 @@ mutable struct Simulation{
     forcing_scheme::Scheme
     les::LES
     bcs::BCs
+    obstacles::Obs
     field_splitting::BgField
     tau_g::FT
     inv_mu0::FT
@@ -183,6 +193,8 @@ function Simulation(
         forcing_scheme::AbstractForcingScheme = GuoForcing(),
         les::AbstractTurbulenceModel = NoTurbulenceModel(),
         bcs::Union{Nothing, DomainBoundaries} = nothing,
+        obstacles = (),
+        obstacle_mode::Symbol = :bouzidi_linear,
         mhd::Bool = false,
         field_splitting::AbstractBackgroundField = NoBackgroundField(),
         tau_g::Union{Nothing, Real} = nothing,
@@ -351,6 +363,14 @@ function Simulation(
     )
     need_grad = needs_grad_u(coll) || compressible
     work = create_step_workspace(backend, grid, Val(C); need_grad_u = need_grad)
+    periodic_axes = ntuple(d -> bcs_resolved.faces[2 * d - 1] isa PeriodicBoundary, Val(D))
+    obs_bundle = build_obstacle_bundle(
+        obstacles, grid, lat, lat_t, lat_m, Val(C), mhd, field_splitting, periodic_axes, backend;
+        mode = obstacle_mode,
+    )
+    if obs_bundle !== nothing && any(!=(0), U0_vec)
+        throw(ArgumentError("Internal obstacles require U0 == 0; nonzero Galilean shift U0=$U0_vec is incompatible with fixed geometry."))
+    end
     timer = enable_timer ? TimerOutput() : nothing
 
     return Simulation{
@@ -369,6 +389,7 @@ function Simulation(
         typeof(forcing_scheme),
         typeof(les),
         typeof(bcs_resolved),
+        typeof(obs_bundle),
         typeof(field_splitting),
         typeof(units_resolved),
         typeof(backend),
@@ -385,6 +406,7 @@ function Simulation(
         forcing_scheme,
         les,
         bcs_resolved,
+        obs_bundle,
         field_splitting,
         tau_g_val,
         inv_mu0_val,
@@ -476,16 +498,21 @@ function init_fields!(
 
     h_w = grid.halo
     inv_mu0 = sim.inv_mu0
+    obs = sim.obstacles
+    solid_mask_host = obs === nothing ? nothing : (obs.solid_mask isa Array ? obs.solid_mask : Array(obs.solid_mask))
     for I in CartesianIndices(interior_ranges(grid))
+        is_sol = solid_mask_host !== nothing && @inbounds(solid_mask_host[I])
         x = SVector{D, FT}(ntuple(d -> cell_coord(grid, d, I[d] - h_w), Val(D)))
-        rho_val = rho isa Function ? FT(rho(x)) : FT(rho)
-        u_val = _coerce_vec(u, x, Val(C), FT)
-        B_val = HasMHD ? _coerce_vec(B, x, Val(C), FT) : zero(SVector{C, FT})
-        B0_val = (HasMHD && SplitB0) ? evaluate_B0(sim.field_splitting, x, Val(C)) : zero(SVector{C, FT})
+        rho_val = is_sol ? one(FT) : (rho isa Function ? FT(rho(x)) : FT(rho))
+        u_val = is_sol ? zero(SVector{C, FT}) : _coerce_vec(u, x, Val(C), FT)
+        B_val = (HasMHD && !is_sol) ? _coerce_vec(B, x, Val(C), FT) : zero(SVector{C, FT})
+        B0_val = (HasMHD && SplitB0 && !is_sol) ? evaluate_B0(sim.field_splitting, x, Val(C)) : zero(SVector{C, FT})
 
         u_tilde = is_comp ? (u_val - cparams.U0_ft) : u_val
         p_val, T_val = if is_comp
-            if p !== nothing
+            if is_sol
+                (cparams.R_gas, one(FT))
+            elseif p !== nothing
                 pv = p isa Function ? FT(p(x)) : FT(p)
                 (pv, pv / (rho_val * cparams.R_gas))
             elseif T !== nothing
@@ -495,7 +522,7 @@ function init_fields!(
                 (rho_val * cparams.R_gas, one(FT))
             end
         else
-            (p === nothing ? rho_val * lat.cs2 : (p isa Function ? FT(p(x)) : FT(p)), one(FT))
+            (is_sol ? lat.cs2 : (p === nothing ? rho_val * lat.cs2 : (p isa Function ? FT(p(x)) : FT(p))), one(FT))
         end
 
         _write_scalar!(rho_host, I, rho_val)
@@ -572,7 +599,7 @@ function init_fields!(
         if HasMHD && g_host !== nothing
             B_tot = B_val + B0_val
             if has_glm
-                psi_val = psi isa Function ? FT(psi(x)) : FT(psi)
+                psi_val = is_sol ? zero(FT) : (psi isa Function ? FT(psi(x)) : FT(psi))
                 _write_scalar!(psi_host, I, psi_val)
                 g_eq_vecs = ntuple(
                     k -> equilibrium_magnetic_glm(
@@ -673,6 +700,34 @@ function init_fields!(
     else
         apply_velocity_bcs!(fields.u, grid, sim.bcs, Val(C), sim.backend; use_ka = sim.use_ka_on_cpu)
     end
+    if obs !== nothing
+        apply_obstacle_macro_bcs!(
+            fields.rho, fields.u, fields.p, fields.T, fields.E_tot, fields.B, fields.psi,
+            obs, Val(C), Val(HasMHD), Val(is_comp), sim.backend; use_ka = sim.use_ka_on_cpu,
+        )
+        apply_obstacle_pop_bcs!(f_src, fields.rho, lat, obs, sim.backend; use_ka = sim.use_ka_on_cpu)
+        if C - D >= 1 && phi1_src !== nothing
+            apply_obstacle_transverse_bcs!(
+                phi1_src, fields.rho, lat_t, obs, D + 1, sim.backend; use_ka = sim.use_ka_on_cpu,
+            )
+        end
+        if C - D >= 2 && phi2_src !== nothing
+            apply_obstacle_transverse_bcs!(
+                phi2_src, fields.rho, lat_t, obs, D + 2, sim.backend; use_ka = sim.use_ka_on_cpu,
+            )
+        end
+        if is_comp && h_src !== nothing
+            apply_obstacle_energy_bcs!(
+                h_src, fields.p, fields.B, fields.B0, lat, cparams, obs, sim.backend;
+                use_ka = sim.use_ka_on_cpu,
+            )
+        end
+        if HasMHD && g_src !== nothing
+            apply_obstacle_magnetic_bcs!(
+                g_src, lat_m, obs, Val(C), sim.backend; use_ka = sim.use_ka_on_cpu,
+            )
+        end
+    end
     return sim
 end
 
@@ -682,6 +737,8 @@ function _step_compressible!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
     lat_t = sim.transverse_lattice
     lat_m = sim.magnetic_lattice
     cparams = sim.comp_params
+    obs = sim.obstacles
+    solid_mask = obs === nothing ? nothing : obs.solid_mask
     f_src = active_src(sim.state.f, sim.parity)
     f_dst = active_dst(sim.state.f, sim.parity)
     h_src = active_src(sim.state.h, sim.parity)
@@ -737,6 +794,28 @@ function _step_compressible!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
                 use_ka = sim.use_ka_on_cpu, ch2 = cparams.glm_ch2, u_shift = cparams.U0_ft,
             )
         end
+        if obs !== nothing
+            apply_obstacle_pop_bcs!(f_src, fields.rho, lat, obs, sim.backend; use_ka = sim.use_ka_on_cpu)
+            if C - D >= 1 && phi1_src !== nothing
+                apply_obstacle_transverse_bcs!(
+                    phi1_src, fields.rho, lat_t, obs, D + 1, sim.backend; use_ka = sim.use_ka_on_cpu,
+                )
+            end
+            if C - D >= 2 && phi2_src !== nothing
+                apply_obstacle_transverse_bcs!(
+                    phi2_src, fields.rho, lat_t, obs, D + 2, sim.backend; use_ka = sim.use_ka_on_cpu,
+                )
+            end
+            apply_obstacle_energy_bcs!(
+                h_src, fields.p, fields.B, fields.B0, lat, cparams, obs, sim.backend;
+                use_ka = sim.use_ka_on_cpu,
+            )
+            if HasMHD && g_src !== nothing
+                apply_obstacle_magnetic_bcs!(
+                    g_src, lat_m, obs, vc, sim.backend; use_ka = sim.use_ka_on_cpu,
+                )
+            end
+        end
     end
 
     @optional_timeit sim.timer "comp_pull_moments" begin
@@ -745,13 +824,14 @@ function _step_compressible!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
                 f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, h_dst, h_src, g_dst, g_src,
                 fields.rho, fields.u, fields.p, fields.T, fields.E_tot, fields.B, fields.B0,
                 fields.psi, sim.work.floor_hits, grid, lat, lat_t, lat_m, cparams, sim.forcing, vc,
+                solid_mask,
             )
         else
             compressible_pull_moments_ka!(
                 sim.backend, f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, h_dst, h_src,
                 g_dst, g_src, fields.rho, fields.u, fields.p, fields.T, fields.E_tot, fields.B,
                 fields.B0, fields.psi, sim.work.floor_hits, grid, lat, lat_t, lat_m, cparams,
-                sim.forcing, vc,
+                sim.forcing, vc, solid_mask,
             )
         end
     end
@@ -761,6 +841,12 @@ function _step_compressible!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
             fields.rho, fields.u, fields.p, fields.T, fields.B, fields.psi,
             grid, sim.bcs, cparams, vc, sim.backend; use_ka = sim.use_ka_on_cpu,
         )
+        if obs !== nothing
+            apply_obstacle_macro_bcs!(
+                fields.rho, fields.u, fields.p, fields.T, fields.E_tot, fields.B, fields.psi,
+                obs, vc, vmhd, Val(true), sim.backend; use_ka = sim.use_ka_on_cpu,
+            )
+        end
     end
 
     @optional_timeit sim.timer "comp_collide" begin
@@ -770,6 +856,7 @@ function _step_compressible!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
                 fields.rho, fields.u, fields.p, fields.T, fields.B, fields.B0,
                 fields.psi, fields.shock_sensor,
                 grid, lat, lat_t, lat_m, cparams, sim.collision, sim.forcing, sim.les, vc,
+                solid_mask,
             )
         else
             compressible_collide_ka!(
@@ -777,6 +864,7 @@ function _step_compressible!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
                 fields.rho, fields.u, fields.p, fields.T, fields.B, fields.B0,
                 fields.psi, fields.shock_sensor,
                 grid, lat, lat_t, lat_m, cparams, sim.collision, sim.forcing, sim.les, vc,
+                solid_mask,
             )
         end
     end
@@ -802,6 +890,8 @@ function step!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, C, FT, HasM
 
     grid = sim.grid
     lat = sim.lattice
+    obs = sim.obstacles
+    solid_mask = obs === nothing ? nothing : obs.solid_mask
     f_src = active_src(sim.state.f, sim.parity)
     f_dst = active_dst(sim.state.f, sim.parity)
     fields = sim.state.fields
@@ -813,6 +903,11 @@ function step!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, C, FT, HasM
             f_src, fields.rho, fields.u, grid, lat, sim.bcs, vc, sim.backend;
             use_ka = sim.use_ka_on_cpu,
         )
+        if obs !== nothing
+            apply_obstacle_pop_bcs!(
+                f_src, fields.rho, lat, obs, sim.backend; use_ka = sim.use_ka_on_cpu,
+            )
+        end
     end
 
     if !HasMHD && C == D
@@ -820,11 +915,13 @@ function step!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, C, FT, HasM
             @optional_timeit sim.timer "hrr_pull_moments" begin
                 if use_cpu_fast
                     hrr_pull_moments_hydro_cpu!(
-                        f_dst, f_src, fields.rho, fields.u, fields.p, grid, lat, sim.forcing, vc
+                        f_dst, f_src, fields.rho, fields.u, fields.p, grid, lat, sim.forcing, vc,
+                        solid_mask,
                     )
                 else
                     hrr_pull_moments_hydro_ka!(
-                        sim.backend, f_dst, f_src, fields.rho, fields.u, fields.p, grid, lat, sim.forcing, vc
+                        sim.backend, f_dst, f_src, fields.rho, fields.u, fields.p, grid, lat, sim.forcing, vc,
+                        solid_mask,
                     )
                 end
             end
@@ -832,10 +929,16 @@ function step!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, C, FT, HasM
                 apply_velocity_bcs!(
                     fields.u, grid, sim.bcs, vc, sim.backend; use_ka = sim.use_ka_on_cpu
                 )
+                if obs !== nothing
+                    apply_obstacle_macro_bcs!(
+                        fields.rho, fields.u, fields.p, fields.T, fields.E_tot, fields.B, fields.psi,
+                        obs, vc, Val(false), Val(false), sim.backend; use_ka = sim.use_ka_on_cpu,
+                    )
+                end
                 if use_cpu_fast
-                    compute_grad_u_cpu!(sim.work.grad_u, fields.u, grid, vc)
+                    compute_grad_u_cpu!(sim.work.grad_u, fields.u, grid, vc, solid_mask)
                 else
-                    compute_grad_u_ka!(sim.backend, sim.work.grad_u, fields.u, grid, vc)
+                    compute_grad_u_ka!(sim.backend, sim.work.grad_u, fields.u, grid, vc, solid_mask)
                 end
             end
             @optional_timeit sim.timer "hrr_collide" begin
@@ -843,11 +946,13 @@ function step!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, C, FT, HasM
                     hrr_collide_hydro_cpu!(
                         f_dst, fields.rho, fields.u, fields.p, sim.work.grad_u,
                         grid, lat, sim.collision, sim.forcing, sim.forcing_scheme, sim.les, vc,
+                        solid_mask,
                     )
                 else
                     hrr_collide_hydro_ka!(
                         sim.backend, f_dst, fields.rho, fields.u, fields.p, sim.work.grad_u,
                         grid, lat, sim.collision, sim.forcing, sim.forcing_scheme, sim.les, vc,
+                        solid_mask,
                     )
                 end
             end
@@ -857,11 +962,13 @@ function step!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, C, FT, HasM
                     step_hydro_cpu!(
                         f_dst, f_src, fields.rho, fields.u, fields.p,
                         grid, lat, sim.collision, sim.forcing, sim.forcing_scheme, sim.les, vc,
+                        solid_mask,
                     )
                 else
                     step_hydro_ka!(
                         sim.backend, f_dst, f_src, fields.rho, fields.u, fields.p,
                         grid, lat, sim.collision, sim.forcing, sim.forcing_scheme, sim.les, vc,
+                        solid_mask,
                     )
                 end
             end
@@ -907,6 +1014,23 @@ function step!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, C, FT, HasM
                     g_src, grid, lat_m, sim.bcs, vc, sim.backend; use_ka = sim.use_ka_on_cpu
                 )
             end
+            if obs !== nothing
+                if C - D >= 1 && phi1_src !== nothing
+                    apply_obstacle_transverse_bcs!(
+                        phi1_src, fields.rho, lat_t, obs, D + 1, sim.backend; use_ka = sim.use_ka_on_cpu,
+                    )
+                end
+                if C - D >= 2 && phi2_src !== nothing
+                    apply_obstacle_transverse_bcs!(
+                        phi2_src, fields.rho, lat_t, obs, D + 2, sim.backend; use_ka = sim.use_ka_on_cpu,
+                    )
+                end
+                if HasMHD && g_src !== nothing
+                    apply_obstacle_magnetic_bcs!(
+                        g_src, lat_m, obs, vc, sim.backend; use_ka = sim.use_ka_on_cpu,
+                    )
+                end
+            end
         end
 
         if sim.collision isa HRRCollision
@@ -915,13 +1039,13 @@ function step!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, C, FT, HasM
                     hrr_pull_moments_mhd_cpu!(
                         f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src,
                         fields.rho, fields.u, fields.p, fields.B,
-                        grid, lat, lat_t, lat_m, sim.forcing, vc, vmhd,
+                        grid, lat, lat_t, lat_m, sim.forcing, vc, vmhd, solid_mask,
                     )
                 else
                     hrr_pull_moments_mhd_ka!(
                         sim.backend, f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src,
                         fields.rho, fields.u, fields.p, fields.B,
-                        grid, lat, lat_t, lat_m, sim.forcing, vc, vmhd,
+                        grid, lat, lat_t, lat_m, sim.forcing, vc, vmhd, solid_mask,
                     )
                 end
             end
@@ -929,10 +1053,16 @@ function step!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, C, FT, HasM
                 apply_velocity_bcs!(
                     fields.u, grid, sim.bcs, vc, sim.backend; use_ka = sim.use_ka_on_cpu
                 )
+                if obs !== nothing
+                    apply_obstacle_macro_bcs!(
+                        fields.rho, fields.u, fields.p, fields.T, fields.E_tot, fields.B, fields.psi,
+                        obs, vc, vmhd, Val(false), sim.backend; use_ka = sim.use_ka_on_cpu,
+                    )
+                end
                 if use_cpu_fast
-                    compute_grad_u_cpu!(sim.work.grad_u, fields.u, grid, vc)
+                    compute_grad_u_cpu!(sim.work.grad_u, fields.u, grid, vc, solid_mask)
                 else
-                    compute_grad_u_ka!(sim.backend, sim.work.grad_u, fields.u, grid, vc)
+                    compute_grad_u_ka!(sim.backend, sim.work.grad_u, fields.u, grid, vc, solid_mask)
                 end
             end
             @optional_timeit sim.timer "hrr_collide_mhd" begin
@@ -941,14 +1071,14 @@ function step!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, C, FT, HasM
                         f_dst, phi1_dst, phi2_dst, g_dst,
                         fields.rho, fields.u, fields.p, fields.B, fields.B0, sim.work.grad_u,
                         grid, lat, lat_t, lat_m, sim.collision, tau_g, inv_mu0,
-                        sim.forcing, sim.forcing_scheme, sim.les, vc, vmhd, vsplit,
+                        sim.forcing, sim.forcing_scheme, sim.les, vc, vmhd, vsplit, solid_mask,
                     )
                 else
                     hrr_collide_mhd_ka!(
                         sim.backend, f_dst, phi1_dst, phi2_dst, g_dst,
                         fields.rho, fields.u, fields.p, fields.B, fields.B0, sim.work.grad_u,
                         grid, lat, lat_t, lat_m, sim.collision, tau_g, inv_mu0,
-                        sim.forcing, sim.forcing_scheme, sim.les, vc, vmhd, vsplit,
+                        sim.forcing, sim.forcing_scheme, sim.les, vc, vmhd, vsplit, solid_mask,
                     )
                 end
             end
@@ -959,14 +1089,14 @@ function step!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, C, FT, HasM
                         f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src,
                         fields.rho, fields.u, fields.p, fields.B, fields.B0,
                         grid, lat, lat_t, lat_m, sim.collision, tau_g, inv_mu0,
-                        sim.forcing, sim.forcing_scheme, sim.les, vc, vmhd, vsplit,
+                        sim.forcing, sim.forcing_scheme, sim.les, vc, vmhd, vsplit, solid_mask,
                     )
                 else
                     step_mhd_ka!(
                         sim.backend, f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src,
                         fields.rho, fields.u, fields.p, fields.B, fields.B0,
                         grid, lat, lat_t, lat_m, sim.collision, tau_g, inv_mu0,
-                        sim.forcing, sim.forcing_scheme, sim.les, vc, vmhd, vsplit,
+                        sim.forcing, sim.forcing_scheme, sim.les, vc, vmhd, vsplit, solid_mask,
                     )
                 end
             end
@@ -1014,6 +1144,26 @@ function run_simulation!(
         end
     end
     return sim
+end
+
+function Base.show(io::IO, sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, C, FT, HasMHD, SplitB0}
+    n_obs = sim.obstacles === nothing ? 0 : length(sim.obstacles.obstacles)
+    comp_flag = sim.comp_params !== nothing
+    print(
+        io,
+        "Simulation($(D)D$(C)C, $FT, N=$(sim.grid.N), comp=$comp_flag, mhd=$HasMHD, splitB0=$SplitB0, obs=$n_obs, step=$(sim.step), t=$(sim.t))",
+    )
+    return nothing
+end
+
+function Base.show(io::IO, ::MIME"text/plain", sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, C, FT, HasMHD, SplitB0}
+    n_obs = sim.obstacles === nothing ? 0 : length(sim.obstacles.obstacles)
+    comp_flag = sim.comp_params !== nothing
+    print(
+        io,
+        "Simulation{$(D)D$(C)C, $FT}(N=$(sim.grid.N), compressible=$comp_flag, mhd=$HasMHD, split_b0=$SplitB0, obstacles=$n_obs, step=$(sim.step), t=$(sim.t))",
+    )
+    return nothing
 end
 
 end # module SimulationModule

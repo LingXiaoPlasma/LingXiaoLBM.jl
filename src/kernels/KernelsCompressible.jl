@@ -246,7 +246,11 @@ end
         cparams::CompressibleParams{D, C, FT, HasMHD, SplitB0},
         forcing::AbstractForcing,
         vc::Val{C},
+        solid_mask = nothing,
     ) where {D, Q, Qt, Qm, C, FT, HasMHD, SplitB0}
+    if solid_mask !== nothing && @inbounds(solid_mask[I])
+        return nothing
+    end
     if HasMHD && g_dst !== nothing && g_src !== nothing
         _cell_pull_mag_only!(g_dst, g_src, B_arr, psi_arr, I, lat_m, cparams, vc)
     end
@@ -499,7 +503,11 @@ end
         forcing::AbstractForcing,
         les::AbstractTurbulenceModel,
         vc::Val{C},
+        solid_mask = nothing,
     ) where {D, Q, Qt, Qm, C, FT, HasMHD, SplitB0}
+    if solid_mask !== nothing && @inbounds(solid_mask[I])
+        return nothing
+    end
     _cell_collide_hydro_energy!(
         f_dst, h_dst, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, sensor_arr,
         I, lat, lat_m, cparams, coll, forcing, les, vc,
@@ -514,7 +522,7 @@ end
 end
 
 # ------------------------------------------------------------------------------
-# CPU Polyester drivers (each `@_cpu_batch` keeps captured vars <= 23 -> 0 B!)
+# CPU Polyester drivers (bundle args into stack tuples -> <= 6 captured vars -> 0 B!)
 # ------------------------------------------------------------------------------
 function compressible_pull_moments_cpu!(
         f_dst::Array{FT},
@@ -543,19 +551,28 @@ function compressible_pull_moments_cpu!(
         cparams::CompressibleParams{1, C, FT, HasMHD, SplitB0},
         forcing::AbstractForcing,
         vc::Val{C},
+        solid_mask = nothing,
     ) where {Q, Qt, Qm, C, FT, HasMHD, SplitB0}
     xr = interior_range(grid, 1)
     if HasMHD && g_dst !== nothing && g_src !== nothing
         @_cpu_batch for ix in xr
-            _cell_pull_mag_only!(g_dst, g_src, B_arr, psi_arr, CartesianIndex(ix), lat_m, cparams, vc)
+            I = CartesianIndex(ix)
+            if solid_mask === nothing || !@inbounds(solid_mask[I])
+                _cell_pull_mag_only!(g_dst, g_src, B_arr, psi_arr, I, lat_m, cparams, vc)
+            end
         end
     end
+    bufs = (f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, h_dst, h_src, rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, B0_arr, floor_hits, solid_mask)
+    cfg = (lat, lat_t, cparams, forcing)
     @_cpu_batch for ix in xr
-        _cell_pull_moments_hydro_energy!(
-            f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, h_dst, h_src,
-            rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, B0_arr, floor_hits,
-            CartesianIndex(ix), lat, lat_t, cparams, forcing, vc,
-        )
+        I = CartesianIndex(ix)
+        if bufs[17] === nothing || !@inbounds(bufs[17][I])
+            _cell_pull_moments_hydro_energy!(
+                bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8],
+                bufs[9], bufs[10], bufs[11], bufs[12], bufs[13], bufs[14], bufs[15], bufs[16],
+                I, cfg[1], cfg[2], cfg[3], cfg[4], vc,
+            )
+        end
     end
     return nothing
 end
@@ -587,25 +604,32 @@ function compressible_pull_moments_cpu!(
         cparams::CompressibleParams{2, C, FT, HasMHD, SplitB0},
         forcing::AbstractForcing,
         vc::Val{C},
+        solid_mask = nothing,
     ) where {Q, Qt, Qm, C, FT, HasMHD, SplitB0}
     xr = interior_range(grid, 1)
     yr = interior_range(grid, 2)
     if HasMHD && g_dst !== nothing && g_src !== nothing
         @_cpu_batch for iy in yr
             for ix in xr
-                _cell_pull_mag_only!(
-                    g_dst, g_src, B_arr, psi_arr, CartesianIndex(ix, iy), lat_m, cparams, vc,
-                )
+                I = CartesianIndex(ix, iy)
+                if solid_mask === nothing || !@inbounds(solid_mask[I])
+                    _cell_pull_mag_only!(g_dst, g_src, B_arr, psi_arr, I, lat_m, cparams, vc)
+                end
             end
         end
     end
+    bufs = (f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, h_dst, h_src, rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, B0_arr, floor_hits, solid_mask)
+    cfg = (lat, lat_t, cparams, forcing)
     @_cpu_batch for iy in yr
         for ix in xr
-            _cell_pull_moments_hydro_energy!(
-                f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, h_dst, h_src,
-                rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, B0_arr, floor_hits,
-                CartesianIndex(ix, iy), lat, lat_t, cparams, forcing, vc,
-            )
+            I = CartesianIndex(ix, iy)
+            if bufs[17] === nothing || !@inbounds(bufs[17][I])
+                _cell_pull_moments_hydro_energy!(
+                    bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8],
+                    bufs[9], bufs[10], bufs[11], bufs[12], bufs[13], bufs[14], bufs[15], bufs[16],
+                    I, cfg[1], cfg[2], cfg[3], cfg[4], vc,
+                )
+            end
         end
     end
     return nothing
@@ -638,6 +662,7 @@ function compressible_pull_moments_cpu!(
         cparams::CompressibleParams{3, C, FT, HasMHD, SplitB0},
         forcing::AbstractForcing,
         vc::Val{C},
+        solid_mask = nothing,
     ) where {Q, Qt, Qm, C, FT, HasMHD, SplitB0}
     xr = interior_range(grid, 1)
     Ny = grid.N[2]
@@ -648,21 +673,27 @@ function compressible_pull_moments_cpu!(
             iy = h + mod1(lin_yz, Ny)
             iz = h + fld1(lin_yz, Ny)
             for ix in xr
-                _cell_pull_mag_only!(
-                    g_dst, g_src, B_arr, psi_arr, CartesianIndex(ix, iy, iz), lat_m, cparams, vc,
-                )
+                I = CartesianIndex(ix, iy, iz)
+                if solid_mask === nothing || !@inbounds(solid_mask[I])
+                    _cell_pull_mag_only!(g_dst, g_src, B_arr, psi_arr, I, lat_m, cparams, vc)
+                end
             end
         end
     end
+    bufs = (f_dst, f_src, h_dst, h_src, rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, B0_arr, floor_hits, solid_mask)
+    cfg = (lat, lat_t, cparams, forcing)
     @_cpu_batch for lin_yz in 1:nyz
         iy = h + mod1(lin_yz, Ny)
         iz = h + fld1(lin_yz, Ny)
         for ix in xr
-            _cell_pull_moments_hydro_energy!(
-                f_dst, f_src, nothing, nothing, nothing, nothing, h_dst, h_src,
-                rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, B0_arr, floor_hits,
-                CartesianIndex(ix, iy, iz), lat, lat_t, cparams, forcing, vc,
-            )
+            I = CartesianIndex(ix, iy, iz)
+            if bufs[13] === nothing || !@inbounds(bufs[13][I])
+                _cell_pull_moments_hydro_energy!(
+                    bufs[1], bufs[2], nothing, nothing, nothing, nothing, bufs[3], bufs[4],
+                    bufs[5], bufs[6], bufs[7], bufs[8], bufs[9], bufs[10], bufs[11], bufs[12],
+                    I, cfg[1], cfg[2], cfg[3], cfg[4], vc,
+                )
+            end
         end
     end
     return nothing
@@ -691,20 +722,31 @@ function compressible_collide_cpu!(
         forcing::AbstractForcing,
         les::AbstractTurbulenceModel,
         vc::Val{C},
+        solid_mask = nothing,
     ) where {Q, Qt, Qm, C, FT, HasMHD, SplitB0}
     xr = interior_range(grid, 1)
+    bufs1 = (f_dst, h_dst, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, sensor_arr, solid_mask)
+    cfg1 = (lat, lat_m, cparams, coll, forcing, les)
     @_cpu_batch for ix in xr
-        _cell_collide_hydro_energy!(
-            f_dst, h_dst, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, sensor_arr,
-            CartesianIndex(ix), lat, lat_m, cparams, coll, forcing, les, vc,
-        )
+        I = CartesianIndex(ix)
+        if bufs1[10] === nothing || !@inbounds(bufs1[10][I])
+            _cell_collide_hydro_energy!(
+                bufs1[1], bufs1[2], bufs1[3], bufs1[4], bufs1[5], bufs1[6], bufs1[7], bufs1[8], bufs1[9],
+                I, cfg1[1], cfg1[2], cfg1[3], cfg1[4], cfg1[5], cfg1[6], vc,
+            )
+        end
     end
     if HasMHD || C > 1
+        bufs2 = (phi1_dst, phi2_dst, g_dst, rho_arr, u_arr, p_arr, B_arr, B0_arr, psi_arr, solid_mask)
+        cfg2 = (lat_t, lat_m, cparams, forcing)
         @_cpu_batch for ix in xr
-            _cell_collide_transverse_mag!(
-                phi1_dst, phi2_dst, g_dst, rho_arr, u_arr, p_arr, B_arr, B0_arr, psi_arr,
-                CartesianIndex(ix), lat_t, lat_m, cparams, forcing, vc,
-            )
+            I = CartesianIndex(ix)
+            if bufs2[10] === nothing || !@inbounds(bufs2[10][I])
+                _cell_collide_transverse_mag!(
+                    bufs2[1], bufs2[2], bufs2[3], bufs2[4], bufs2[5], bufs2[6], bufs2[7], bufs2[8], bufs2[9],
+                    I, cfg2[1], cfg2[2], cfg2[3], cfg2[4], vc,
+                )
+            end
         end
     end
     return nothing
@@ -733,24 +775,35 @@ function compressible_collide_cpu!(
         forcing::AbstractForcing,
         les::AbstractTurbulenceModel,
         vc::Val{C},
+        solid_mask = nothing,
     ) where {Q, Qt, Qm, C, FT, HasMHD, SplitB0}
     xr = interior_range(grid, 1)
     yr = interior_range(grid, 2)
+    bufs1 = (f_dst, h_dst, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, sensor_arr, solid_mask)
+    cfg1 = (lat, lat_m, cparams, coll, forcing, les)
     @_cpu_batch for iy in yr
         for ix in xr
-            _cell_collide_hydro_energy!(
-                f_dst, h_dst, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, sensor_arr,
-                CartesianIndex(ix, iy), lat, lat_m, cparams, coll, forcing, les, vc,
-            )
+            I = CartesianIndex(ix, iy)
+            if bufs1[10] === nothing || !@inbounds(bufs1[10][I])
+                _cell_collide_hydro_energy!(
+                    bufs1[1], bufs1[2], bufs1[3], bufs1[4], bufs1[5], bufs1[6], bufs1[7], bufs1[8], bufs1[9],
+                    I, cfg1[1], cfg1[2], cfg1[3], cfg1[4], cfg1[5], cfg1[6], vc,
+                )
+            end
         end
     end
     if HasMHD || C > 2
+        bufs2 = (phi1_dst, phi2_dst, g_dst, rho_arr, u_arr, p_arr, B_arr, B0_arr, psi_arr, solid_mask)
+        cfg2 = (lat_t, lat_m, cparams, forcing)
         @_cpu_batch for iy in yr
             for ix in xr
-                _cell_collide_transverse_mag!(
-                    phi1_dst, phi2_dst, g_dst, rho_arr, u_arr, p_arr, B_arr, B0_arr, psi_arr,
-                    CartesianIndex(ix, iy), lat_t, lat_m, cparams, forcing, vc,
-                )
+                I = CartesianIndex(ix, iy)
+                if bufs2[10] === nothing || !@inbounds(bufs2[10][I])
+                    _cell_collide_transverse_mag!(
+                        bufs2[1], bufs2[2], bufs2[3], bufs2[4], bufs2[5], bufs2[6], bufs2[7], bufs2[8], bufs2[9],
+                        I, cfg2[1], cfg2[2], cfg2[3], cfg2[4], vc,
+                    )
+                end
             end
         end
     end
@@ -780,30 +833,41 @@ function compressible_collide_cpu!(
         forcing::AbstractForcing,
         les::AbstractTurbulenceModel,
         vc::Val{C},
+        solid_mask = nothing,
     ) where {Q, Qt, Qm, C, FT, HasMHD, SplitB0}
     xr = interior_range(grid, 1)
     Ny = grid.N[2]
     nyz = Ny * grid.N[3]
     h = grid.halo
+    bufs1 = (f_dst, h_dst, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, sensor_arr, solid_mask)
+    cfg1 = (lat, lat_m, cparams, coll, forcing, les)
     @_cpu_batch for lin_yz in 1:nyz
         iy = h + mod1(lin_yz, Ny)
         iz = h + fld1(lin_yz, Ny)
         for ix in xr
-            _cell_collide_hydro_energy!(
-                f_dst, h_dst, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, sensor_arr,
-                CartesianIndex(ix, iy, iz), lat, lat_m, cparams, coll, forcing, les, vc,
-            )
+            I = CartesianIndex(ix, iy, iz)
+            if bufs1[10] === nothing || !@inbounds(bufs1[10][I])
+                _cell_collide_hydro_energy!(
+                    bufs1[1], bufs1[2], bufs1[3], bufs1[4], bufs1[5], bufs1[6], bufs1[7], bufs1[8], bufs1[9],
+                    I, cfg1[1], cfg1[2], cfg1[3], cfg1[4], cfg1[5], cfg1[6], vc,
+                )
+            end
         end
     end
     if HasMHD
+        bufs2 = (g_dst, rho_arr, u_arr, p_arr, B_arr, B0_arr, psi_arr, solid_mask)
+        cfg2 = (lat_t, lat_m, cparams, forcing)
         @_cpu_batch for lin_yz in 1:nyz
             iy = h + mod1(lin_yz, Ny)
             iz = h + fld1(lin_yz, Ny)
             for ix in xr
-                _cell_collide_transverse_mag!(
-                    nothing, nothing, g_dst, rho_arr, u_arr, p_arr, B_arr, B0_arr, psi_arr,
-                    CartesianIndex(ix, iy, iz), lat_t, lat_m, cparams, forcing, vc,
-                )
+                I = CartesianIndex(ix, iy, iz)
+                if bufs2[8] === nothing || !@inbounds(bufs2[8][I])
+                    _cell_collide_transverse_mag!(
+                        nothing, nothing, bufs2[1], bufs2[2], bufs2[3], bufs2[4], bufs2[5], bufs2[6], bufs2[7],
+                        I, cfg2[1], cfg2[2], cfg2[3], cfg2[4], vc,
+                    )
+                end
             end
         end
     end
@@ -844,13 +908,14 @@ end
         cparams::CompressibleParams{D, C, FT},
         forcing::AbstractForcing,
         vc::Val{C},
+        @Const(solid_mask),
     ) where {D, Q, Qt, Qm, C, FT}
     I_int = @index(Global, Cartesian)
     I = _offset_ci(I_int, halo)
     _cell_pull_moments_all!(
         f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, h_dst, h_src, g_dst, g_src,
         rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, B0_arr, psi_arr, floor_hits,
-        I, lat, lat_t, lat_m, cparams, forcing, vc,
+        I, lat, lat_t, lat_m, cparams, forcing, vc, solid_mask,
     )
 end
 
@@ -877,13 +942,14 @@ end
         forcing::AbstractForcing,
         les::AbstractTurbulenceModel,
         vc::Val{C},
+        @Const(solid_mask),
     ) where {D, Q, Qt, Qm, C, FT}
     I_int = @index(Global, Cartesian)
     I = _offset_ci(I_int, halo)
     _cell_collide_all!(
         f_dst, phi1_dst, phi2_dst, h_dst, g_dst,
         rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, psi_arr, sensor_arr,
-        I, lat, lat_t, lat_m, cparams, coll, forcing, les, vc,
+        I, lat, lat_t, lat_m, cparams, coll, forcing, les, vc, solid_mask,
     )
 end
 
@@ -915,12 +981,13 @@ function compressible_pull_moments_ka!(
         cparams::CompressibleParams{D, C, FT},
         forcing::AbstractForcing,
         vc::Val{C},
+        solid_mask = nothing,
     ) where {D, Q, Qt, Qm, C, FT}
     k = _compressible_pull_moments_kernel!(backend)
     k(
         f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, h_dst, h_src, g_dst, g_src,
         rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, B0_arr, psi_arr, floor_hits,
-        grid.halo, lat, lat_t, lat_m, cparams, forcing, vc; ndrange = grid.N,
+        grid.halo, lat, lat_t, lat_m, cparams, forcing, vc, solid_mask; ndrange = grid.N,
     )
     synchronize(backend)
     return nothing
@@ -950,12 +1017,13 @@ function compressible_collide_ka!(
         forcing::AbstractForcing,
         les::AbstractTurbulenceModel,
         vc::Val{C},
+        solid_mask = nothing,
     ) where {D, Q, Qt, Qm, C, FT}
     k = _compressible_collide_kernel!(backend)
     k(
         f_dst, phi1_dst, phi2_dst, h_dst, g_dst,
         rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, psi_arr, sensor_arr,
-        grid.halo, lat, lat_t, lat_m, cparams, coll, forcing, les, vc; ndrange = grid.N,
+        grid.halo, lat, lat_t, lat_m, cparams, coll, forcing, les, vc, solid_mask; ndrange = grid.N,
     )
     synchronize(backend)
     return nothing

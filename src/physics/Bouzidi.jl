@@ -1,0 +1,1650 @@
+module Bouzidi
+
+using Adapt: Adapt
+using KernelAbstractions: KernelAbstractions, @Const, @index, @kernel, synchronize
+using StaticArrays: SVector
+using ..CompressibleConfig: CompressibleParams
+using ..Equilibrium: compute_energy_flux_and_tensor, equilibrium_energy
+using ..FieldSplitting: AbstractBackgroundField, evaluate_B0, has_field_splitting
+using ..Grids: UniformGrid, cell_coord, interior_ranges
+using ..Lattices: VelocitySet
+using ..Obstacles:
+    AbstractObstacle,
+    UnionObstacle,
+    obstacle_magnetic_bc,
+    obstacle_normal,
+    obstacle_temperature,
+    obstacle_velocity,
+    signed_distance
+using ..TimerUtils: @_cpu_batch, @_fma
+
+export BoundaryLinkList,
+    SolidBoundaryMap,
+    ObstacleBundle,
+    build_boundary_links,
+    build_obstacle_bundle,
+    apply_obstacle_pop_bcs!,
+    apply_obstacle_transverse_bcs!,
+    apply_obstacle_energy_bcs!,
+    apply_obstacle_magnetic_bcs!,
+    apply_obstacle_macro_bcs!,
+    compute_obstacle_force,
+    compute_obstacle_torque
+
+const MODE_BOUNCE_BACK = 0
+const MODE_BOUZIDI_LINEAR = 1
+const MODE_BOUZIDI_QUADRATIC = 2
+
+const THERMAL_ADIABATIC = 0
+const THERMAL_ISOTHERMAL = 1
+
+const MAG_INSULATING = 0
+const MAG_CONDUCTING = 1
+const MAG_NEUMANN = 2
+
+@inline function _mode_to_int(mode::Symbol)
+    if mode === :bounce_back
+        return MODE_BOUNCE_BACK
+    elseif mode === :bouzidi_linear
+        return MODE_BOUZIDI_LINEAR
+    elseif mode === :bouzidi_quadratic
+        return MODE_BOUZIDI_QUADRATIC
+    else
+        throw(ArgumentError("Unsupported obstacle mode :$mode; use :bouzidi_linear, :bouzidi_quadratic, or :bounce_back"))
+    end
+end
+
+"""
+    BoundaryLinkList{D, C, FT, IntArr, FloatVec, FloatMat}
+
+Flat Structure-of-Arrays list of cut lattice links connecting fluid cells (`fluid_idx`)
+to adjacent solid cells (`solid_idx`) along outgoing lattice vector `c_{dir_i}`, with
+bisected wall intersection fraction `q ∈ (0, 1]` and pre-evaluated wall boundary data.
+"""
+struct BoundaryLinkList{
+        D,
+        C,
+        FT <: AbstractFloat,
+        IntArr <: AbstractVector{Int},
+        FloatVec <: AbstractVector{FT},
+        FloatMat <: AbstractMatrix{FT},
+    }
+    n_links::Int
+    n_spatial::Int
+    n_vel::Int
+    fluid_idx::IntArr
+    solid_idx::IntArr
+    upstream_idx::IntArr
+    upstream2_idx::IntArr
+    dir_i::IntArr
+    opp_i::IntArr
+    is_valid_up::IntArr
+    obstacle_id::IntArr
+    thermal_kind::IntArr
+    mag_kind::IntArr
+    q::FloatVec
+    wall_T::FloatVec
+    cut_pos::FloatMat
+    wall_normal::FloatMat
+    wall_u::FloatMat
+    wall_B::FloatMat
+end
+
+function Adapt.adapt_structure(to, b::BoundaryLinkList{D, C, FT}) where {D, C, FT}
+    f_idx = Adapt.adapt(to, b.fluid_idx)
+    s_idx = Adapt.adapt(to, b.solid_idx)
+    u1_idx = Adapt.adapt(to, b.upstream_idx)
+    u2_idx = Adapt.adapt(to, b.upstream2_idx)
+    di = Adapt.adapt(to, b.dir_i)
+    oi = Adapt.adapt(to, b.opp_i)
+    vup = Adapt.adapt(to, b.is_valid_up)
+    oid = Adapt.adapt(to, b.obstacle_id)
+    tk = Adapt.adapt(to, b.thermal_kind)
+    mk = Adapt.adapt(to, b.mag_kind)
+    qv = Adapt.adapt(to, b.q)
+    wt = Adapt.adapt(to, b.wall_T)
+    cp = Adapt.adapt(to, b.cut_pos)
+    wn = Adapt.adapt(to, b.wall_normal)
+    wu = Adapt.adapt(to, b.wall_u)
+    wb = Adapt.adapt(to, b.wall_B)
+    return BoundaryLinkList{D, C, FT, typeof(f_idx), typeof(qv), typeof(wu)}(
+        b.n_links,
+        b.n_spatial,
+        b.n_vel,
+        f_idx,
+        s_idx,
+        u1_idx,
+        u2_idx,
+        di,
+        oi,
+        vup,
+        oid,
+        tk,
+        mk,
+        qv,
+        wt,
+        cp,
+        wn,
+        wu,
+        wb,
+    )
+end
+
+"""
+    SolidBoundaryMap{FT, IntArr, FloatVec, FloatMat}
+
+Precomputed map from each fluid-adjacent solid cell `solid_idx` to its nearest fluid
+neighbor `fluid_idx`, enabling clean wall-adjacent extrapolation of macroscopic fields for
+centered finite-difference stencils (`grad_u`, `ShockSensor`, `CubicDefect`).
+"""
+struct SolidBoundaryMap{
+        FT <: AbstractFloat,
+        IntArr <: AbstractVector{Int},
+        FloatVec <: AbstractVector{FT},
+        FloatMat <: AbstractMatrix{FT},
+    }
+    n_cells::Int
+    n_spatial::Int
+    solid_idx::IntArr
+    fluid_idx::IntArr
+    thermal_kind::IntArr
+    mag_kind::IntArr
+    wall_T::FloatVec
+    wall_u::FloatMat
+    wall_B::FloatMat
+end
+
+function Adapt.adapt_structure(to, s::SolidBoundaryMap{FT}) where {FT}
+    s_idx = Adapt.adapt(to, s.solid_idx)
+    f_idx = Adapt.adapt(to, s.fluid_idx)
+    tk = Adapt.adapt(to, s.thermal_kind)
+    mk = Adapt.adapt(to, s.mag_kind)
+    wt = Adapt.adapt(to, s.wall_T)
+    wu = Adapt.adapt(to, s.wall_u)
+    wb = Adapt.adapt(to, s.wall_B)
+    return SolidBoundaryMap{FT, typeof(s_idx), typeof(wt), typeof(wu)}(
+        s.n_cells, s.n_spatial, s_idx, f_idx, tk, mk, wt, wu, wb,
+    )
+end
+
+"""
+    ObstacleBundle{D, C, FT, ObsTup, MaskArr, Lf, Lt, Lm, SMap}
+
+Precomputed obstacle geometry, binary solid mask, cut-link lists for active lattices,
+and solid-boundary macroscopic extrapolation map owned by `Simulation`.
+"""
+struct ObstacleBundle{
+        D,
+        C,
+        FT <: AbstractFloat,
+        ObsTup <: Tuple,
+        MaskArr <: AbstractArray{Bool, D},
+        Lf,
+        Lt,
+        Lm,
+        SMap,
+    }
+    obstacles::ObsTup
+    solid_mask::MaskArr
+    links_f::Lf
+    links_t::Lt
+    links_m::Lm
+    solid_bmap::SMap
+    mode::Symbol
+end
+
+function Adapt.adapt_structure(to, obs::ObstacleBundle{D, C, FT}) where {D, C, FT}
+    sm = Adapt.adapt(to, obs.solid_mask)
+    lf = Adapt.adapt(to, obs.links_f)
+    lt = obs.links_t === nothing ? nothing : Adapt.adapt(to, obs.links_t)
+    lm = obs.links_m === nothing ? nothing : Adapt.adapt(to, obs.links_m)
+    sb = Adapt.adapt(to, obs.solid_bmap)
+    return ObstacleBundle{
+        D, C, FT, typeof(obs.obstacles), typeof(sm), typeof(lf), typeof(lt), typeof(lm), typeof(sb),
+    }(
+        obs.obstacles, sm, lf, lt, lm, sb, obs.mode,
+    )
+end
+
+@inline function _normalize_obstacles(obstacles)
+    if obstacles === nothing
+        return ()
+    elseif obstacles isa UnionObstacle
+        return obstacles.obstacles
+    elseif obstacles isa AbstractObstacle
+        return (obstacles,)
+    else
+        flat = AbstractObstacle[]
+        for ob in obstacles
+            if ob isa UnionObstacle
+                for sub in ob.obstacles
+                    push!(flat, sub)
+                end
+            elseif ob isa AbstractObstacle
+                push!(flat, ob)
+            else
+                throw(ArgumentError("Invalid obstacle element of type $(typeof(ob))"))
+            end
+        end
+        return Tuple(flat)
+    end
+end
+
+function _bisect_cut_fraction(
+        obs::AbstractObstacle{D, FT}, xf::SVector{D, FT}, xs::SVector{D, FT}
+    ) where {D, FT <: AbstractFloat}
+    a = zero(FT)
+    b = one(FT)
+    fa = signed_distance(obs, xf)
+    fb = signed_distance(obs, xs)
+    fa > zero(FT) || return FT(0.5)
+    fb <= zero(FT) || return one(FT)
+    dx_vec = xs - xf
+    n_iter = FT === Float64 ? 54 : 30
+    @inbounds for _ in 1:n_iter
+        mid = FT(0.5) * (a + b)
+        fm = signed_distance(obs, xf + mid * dx_vec)
+        if fm > zero(FT)
+            a = mid
+        else
+            b = mid
+        end
+    end
+    return clamp(FT(0.5) * (a + b), FT(1.0e-9), one(FT))
+end
+
+@inline function _cell_phys_coord(grid::UniformGrid{D, FT}, I::CartesianIndex{D}) where {D, FT}
+    h = grid.halo
+    return SVector{D, FT}(ntuple(d -> cell_coord(grid, d, I[d] - h), Val(D)))
+end
+
+@inline function _wrap_or_check_coord(
+        coord::Int, N_d::Int, h::Int, is_periodic::Bool
+    )
+    if coord >= h + 1 && coord <= h + N_d
+        return (true, coord)
+    elseif is_periodic
+        return (true, h + mod1(coord - h, N_d))
+    else
+        return (false, 0)
+    end
+end
+
+@inline function _shifted_fluid_ci(
+        I::CartesianIndex{D},
+        step_vec::SVector{D, Int},
+        mult::Int,
+        grid::UniformGrid{D},
+        periodic_axes::NTuple{D, Bool},
+    ) where {D}
+    h = grid.halo
+    ok_all = true
+    coords = ntuple(Val(D)) do d
+        ok, c = _wrap_or_check_coord(I[d] + mult * step_vec[d], grid.N[d], h, periodic_axes[d])
+        ok_all = ok_all & ok
+        c
+    end
+    return (ok_all, CartesianIndex{D}(coords))
+end
+
+@inline function _shifted_solid_ci(
+        I::CartesianIndex{D},
+        c_vec::SVector{D, Int},
+        grid::UniformGrid{D},
+        periodic_axes::NTuple{D, Bool},
+    ) where {D}
+    h = grid.halo
+    ok_all = true
+    coords = ntuple(Val(D)) do d
+        raw = I[d] + c_vec[d]
+        if periodic_axes[d]
+            if raw < 1 || raw > grid.N_tot[d]
+                ok_all = false
+                1
+            else
+                raw
+            end
+        elseif raw < 1 || raw > grid.N_tot[d]
+            ok_all = false
+            1
+        else
+            raw
+        end
+    end
+    return (ok_all, CartesianIndex{D}(coords))
+end
+
+@inline function _closest_obs_member(obs_tup::Tuple, x::SVector{D, FT}) where {D, FT}
+    best_id = 1
+    best_d = FT(Inf)
+    for id in eachindex(obs_tup)
+        d = signed_distance(obs_tup[id], x)
+        if d < best_d
+            best_d = d
+            best_id = id
+        end
+    end
+    return best_id, best_d
+end
+
+@inline function _eval_link_wall_B(
+        obs::AbstractObstacle{D, FT},
+        x_w::SVector{D, FT},
+        field_splitting::AbstractBackgroundField,
+        vc::Val{C},
+    ) where {D, C, FT}
+    mag_sym, bw = obstacle_magnetic_bc(obs, x_w, vc)
+    if mag_sym === :insulating
+        return MAG_INSULATING, bw
+    elseif mag_sym === :prescribed_B
+        b_evol = has_field_splitting(field_splitting) ? (bw - evaluate_B0(field_splitting, x_w, vc)) : bw
+        return MAG_INSULATING, b_evol
+    elseif mag_sym === :conducting
+        return MAG_CONDUCTING, bw
+    else
+        return MAG_NEUMANN, bw
+    end
+end
+
+function _alloc_device_vec(backend, v::Vector{T}) where {T}
+    if backend isa KernelAbstractions.CPU
+        return v
+    end
+    d = KernelAbstractions.zeros(backend, T, length(v))
+    copyto!(d, v)
+    return d
+end
+
+function _alloc_device_mat(backend, m::Matrix{T}) where {T}
+    if backend isa KernelAbstractions.CPU
+        return m
+    end
+    d = KernelAbstractions.zeros(backend, T, size(m)...)
+    copyto!(d, m)
+    return d
+end
+
+function _alloc_device_arr(backend, a::Array{T, N}) where {T, N}
+    if backend isa KernelAbstractions.CPU
+        return a
+    end
+    d = KernelAbstractions.zeros(backend, T, size(a)...)
+    copyto!(d, a)
+    return d
+end
+
+"""
+    build_boundary_links(obs_tup, solid_mask_host, grid, lat, ::Val{C}, field_splitting, backend;
+                         periodic_axes=ntuple(_ -> false, D)) -> BoundaryLinkList
+
+Scan interior fluid cells for lattice links entering `solid_mask_host`, bisect `signed_distance`
+to machine precision along each cut link, and stage flat SoA arrays onto `backend`.
+"""
+function build_boundary_links(
+        obs_tup::Tuple,
+        solid_mask_host::Array{Bool, D},
+        grid::UniformGrid{D, FT},
+        lat::VelocitySet{D, Q, FT},
+        vc::Val{C},
+        field_splitting::AbstractBackgroundField,
+        backend;
+        periodic_axes::NTuple{D, Bool} = ntuple(_ -> false, Val(D)),
+    ) where {D, Q, C, FT}
+    lin_idx = LinearIndices(grid.N_tot)
+    n_spatial = length(lin_idx)
+
+    fluid_idx = Int[]
+    solid_idx = Int[]
+    upstream_idx = Int[]
+    upstream2_idx = Int[]
+    dir_i = Int[]
+    opp_i = Int[]
+    is_valid_up = Int[]
+    obstacle_id = Int[]
+    thermal_kind = Int[]
+    mag_kind = Int[]
+    q_vec = FT[]
+    wall_T_vec = FT[]
+    cut_pos_rows = SVector{D, FT}[]
+    normal_rows = SVector{D, FT}[]
+    wall_u_rows = SVector{C, FT}[]
+    wall_B_rows = SVector{C, FT}[]
+
+    for I_f in CartesianIndices(interior_ranges(grid))
+        @inbounds solid_mask_host[I_f] && continue
+        xf = _cell_phys_coord(grid, I_f)
+        sf = lin_idx[I_f]
+
+        for i in 1:Q
+            c_vec = SVector{D, Int}(ntuple(d -> @inbounds(lat.c[d, i]), Val(D)))
+            all(==(0), c_vec) && continue
+            ok_s, I_s = _shifted_solid_ci(I_f, c_vec, grid, periodic_axes)
+            ok_s || continue
+            @inbounds solid_mask_host[I_s] || continue
+
+            xs = _cell_phys_coord(grid, I_s)
+            ss = lin_idx[I_s]
+
+            obs_id, _ = _closest_obs_member(obs_tup, xs)
+            obs = obs_tup[obs_id]
+            # Refine member if xf's nearest point belongs to another obstacle inside overlapping union
+            if length(obs_tup) > 1
+                id_mid, _ = _closest_obs_member(obs_tup, FT(0.5) * (xf + xs))
+                if signed_distance(obs_tup[id_mid], xs) <= zero(FT)
+                    obs_id = id_mid
+                    obs = obs_tup[obs_id]
+                end
+            end
+
+            q_val = _bisect_cut_fraction(obs, xf, xs)
+            xw = xf + q_val * (xs - xf)
+            if length(obs_tup) > 1
+                obs_id, _ = _closest_obs_member(obs_tup, xw)
+                obs = obs_tup[obs_id]
+            end
+
+            n_vec = obstacle_normal(obs, xw)
+            u_w = obstacle_velocity(obs, xw, vc)
+            th_sym, T_w = obstacle_temperature(obs, xw)
+            th_code = th_sym === :isothermal ? THERMAL_ISOTHERMAL : THERMAL_ADIABATIC
+            mg_code, B_w = _eval_link_wall_B(obs, xw, field_splitting, vc)
+
+            ok1, I_up1 = _shifted_fluid_ci(I_f, -c_vec, 1, grid, periodic_axes)
+            valid1 = ok1 && @inbounds(!solid_mask_host[I_up1])
+            ok2, I_up2 = valid1 ? _shifted_fluid_ci(I_f, -c_vec, 2, grid, periodic_axes) : (false, I_f)
+            valid2 = valid1 && ok2 && @inbounds(!solid_mask_host[I_up2])
+
+            up_code = valid2 ? 2 : (valid1 ? 1 : 0)
+            s_up1 = valid1 ? lin_idx[I_up1] : sf
+            s_up2 = valid2 ? lin_idx[I_up2] : s_up1
+
+            push!(fluid_idx, sf)
+            push!(solid_idx, ss)
+            push!(upstream_idx, s_up1)
+            push!(upstream2_idx, s_up2)
+            push!(dir_i, i)
+            push!(opp_i, @inbounds(lat.opp[i]))
+            push!(is_valid_up, up_code)
+            push!(obstacle_id, obs_id)
+            push!(thermal_kind, th_code)
+            push!(mag_kind, mg_code)
+            push!(q_vec, q_val)
+            push!(wall_T_vec, T_w)
+            push!(cut_pos_rows, xw)
+            push!(normal_rows, n_vec)
+            push!(wall_u_rows, u_w)
+            push!(wall_B_rows, B_w)
+        end
+    end
+
+    n_links = length(fluid_idx)
+    cut_pos_mat = Matrix{FT}(undef, n_links, D)
+    normal_mat = Matrix{FT}(undef, n_links, D)
+    wall_u_mat = Matrix{FT}(undef, n_links, C)
+    wall_B_mat = Matrix{FT}(undef, n_links, C)
+    @inbounds for l in 1:n_links
+        for d in 1:D
+            cut_pos_mat[l, d] = cut_pos_rows[l][d]
+            normal_mat[l, d] = normal_rows[l][d]
+        end
+        for c in 1:C
+            wall_u_mat[l, c] = wall_u_rows[l][c]
+            wall_B_mat[l, c] = wall_B_rows[l][c]
+        end
+    end
+
+    f_dev = _alloc_device_vec(backend, fluid_idx)
+    s_dev = _alloc_device_vec(backend, solid_idx)
+    u1_dev = _alloc_device_vec(backend, upstream_idx)
+    u2_dev = _alloc_device_vec(backend, upstream2_idx)
+    di_dev = _alloc_device_vec(backend, dir_i)
+    oi_dev = _alloc_device_vec(backend, opp_i)
+    vu_dev = _alloc_device_vec(backend, is_valid_up)
+    oid_dev = _alloc_device_vec(backend, obstacle_id)
+    tk_dev = _alloc_device_vec(backend, thermal_kind)
+    mk_dev = _alloc_device_vec(backend, mag_kind)
+    q_dev = _alloc_device_vec(backend, q_vec)
+    wt_dev = _alloc_device_vec(backend, wall_T_vec)
+    cp_dev = _alloc_device_mat(backend, cut_pos_mat)
+    wn_dev = _alloc_device_mat(backend, normal_mat)
+    wu_dev = _alloc_device_mat(backend, wall_u_mat)
+    wb_dev = _alloc_device_mat(backend, wall_B_mat)
+
+    return BoundaryLinkList{D, C, FT, typeof(f_dev), typeof(q_dev), typeof(wu_dev)}(
+        n_links, n_spatial, Q,
+        f_dev, s_dev, u1_dev, u2_dev,
+        di_dev, oi_dev, vu_dev, oid_dev, tk_dev, mk_dev,
+        q_dev, wt_dev, cp_dev, wn_dev, wu_dev, wb_dev,
+    )
+end
+
+function _build_solid_boundary_map(
+        obs_tup::Tuple,
+        solid_mask_host::Array{Bool, D},
+        grid::UniformGrid{D, FT},
+        lat::VelocitySet{D, Q, FT},
+        vc::Val{C},
+        field_splitting::AbstractBackgroundField,
+        backend;
+        periodic_axes::NTuple{D, Bool} = ntuple(_ -> false, Val(D)),
+    ) where {D, Q, C, FT}
+    lin_idx = LinearIndices(grid.N_tot)
+    n_spatial = length(lin_idx)
+
+    # Track unique solid cells adjacent to at least one interior fluid cell via shortest lattice link
+    best_fluid_for_solid = Dict{Int, Tuple{CartesianIndex{D}, CartesianIndex{D}, Int, FT}}()
+    for I_f in CartesianIndices(interior_ranges(grid))
+        @inbounds solid_mask_host[I_f] && continue
+        xf = _cell_phys_coord(grid, I_f)
+        for i in 1:Q
+            c_vec = SVector{D, Int}(ntuple(d -> @inbounds(lat.c[d, i]), Val(D)))
+            c_sq = sum(abs2, c_vec)
+            c_sq == 0 && continue
+            ok_s, I_s = _shifted_solid_ci(I_f, c_vec, grid, periodic_axes)
+            ok_s || continue
+            @inbounds solid_mask_host[I_s] || continue
+            ss = lin_idx[I_s]
+            dist_metric = FT(c_sq)
+            if !haskey(best_fluid_for_solid, ss) || dist_metric < best_fluid_for_solid[ss][4]
+                best_fluid_for_solid[ss] = (I_s, I_f, i, dist_metric)
+            end
+        end
+    end
+
+    solid_cells = sort!(collect(keys(best_fluid_for_solid)))
+    n_cells = length(solid_cells)
+    solid_idx = Vector{Int}(undef, n_cells)
+    fluid_idx = Vector{Int}(undef, n_cells)
+    thermal_kind = Vector{Int}(undef, n_cells)
+    mag_kind = Vector{Int}(undef, n_cells)
+    wall_T = Vector{FT}(undef, n_cells)
+    wall_u = Matrix{FT}(undef, n_cells, C)
+    wall_B = Matrix{FT}(undef, n_cells, C)
+
+    for (idx, ss) in enumerate(solid_cells)
+        I_s, I_f, _i, _dm = best_fluid_for_solid[ss]
+        xf = _cell_phys_coord(grid, I_f)
+        xs = _cell_phys_coord(grid, I_s)
+        obs_id, _ = _closest_obs_member(obs_tup, xs)
+        obs = obs_tup[obs_id]
+        q_val = _bisect_cut_fraction(obs, xf, xs)
+        xw = xf + q_val * (xs - xf)
+        if length(obs_tup) > 1
+            obs_id, _ = _closest_obs_member(obs_tup, xw)
+            obs = obs_tup[obs_id]
+        end
+
+        u_w = obstacle_velocity(obs, xw, vc)
+        th_sym, T_w = obstacle_temperature(obs, xw)
+        mg_code, B_w = _eval_link_wall_B(obs, xw, field_splitting, vc)
+
+        solid_idx[idx] = ss
+        fluid_idx[idx] = lin_idx[I_f]
+        thermal_kind[idx] = th_sym === :isothermal ? THERMAL_ISOTHERMAL : THERMAL_ADIABATIC
+        mag_kind[idx] = mg_code
+        wall_T[idx] = T_w
+        @inbounds for c in 1:C
+            wall_u[idx, c] = u_w[c]
+            wall_B[idx, c] = B_w[c]
+        end
+    end
+
+    s_dev = _alloc_device_vec(backend, solid_idx)
+    f_dev = _alloc_device_vec(backend, fluid_idx)
+    tk_dev = _alloc_device_vec(backend, thermal_kind)
+    mk_dev = _alloc_device_vec(backend, mag_kind)
+    wt_dev = _alloc_device_vec(backend, wall_T)
+    wu_dev = _alloc_device_mat(backend, wall_u)
+    wb_dev = _alloc_device_mat(backend, wall_B)
+
+    return SolidBoundaryMap{FT, typeof(s_dev), typeof(wt_dev), typeof(wu_dev)}(
+        n_cells, n_spatial, s_dev, f_dev, tk_dev, mk_dev, wt_dev, wu_dev, wb_dev,
+    )
+end
+
+"""
+    build_obstacle_bundle(obstacles, grid, lat, lat_t, lat_m, vc, mhd, field_splitting,
+                          periodic_axes, backend; mode=:bouzidi_linear) -> Union{Nothing, ObstacleBundle}
+
+Construct the complete `ObstacleBundle` for `Simulation` (`nothing` when `obstacles` is empty).
+"""
+function build_obstacle_bundle(
+        obstacles,
+        grid::UniformGrid{D, FT},
+        lat::VelocitySet{D, Q, FT},
+        lat_t::VelocitySet{D, Qt, FT},
+        lat_m::VelocitySet{D, Qm, FT},
+        vc::Val{C},
+        mhd::Bool,
+        field_splitting::AbstractBackgroundField,
+        periodic_axes::NTuple{D, Bool},
+        backend;
+        mode::Symbol = :bouzidi_linear,
+    ) where {D, Q, Qt, Qm, C, FT}
+    obs_tup = _normalize_obstacles(obstacles)
+    isempty(obs_tup) && return nothing
+    _mode_to_int(mode)
+
+    solid_mask_host = zeros(Bool, grid.N_tot...)
+    for I in CartesianIndices(grid.N_tot)
+        x = _cell_phys_coord(grid, I)
+        _, d_min = _closest_obs_member(obs_tup, x)
+        @inbounds solid_mask_host[I] = d_min <= zero(FT)
+    end
+
+    # Synchronize ghost layers along periodic axes so periodic seam overlaps remain consistent
+    h = grid.halo
+    for d in 1:D
+        if periodic_axes[d]
+            N_d = grid.N[d]
+            pre_colons = ntuple(_ -> Colon(), d - 1)
+            post_colons = ntuple(_ -> Colon(), D - d)
+            for k in 1:h
+                @views solid_mask_host[pre_colons..., h + 1 - k, post_colons...] .=
+                    solid_mask_host[pre_colons..., h + N_d + 1 - k, post_colons...]
+                @views solid_mask_host[pre_colons..., h + N_d + k, post_colons...] .=
+                    solid_mask_host[pre_colons..., h + k, post_colons...]
+            end
+        end
+    end
+
+    links_f = build_boundary_links(
+        obs_tup, solid_mask_host, grid, lat, vc, field_splitting, backend;
+        periodic_axes = periodic_axes,
+    )
+    links_t = if C > D
+        build_boundary_links(
+            obs_tup, solid_mask_host, grid, lat_t, vc, field_splitting, backend;
+            periodic_axes = periodic_axes,
+        )
+    else
+        nothing
+    end
+    links_m = if mhd
+        build_boundary_links(
+            obs_tup, solid_mask_host, grid, lat_m, vc, field_splitting, backend;
+            periodic_axes = periodic_axes,
+        )
+    else
+        nothing
+    end
+    solid_bmap = _build_solid_boundary_map(
+        obs_tup, solid_mask_host, grid, lat, vc, field_splitting, backend;
+        periodic_axes = periodic_axes,
+    )
+    solid_mask = _alloc_device_arr(backend, solid_mask_host)
+
+    return ObstacleBundle{
+        D,
+        C,
+        FT,
+        typeof(obs_tup),
+        typeof(solid_mask),
+        typeof(links_f),
+        typeof(links_t),
+        typeof(links_m),
+        typeof(solid_bmap),
+    }(
+        obs_tup, solid_mask, links_f, links_t, links_m, solid_bmap, mode,
+    )
+end
+
+# ------------------------------------------------------------------------------
+# Curved-wall reflection formulas (Bouzidi 2001 & Zhang 2012 anti-bounce-back)
+# ------------------------------------------------------------------------------
+@inline function _bouzidi_pop_value(
+        f_f::FT,
+        f_ff::FT,
+        f_fff::FT,
+        f_fo::FT,
+        f_off::FT,
+        delta_w::FT,
+        q::FT,
+        valid_up::Int,
+        mode_code::Int,
+    ) where {FT <: AbstractFloat}
+    two = FT(2)
+    if mode_code == MODE_BOUNCE_BACK || (q < FT(0.5) && valid_up == 0)
+        return f_f - two * delta_w
+    elseif mode_code == MODE_BOUZIDI_QUADRATIC && valid_up >= 2
+        if q < FT(0.5)
+            w0 = q * (one(FT) + two * q)
+            w1 = one(FT) - FT(4) * q * q
+            w2 = -q * (one(FT) - two * q)
+            return @_fma(w0, f_f, @_fma(w1, f_ff, w2 * f_fff)) - two * delta_w
+        else
+            inv_denom = one(FT) / (q * (one(FT) + two * q))
+            w1 = (two * q - one(FT)) / q
+            w2 = (one(FT) - two * q) / (one(FT) + two * q)
+            return inv_denom * f_f + @_fma(w1, f_fo, w2 * f_off) - (two * inv_denom) * delta_w
+        end
+    else
+        # Linear Bouzidi (or quadratic automatic fallback when valid_up == 1)
+        if q < FT(0.5)
+            two_q = two * q
+            return @_fma(two_q, f_f, (one(FT) - two_q) * f_ff) - two * delta_w
+        else
+            inv_2q = one(FT) / (two * q)
+            return inv_2q * f_f + ((two * q - one(FT)) * inv_2q) * f_fo - (delta_w / q)
+        end
+    end
+end
+
+@inline function _curved_abb(
+        psi_f::FT,
+        psi_ff::FT,
+        psi_fo::FT,
+        psi_sym_w::FT,
+        q::FT,
+        valid_up::Int,
+        use_curved::Bool,
+    ) where {FT <: AbstractFloat}
+    if !use_curved || (q < FT(0.5) && valid_up == 0)
+        return psi_sym_w - psi_f
+    elseif q < FT(0.5)
+        two_q = FT(2) * q
+        return psi_sym_w - @_fma(two_q, psi_f, (one(FT) - two_q) * psi_ff)
+    else
+        inv_2q = one(FT) / (FT(2) * q)
+        return inv_2q * (psi_sym_w - psi_f) + ((FT(2) * q - one(FT)) * inv_2q) * psi_fo
+    end
+end
+
+@inline function _link_arrays(links::BoundaryLinkList)
+    return (
+        links.fluid_idx,
+        links.solid_idx,
+        links.upstream_idx,
+        links.upstream2_idx,
+        links.dir_i,
+        links.opp_i,
+        links.is_valid_up,
+        links.thermal_kind,
+        links.mag_kind,
+        links.q,
+        links.wall_T,
+        links.wall_normal,
+        links.wall_u,
+        links.wall_B,
+    )
+end
+
+@inline function _smap_arrays(smap::SolidBoundaryMap)
+    return (
+        smap.solid_idx,
+        smap.fluid_idx,
+        smap.thermal_kind,
+        smap.mag_kind,
+        smap.wall_T,
+        smap.wall_u,
+        smap.wall_B,
+    )
+end
+
+# ------------------------------------------------------------------------------
+# 1. Hydrodynamic population f_* curved-wall closure
+# ------------------------------------------------------------------------------
+@inline function _link_pop_bc_raw!(
+        f_src,
+        rho_arr,
+        larrs::Tuple,
+        n_sp::Int,
+        lat::VelocitySet{D, Q, FT},
+        mode_code::Int,
+        l::Int,
+    ) where {D, Q, FT}
+    fluid_idx, solid_idx, upstream_idx, upstream2_idx, dir_i, opp_i, is_valid_up, _, _, q_arr, _, _, wall_u, _ = larrs
+    @inbounds begin
+        sf = fluid_idx[l]
+        ss = solid_idx[l]
+        sff = upstream_idx[l]
+        sfff = upstream2_idx[l]
+        i = dir_i[l]
+        oi = opp_i[l]
+        q = q_arr[l]
+        vup = is_valid_up[l]
+
+        i_off = (i - 1) * n_sp
+        oi_off = (oi - 1) * n_sp
+        f_f = f_src[sf + i_off]
+        f_ff = f_src[sff + i_off]
+        f_fff = f_src[sfff + i_off]
+        f_fo = f_src[sf + oi_off]
+        f_off = f_src[sff + oi_off]
+
+        c_dot_u = zero(FT)
+        for d in 1:D
+            c_dot_u = @_fma(FT(lat.c[d, i]), wall_u[l, d], c_dot_u)
+        end
+        delta_w = lat.w[i] * rho_arr[sf] * c_dot_u * lat.inv_cs2
+        f_src[ss + oi_off] = _bouzidi_pop_value(f_f, f_ff, f_fff, f_fo, f_off, delta_w, q, vup, mode_code)
+    end
+    return nothing
+end
+
+@inline function _link_pop_bc!(
+        f_src,
+        rho_arr,
+        links::BoundaryLinkList,
+        lat::VelocitySet,
+        mode_code::Int,
+        l::Int,
+    )
+    return _link_pop_bc_raw!(f_src, rho_arr, _link_arrays(links), links.n_spatial, lat, mode_code, l)
+end
+
+@kernel function _obstacle_pop_bc_kernel!(
+        f_src, @Const(rho_arr), links::BoundaryLinkList, lat::VelocitySet, mode_code::Int
+    )
+    l = @index(Global, Linear)
+    _link_pop_bc!(f_src, rho_arr, links, lat, mode_code, l)
+end
+
+function apply_obstacle_pop_bcs!(
+        f_src,
+        rho_arr,
+        lat::VelocitySet{D, Q, FT},
+        obs::ObstacleBundle{D, C, FT},
+        backend;
+        use_ka::Bool = false,
+    ) where {D, Q, C, FT}
+    links = obs.links_f
+    links.n_links == 0 && return nothing
+    mode_code = _mode_to_int(obs.mode)
+    if !use_ka && backend isa KernelAbstractions.CPU && f_src isa Array
+        larrs = _link_arrays(links)
+        n_sp = links.n_spatial
+        n_links = links.n_links
+        @_cpu_batch for l in 1:n_links
+            _link_pop_bc_raw!(f_src, rho_arr, larrs, n_sp, lat, mode_code, l)
+        end
+    else
+        k = _obstacle_pop_bc_kernel!(backend)
+        k(f_src, rho_arr, links, lat, mode_code; ndrange = links.n_links)
+        synchronize(backend)
+    end
+    return nothing
+end
+
+# ------------------------------------------------------------------------------
+# 2. Transverse auxiliary population phi_{a,k} curved-wall closure
+# ------------------------------------------------------------------------------
+@inline function _link_transverse_bc_raw!(
+        phi_src,
+        rho_arr,
+        larrs::Tuple,
+        n_sp::Int,
+        lat_t::VelocitySet{D, Qt, FT},
+        a_comp::Int,
+        use_curved::Bool,
+        l::Int,
+    ) where {D, Qt, FT}
+    fluid_idx, solid_idx, upstream_idx, _, dir_i, opp_i, is_valid_up, _, _, q_arr, _, _, wall_u, _ = larrs
+    @inbounds begin
+        sf = fluid_idx[l]
+        ss = solid_idx[l]
+        sff = upstream_idx[l]
+        k = dir_i[l]
+        ok = opp_i[l]
+        q = q_arr[l]
+        vup = is_valid_up[l]
+
+        k_off = (k - 1) * n_sp
+        ok_off = (ok - 1) * n_sp
+        psi_f = phi_src[sf + k_off]
+        psi_ff = phi_src[sff + k_off]
+        psi_fo = phi_src[sf + ok_off]
+        psi_sym = FT(2) * lat_t.w[k] * rho_arr[sf] * wall_u[l, a_comp]
+        phi_src[ss + ok_off] = _curved_abb(psi_f, psi_ff, psi_fo, psi_sym, q, vup, use_curved)
+    end
+    return nothing
+end
+
+@inline function _link_transverse_bc!(
+        phi_src,
+        rho_arr,
+        links::BoundaryLinkList,
+        lat_t::VelocitySet,
+        a_comp::Int,
+        use_curved::Bool,
+        l::Int,
+    )
+    return _link_transverse_bc_raw!(phi_src, rho_arr, _link_arrays(links), links.n_spatial, lat_t, a_comp, use_curved, l)
+end
+
+@kernel function _obstacle_trans_bc_kernel!(
+        phi_src, @Const(rho_arr), links::BoundaryLinkList, lat_t::VelocitySet, a_comp::Int, use_curved::Bool
+    )
+    l = @index(Global, Linear)
+    _link_transverse_bc!(phi_src, rho_arr, links, lat_t, a_comp, use_curved, l)
+end
+
+function apply_obstacle_transverse_bcs!(
+        phi_src,
+        rho_arr,
+        lat_t::VelocitySet{D, Qt, FT},
+        obs::ObstacleBundle{D, C, FT},
+        a_comp::Int,
+        backend;
+        use_ka::Bool = false,
+    ) where {D, Qt, C, FT}
+    links = obs.links_t
+    (links === nothing || links.n_links == 0) && return nothing
+    use_curved = obs.mode !== :bounce_back
+    if !use_ka && backend isa KernelAbstractions.CPU && phi_src isa Array
+        larrs = _link_arrays(links)
+        n_sp = links.n_spatial
+        n_links = links.n_links
+        @_cpu_batch for l in 1:n_links
+            _link_transverse_bc_raw!(phi_src, rho_arr, larrs, n_sp, lat_t, a_comp, use_curved, l)
+        end
+    else
+        k = _obstacle_trans_bc_kernel!(backend)
+        k(phi_src, rho_arr, links, lat_t, a_comp, use_curved; ndrange = links.n_links)
+        synchronize(backend)
+    end
+    return nothing
+end
+
+# ------------------------------------------------------------------------------
+# 3. Total-energy h_i curved-wall closure (isothermal & adiabatic)
+# ------------------------------------------------------------------------------
+@inline function _link_energy_bc_raw!(
+        h_src,
+        p_arr,
+        B_arr,
+        B0_arr,
+        larrs::Tuple,
+        n_sp::Int,
+        lat::VelocitySet{D, Q, FT},
+        cparams::CompressibleParams{D, C, FT, HasMHD, SplitB0},
+        use_curved::Bool,
+        l::Int,
+    ) where {D, Q, C, FT, HasMHD, SplitB0}
+    fluid_idx, solid_idx, upstream_idx, _, dir_i, opp_i, is_valid_up, thermal_kind, _, q_arr, wall_T, _, wall_u, _ = larrs
+    @inbounds begin
+        sf = fluid_idx[l]
+        ss = solid_idx[l]
+        sff = upstream_idx[l]
+        i = dir_i[l]
+        oi = opp_i[l]
+        i_off = (i - 1) * n_sp
+        oi_off = (oi - 1) * n_sp
+
+        if thermal_kind[l] == THERMAL_ADIABATIC
+            h_src[ss + oi_off] = h_src[sf + i_off]
+        else
+            p_w = max(p_arr[sf], cparams.p_floor)
+            rho_w = max(p_w / (cparams.R_gas * wall_T[l]), cparams.rho_floor)
+            u_w = SVector{C, FT}(ntuple(a -> wall_u[l, a], Val(C)))
+            B_tot_w = if HasMHD
+                SVector{C, FT}(
+                    ntuple(Val(C)) do a
+                        off = sf + (a - 1) * n_sp
+                        B_arr[off] + (SplitB0 ? B0_arr[off] : zero(FT))
+                    end,
+                )
+            else
+                zero(SVector{C, FT})
+            end
+            u_sq = zero(FT)
+            b_sq = zero(FT)
+            for a in 1:C
+                u_sq = @_fma(u_w[a], u_w[a], u_sq)
+                if HasMHD
+                    b_sq = @_fma(B_tot_w[a], B_tot_w[a], b_sq)
+                end
+            end
+            E_w = p_w / (cparams.gamma - one(FT)) + FT(0.5) * rho_w * u_sq +
+                (HasMHD ? FT(0.5) * cparams.inv_mu0 * b_sq : zero(FT))
+            q_Ew, R_Ew = compute_energy_flux_and_tensor(
+                E_w, rho_w, u_w, p_w, B_tot_w, cparams.inv_mu0, lat.cs2,
+                Val(D), Val(HasMHD),
+            )
+            psi_sym = equilibrium_energy(lat, i, E_w, q_Ew, R_Ew) +
+                equilibrium_energy(lat, oi, E_w, q_Ew, R_Ew)
+            h_f = h_src[sf + i_off]
+            h_ff = h_src[sff + i_off]
+            h_fo = h_src[sf + oi_off]
+            h_src[ss + oi_off] = _curved_abb(
+                h_f, h_ff, h_fo, psi_sym, q_arr[l], is_valid_up[l], use_curved,
+            )
+        end
+    end
+    return nothing
+end
+
+@inline function _link_energy_bc!(
+        h_src,
+        p_arr,
+        B_arr,
+        B0_arr,
+        links::BoundaryLinkList,
+        lat::VelocitySet,
+        cparams::CompressibleParams,
+        use_curved::Bool,
+        l::Int,
+    )
+    return _link_energy_bc_raw!(
+        h_src, p_arr, B_arr, B0_arr, _link_arrays(links), links.n_spatial, lat, cparams, use_curved, l,
+    )
+end
+
+@kernel function _obstacle_energy_bc_kernel!(
+        h_src,
+        @Const(p_arr),
+        @Const(B_arr),
+        @Const(B0_arr),
+        links::BoundaryLinkList,
+        lat::VelocitySet,
+        cparams::CompressibleParams,
+        use_curved::Bool,
+    )
+    l = @index(Global, Linear)
+    _link_energy_bc!(h_src, p_arr, B_arr, B0_arr, links, lat, cparams, use_curved, l)
+end
+
+function apply_obstacle_energy_bcs!(
+        h_src,
+        p_arr,
+        B_arr,
+        B0_arr,
+        lat::VelocitySet{D, Q, FT},
+        cparams::CompressibleParams{D, C, FT},
+        obs::ObstacleBundle{D, C, FT},
+        backend;
+        use_ka::Bool = false,
+    ) where {D, Q, C, FT}
+    links = obs.links_f
+    links.n_links == 0 && return nothing
+    use_curved = obs.mode !== :bounce_back
+    if !use_ka && backend isa KernelAbstractions.CPU && h_src isa Array
+        larrs = _link_arrays(links)
+        n_sp = links.n_spatial
+        n_links = links.n_links
+        @_cpu_batch for l in 1:n_links
+            _link_energy_bc_raw!(h_src, p_arr, B_arr, B0_arr, larrs, n_sp, lat, cparams, use_curved, l)
+        end
+    else
+        k = _obstacle_energy_bc_kernel!(backend)
+        k(h_src, p_arr, B_arr, B0_arr, links, lat, cparams, use_curved; ndrange = links.n_links)
+        synchronize(backend)
+    end
+    return nothing
+end
+
+# ------------------------------------------------------------------------------
+# 4. Vector magnetic g_k (+ GLM ψ) curved-wall closure
+# ------------------------------------------------------------------------------
+@inline _mag_ncomp_lin(g::AbstractArray{<:Any, 3}) = size(g, 3)
+@inline _mag_ncomp_lin(g::AbstractArray{<:Any, 4}) = size(g, 4)
+@inline _mag_ncomp_lin(g::AbstractArray{<:Any, 5}) = size(g, 5)
+
+@inline function _link_magnetic_bc_raw!(
+        g_src,
+        larrs::Tuple,
+        n_sp::Int,
+        lat_m::VelocitySet{D, Qm, FT},
+        use_curved::Bool,
+        vc::Val{C},
+        l::Int,
+    ) where {D, Qm, C, FT}
+    fluid_idx, solid_idx, upstream_idx, _, dir_i, opp_i, is_valid_up, _, mag_kind, q_arr, _, wall_normal, _, wall_B = larrs
+    C_mag = _mag_ncomp_lin(g_src)
+    @inbounds begin
+        sf = fluid_idx[l]
+        ss = solid_idx[l]
+        sff = upstream_idx[l]
+        k = dir_i[l]
+        ok = opp_i[l]
+        q = q_arr[l]
+        vup = is_valid_up[l]
+        mk = mag_kind[l]
+        two_wk = FT(2) * lat_m.w[k]
+
+        if mk == MAG_INSULATING
+            for c in 1:C
+                col_f = (k - 1 + Qm * (c - 1)) * n_sp
+                col_o = (ok - 1 + Qm * (c - 1)) * n_sp
+                psi_sym = two_wk * wall_B[l, c]
+                g_src[ss + col_o] = _curved_abb(
+                    g_src[sf + col_f], g_src[sff + col_f], g_src[sf + col_o],
+                    psi_sym, q, vup, use_curved,
+                )
+            end
+            if C_mag > C
+                col_f = (k - 1 + Qm * C) * n_sp
+                col_o = (ok - 1 + Qm * C) * n_sp
+                g_src[ss + col_o] = _curved_abb(
+                    g_src[sf + col_f], g_src[sff + col_f], g_src[sf + col_o],
+                    zero(FT), q, vup, use_curved,
+                )
+            end
+        elseif mk == MAG_CONDUCTING
+            n_pad = SVector{C, FT}(ntuple(c -> c <= D ? wall_normal[l, c] : zero(FT), vc))
+            gf_vec = SVector{C, FT}(ntuple(c -> g_src[sf + (k - 1 + Qm * (c - 1)) * n_sp], vc))
+            gff_vec = SVector{C, FT}(ntuple(c -> g_src[sff + (k - 1 + Qm * (c - 1)) * n_sp], vc))
+            gfo_vec = SVector{C, FT}(ntuple(c -> g_src[sf + (ok - 1 + Qm * (c - 1)) * n_sp], vc))
+            bw_vec = SVector{C, FT}(ntuple(c -> wall_B[l, c], vc))
+
+            gf_n = zero(FT)
+            gff_n = zero(FT)
+            gfo_n = zero(FT)
+            bw_n = zero(FT)
+            for c in 1:C
+                nc = n_pad[c]
+                gf_n = @_fma(gf_vec[c], nc, gf_n)
+                gff_n = @_fma(gff_vec[c], nc, gff_n)
+                gfo_n = @_fma(gfo_vec[c], nc, gfo_n)
+                bw_n = @_fma(bw_vec[c], nc, bw_n)
+            end
+            gin_n = _curved_abb(gf_n, gff_n, gfo_n, two_wk * bw_n, q, vup, use_curved)
+            for c in 1:C
+                col_o = (ok - 1 + Qm * (c - 1)) * n_sp
+                gt_fc = gf_vec[c] - gf_n * n_pad[c]
+                g_src[ss + col_o] = @_fma(gin_n, n_pad[c], gt_fc)
+            end
+            if C_mag > C
+                col_f = (k - 1 + Qm * C) * n_sp
+                col_o = (ok - 1 + Qm * C) * n_sp
+                g_src[ss + col_o] = g_src[sf + col_f]
+            end
+        else
+            for c in 1:C_mag
+                col_f = (k - 1 + Qm * (c - 1)) * n_sp
+                col_o = (ok - 1 + Qm * (c - 1)) * n_sp
+                g_src[ss + col_o] = g_src[sf + col_f]
+            end
+        end
+    end
+    return nothing
+end
+
+@inline function _link_magnetic_bc!(
+        g_src,
+        links::BoundaryLinkList,
+        lat_m::VelocitySet,
+        use_curved::Bool,
+        vc::Val{C},
+        l::Int,
+    ) where {C}
+    return _link_magnetic_bc_raw!(g_src, _link_arrays(links), links.n_spatial, lat_m, use_curved, vc, l)
+end
+
+@kernel function _obstacle_mag_bc_kernel!(
+        g_src, links::BoundaryLinkList, lat_m::VelocitySet, use_curved::Bool, vc::Val{C}
+    ) where {C}
+    l = @index(Global, Linear)
+    _link_magnetic_bc!(g_src, links, lat_m, use_curved, vc, l)
+end
+
+function apply_obstacle_magnetic_bcs!(
+        g_src,
+        lat_m::VelocitySet{D, Qm, FT},
+        obs::ObstacleBundle{D, C, FT},
+        vc::Val{C},
+        backend;
+        use_ka::Bool = false,
+    ) where {D, Qm, C, FT}
+    links = obs.links_m
+    (links === nothing || links.n_links == 0) && return nothing
+    use_curved = obs.mode !== :bounce_back
+    if !use_ka && backend isa KernelAbstractions.CPU && g_src isa Array
+        larrs = _link_arrays(links)
+        n_sp = links.n_spatial
+        n_links = links.n_links
+        @_cpu_batch for l in 1:n_links
+            _link_magnetic_bc_raw!(g_src, larrs, n_sp, lat_m, use_curved, vc, l)
+        end
+    else
+        k = _obstacle_mag_bc_kernel!(backend)
+        k(g_src, links, lat_m, use_curved, vc; ndrange = links.n_links)
+        synchronize(backend)
+    end
+    return nothing
+end
+
+# ------------------------------------------------------------------------------
+# 5. Solid boundary macroscopic extrapolation (guards centered FD stencils)
+# ------------------------------------------------------------------------------
+@inline function _cell_obstacle_macro_bc_raw!(
+        rho_arr,
+        u_arr,
+        p_arr,
+        T_arr,
+        E_arr,
+        B_arr,
+        psi_arr,
+        sarrs::Tuple,
+        n_sp::Int,
+        ::Val{C},
+        ::Val{HasMHD},
+        ::Val{IsComp},
+        idx::Int,
+        ::Type{FT},
+    ) where {C, FT, HasMHD, IsComp}
+    solid_idx, fluid_idx, thermal_kind, mag_kind, wall_T, wall_u, wall_B = sarrs
+    @inbounds begin
+        ss = solid_idx[idx]
+        sf = fluid_idx[idx]
+
+        rho_arr[ss] = rho_arr[sf]
+        p_arr[ss] = p_arr[sf]
+        for c in 1:C
+            off_s = ss + (c - 1) * n_sp
+            off_f = sf + (c - 1) * n_sp
+            u_arr[off_s] = FT(2) * wall_u[idx, c] - u_arr[off_f]
+        end
+
+        if IsComp
+            if thermal_kind[idx] == THERMAL_ISOTHERMAL
+                Tw = wall_T[idx]
+                T_ext = FT(2) * Tw - T_arr[sf]
+                T_arr[ss] = max(T_ext, FT(0.25) * Tw)
+            else
+                T_arr[ss] = T_arr[sf]
+            end
+            E_arr[ss] = E_arr[sf]
+        end
+
+        if HasMHD && !isempty(B_arr)
+            mk = mag_kind[idx]
+            if mk == MAG_INSULATING
+                for c in 1:C
+                    off_s = ss + (c - 1) * n_sp
+                    off_f = sf + (c - 1) * n_sp
+                    B_arr[off_s] = FT(2) * wall_B[idx, c] - B_arr[off_f]
+                end
+            else
+                for c in 1:C
+                    off_s = ss + (c - 1) * n_sp
+                    off_f = sf + (c - 1) * n_sp
+                    B_arr[off_s] = B_arr[off_f]
+                end
+            end
+            if !isempty(psi_arr)
+                psi_arr[ss] = zero(FT)
+            end
+        end
+    end
+    return nothing
+end
+
+@inline function _cell_obstacle_macro_bc!(
+        rho_arr,
+        u_arr,
+        p_arr,
+        T_arr,
+        E_arr,
+        B_arr,
+        psi_arr,
+        smap::SolidBoundaryMap{FT},
+        vc::Val{C},
+        vmhd::Val{HasMHD},
+        vcomp::Val{IsComp},
+        idx::Int,
+    ) where {C, FT, HasMHD, IsComp}
+    return _cell_obstacle_macro_bc_raw!(
+        rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, psi_arr,
+        _smap_arrays(smap), smap.n_spatial, vc, vmhd, vcomp, idx, FT,
+    )
+end
+
+@kernel function _obstacle_macro_bc_kernel!(
+        rho_arr,
+        u_arr,
+        p_arr,
+        T_arr,
+        E_arr,
+        B_arr,
+        psi_arr,
+        smap::SolidBoundaryMap,
+        vc::Val{C},
+        vmhd::Val{HasMHD},
+        vcomp::Val{IsComp},
+    ) where {C, HasMHD, IsComp}
+    idx = @index(Global, Linear)
+    _cell_obstacle_macro_bc!(rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, psi_arr, smap, vc, vmhd, vcomp, idx)
+end
+
+function apply_obstacle_macro_bcs!(
+        rho_arr,
+        u_arr,
+        p_arr,
+        T_arr,
+        E_arr,
+        B_arr,
+        psi_arr,
+        obs::ObstacleBundle{D, C, FT},
+        vc::Val{C},
+        vmhd::Val{HasMHD},
+        vcomp::Val{IsComp},
+        backend;
+        use_ka::Bool = false,
+    ) where {D, C, FT, HasMHD, IsComp}
+    smap = obs.solid_bmap
+    smap.n_cells == 0 && return nothing
+    if !use_ka && backend isa KernelAbstractions.CPU && u_arr isa Array
+        sarrs = _smap_arrays(smap)
+        n_sp = smap.n_spatial
+        n_cells = smap.n_cells
+        arr_bufs = (rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, psi_arr)
+        @_cpu_batch for idx in 1:n_cells
+            _cell_obstacle_macro_bc_raw!(
+                arr_bufs[1], arr_bufs[2], arr_bufs[3], arr_bufs[4], arr_bufs[5], arr_bufs[6], arr_bufs[7],
+                sarrs, n_sp, vc, vmhd, vcomp, idx, FT,
+            )
+        end
+    else
+        k = _obstacle_macro_bc_kernel!(backend)
+        k(rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, psi_arr, smap, vc, vmhd, vcomp; ndrange = smap.n_cells)
+        synchronize(backend)
+    end
+    return nothing
+end
+
+# ------------------------------------------------------------------------------
+# 6. Galilean-invariant surface force & torque diagnostics
+# ------------------------------------------------------------------------------
+function _force_scale_factor(sim, scale::Symbol, ::Type{FT}) where {FT <: AbstractFloat}
+    D = ndims(sim.state.fields.rho)
+    dx = sim.grid.dx
+    if scale === :lattice
+        return one(FT)
+    elseif scale === :grid
+        return dx^(D - 1)
+    elseif scale === :physical
+        u = sim.units
+        return u.rho_phys * (u.c_lat^2) * (dx^(D - 1))
+    else
+        throw(ArgumentError("scale must be :grid, :lattice, or :physical, got :$scale"))
+    end
+end
+
+@inline _as_host(a::Array) = a
+@inline _as_host(a::AbstractArray) = Array(a)
+
+function _extract_active_host_arrays(sim)
+    fields = sim.state.fields
+    f_src = _as_host(sim.parity ? sim.state.f.b : sim.state.f.a)
+    rho_h = _as_host(fields.rho)
+    B_h = _as_host(fields.B)
+    B0_h = _as_host(fields.B0)
+    phi_tup = sim.state.phi === nothing ? () :
+        ntuple(m -> _as_host(sim.parity ? sim.state.phi[m].b : sim.state.phi[m].a), length(sim.state.phi))
+    return f_src, phi_tup, rho_h, B_h, B0_h
+end
+
+@inline function _eval_link_f_in(
+        f_h::Array{FT},
+        rho_h::Array{FT},
+        links::BoundaryLinkList{D, C, FT},
+        lat::VelocitySet{D, Q, FT},
+        mode_code::Int,
+        l::Int,
+    ) where {D, Q, C, FT}
+    n_sp = links.n_spatial
+    @inbounds begin
+        sf = links.fluid_idx[l]
+        sff = links.upstream_idx[l]
+        sfff = links.upstream2_idx[l]
+        i = links.dir_i[l]
+        oi = links.opp_i[l]
+        q = links.q[l]
+        vup = links.is_valid_up[l]
+
+        i_off = (i - 1) * n_sp
+        oi_off = (oi - 1) * n_sp
+        f_f = f_h[sf + i_off]
+        f_ff = f_h[sff + i_off]
+        f_fff = f_h[sfff + i_off]
+        f_fo = f_h[sf + oi_off]
+        f_off = f_h[sff + oi_off]
+
+        c_dot_u = zero(FT)
+        for d in 1:D
+            c_dot_u = @_fma(FT(lat.c[d, i]), links.wall_u[l, d], c_dot_u)
+        end
+        delta_w = lat.w[i] * rho_h[sf] * c_dot_u * lat.inv_cs2
+        f_in = _bouzidi_pop_value(f_f, f_ff, f_fff, f_fo, f_off, delta_w, q, vup, mode_code)
+        return f_f, f_in
+    end
+end
+
+@inline function _link_force_lattice(
+        f_h::Array{FT},
+        rho_h::Array{FT},
+        B_h::Array{FT},
+        B0_h::Array{FT},
+        links::BoundaryLinkList{D, C, FT},
+        lat::VelocitySet{D, Q, FT},
+        inv_mu0::FT,
+        mode_code::Int,
+        has_mhd::Bool,
+        split_b0::Bool,
+        include_maxwell::Bool,
+        l::Int,
+    ) where {D, Q, C, FT}
+    f_f, f_in = _eval_link_f_in(f_h, rho_h, links, lat, mode_code, l)
+    n_sp = links.n_spatial
+    return @inbounds begin
+        i = links.dir_i[l]
+        sf = links.fluid_idx[l]
+        F_lat = SVector{C, FT}(
+            ntuple(Val(C)) do a
+                uw_a = links.wall_u[l, a]
+                if a <= D
+                    ca = FT(lat.c[a, i])
+                    (ca - uw_a) * f_f + (ca + uw_a) * f_in
+                else
+                    -uw_a * (f_f - f_in)
+                end
+            end,
+        )
+        if has_mhd && include_maxwell
+            B_loc = SVector{C, FT}(
+                ntuple(a -> B_h[sf + (a - 1) * n_sp] + (split_b0 ? B0_h[sf + (a - 1) * n_sp] : zero(FT)), Val(C)),
+            )
+            b_sq = sum(abs2, B_loc)
+            dS = SVector{D, FT}(ntuple(d -> -FT(2) * lat.w[i] * lat.inv_cs2 * FT(lat.c[d, i]), Val(D)))
+            B_dot_dS = zero(FT)
+            for d in 1:D
+                B_dot_dS = @_fma(B_loc[d], dS[d], B_dot_dS)
+            end
+            half_bsq = FT(0.5) * b_sq
+            F_max = SVector{C, FT}(
+                ntuple(Val(C)) do a
+                    val = inv_mu0 * (B_loc[a] * B_dot_dS - (a <= D ? half_bsq * dS[a] : zero(FT)))
+                    val
+                end,
+            )
+            return F_lat + F_max
+        else
+            return F_lat
+        end
+    end
+end
+
+"""
+    compute_obstacle_force(sim; obstacle_id=nothing, include_maxwell=true, scale=:grid) -> SVector{C, FT}
+
+Compute total hydrodynamic (Wen et al. 2014 Galilean-invariant momentum exchange across
+`BoundaryLinkList`) and magnetic Maxwell stress force exerted by the fluid on obstacles
+matching `obstacle_id` (or all obstacles when `obstacle_id === nothing`).
+"""
+function compute_obstacle_force(
+        sim;
+        obstacle_id::Union{Nothing, Integer} = nothing,
+        include_maxwell::Bool = true,
+        scale::Symbol = :grid,
+    )
+    obs = sim.obstacles
+    D = ndims(sim.state.fields.rho)
+    FT = typeof(sim.t)
+    C = size(sim.state.fields.u, D + 1)
+    obs === nothing && return zero(SVector{C, FT})
+
+    f_h, phi_tup, rho_h, B_h, B0_h = _extract_active_host_arrays(sim)
+    links = obs.links_f
+    lat = sim.lattice
+    mode_code = _mode_to_int(obs.mode)
+    has_mhd = !isempty(B_h)
+    split_b0 = !isempty(B0_h)
+    inv_mu0 = sim.inv_mu0
+    target_id = obstacle_id === nothing ? 0 : Int(obstacle_id)
+    links_h_f = _to_host_links(links)
+    F_tot = zero(SVector{C, FT})
+    @inbounds for l in 1:links_h_f.n_links
+        if target_id == 0 || links_h_f.obstacle_id[l] == target_id
+            F_tot += _link_force_lattice(
+                f_h, rho_h, B_h, B0_h, links_h_f, lat, inv_mu0, mode_code,
+                has_mhd, split_b0, include_maxwell, l,
+            )
+        end
+    end
+
+    if C > D && obs.links_t !== nothing && !isempty(phi_tup)
+        links_t_h = _to_host_links(obs.links_t)
+        lat_t = sim.transverse_lattice
+        use_curved = mode_code != MODE_BOUNCE_BACK
+        n_sp = links_t_h.n_spatial
+        @inbounds for l in 1:links_t_h.n_links
+            if target_id == 0 || links_t_h.obstacle_id[l] == target_id
+                sf = links_t_h.fluid_idx[l]
+                sff = links_t_h.upstream_idx[l]
+                k = links_t_h.dir_i[l]
+                ok = links_t_h.opp_i[l]
+                q = links_t_h.q[l]
+                vup = links_t_h.is_valid_up[l]
+                k_off = (k - 1) * n_sp
+                ok_off = (ok - 1) * n_sp
+                rho_f = rho_h[sf]
+                for m in 1:(C - D)
+                    phi_arr = phi_tup[m]
+                    a_comp = D + m
+                    p_f = phi_arr[sf + k_off]
+                    p_ff = phi_arr[sff + k_off]
+                    p_fo = phi_arr[sf + ok_off]
+                    psi_sym = FT(2) * lat_t.w[k] * rho_f * links_t_h.wall_u[l, a_comp]
+                    p_in = _curved_abb(p_f, p_ff, p_fo, psi_sym, q, vup, use_curved)
+                    # Outward transverse momentum exchange along cut link: phi^* - phi_in? Wait: phi^{bar_k} carries u_a * (-c_{bar_k}) = +u_a * c_k!
+                    # Flux transferred into solid along link: phi^*_k + phi_in (Wait: outgoing carries +c_{kx}*u_a? No: phi^* carries +u_a in direction k, reflected phi_in carries -u_a in opp direction! Check: phi^* + (-phi_in) or wait: p_eq = w*(u_a + c⋅F/cs2), p_eq(k) - p_eq(opp) => total +p_f - (-p_in) = p_f + p_in when symmetric, EXCEPT ABB sets p_in = 2*w*rho*u_w - p_f so p_f + p_in = 2*w*rho*u_w! No, shear stress across wall is tau_{ny} = c_n * phi^{neq}: outgoing - incoming! Wait: c_{oi} = -c_i, so flux to wall is c_i*u_a => u_a_f - u_a_w corresponds to phi_f - phi_in!)
+                    F_tot += SVector{C, FT}(ntuple(a -> a == a_comp ? (p_f - p_in) : zero(FT), Val(C)))
+                end
+            end
+        end
+    end
+
+    return F_tot * _force_scale_factor(sim, scale, FT)
+end
+
+function _to_host_links(links::BoundaryLinkList{D, C, FT, Vector{Int}, Vector{FT}, Matrix{FT}}) where {D, C, FT}
+    return links
+end
+
+function _to_host_links(links::BoundaryLinkList{D, C, FT}) where {D, C, FT}
+    return BoundaryLinkList{D, C, FT, Vector{Int}, Vector{FT}, Matrix{FT}}(
+        links.n_links,
+        links.n_spatial,
+        links.n_vel,
+        Array(links.fluid_idx),
+        Array(links.solid_idx),
+        Array(links.upstream_idx),
+        Array(links.upstream2_idx),
+        Array(links.dir_i),
+        Array(links.opp_i),
+        Array(links.is_valid_up),
+        Array(links.obstacle_id),
+        Array(links.thermal_kind),
+        Array(links.mag_kind),
+        Array(links.q),
+        Array(links.wall_T),
+        Array(links.cut_pos),
+        Array(links.wall_normal),
+        Array(links.wall_u),
+        Array(links.wall_B),
+    )
+end
+
+"""
+    compute_obstacle_torque(sim, center=nothing; obstacle_id=nothing, include_maxwell=true, scale=:grid)
+
+Compute hydrodynamic + magnetic torque around `center` (defaults to the referenced obstacle's
+`center` when available, or grid center) at exact cut points `x_w = cut_pos[l]`.
+Returns scalar torque `τ_z` in `D=2` and `SVector{3, FT}` in `D=3`.
+"""
+function compute_obstacle_torque(
+        sim,
+        center = nothing;
+        obstacle_id::Union{Nothing, Integer} = nothing,
+        include_maxwell::Bool = true,
+        scale::Symbol = :grid,
+    )
+    obs = sim.obstacles
+    D = ndims(sim.state.fields.rho)
+    FT = typeof(sim.t)
+    D >= 2 || throw(ArgumentError("Torque is undefined for 1D geometry"))
+    if obs === nothing
+        return D == 2 ? zero(FT) : zero(SVector{3, FT})
+    end
+
+    c_vec = if center !== nothing
+        SVector{D, FT}(ntuple(d -> FT(center[d]), Val(D)))
+    elseif obstacle_id !== nothing && hasproperty(obs.obstacles[Int(obstacle_id)], :center)
+        obs.obstacles[Int(obstacle_id)].center
+    elseif length(obs.obstacles) >= 1 && hasproperty(obs.obstacles[1], :center)
+        obs.obstacles[1].center
+    else
+        bnds = sim.grid.bounds
+        SVector{D, FT}(ntuple(d -> FT(0.5) * (bnds[d][1] + bnds[d][2]), Val(D)))
+    end
+
+    f_h, _, rho_h, B_h, B0_h = _extract_active_host_arrays(sim)
+    links_h = _to_host_links(obs.links_f)
+    lat = sim.lattice
+    mode_code = _mode_to_int(obs.mode)
+    has_mhd = !isempty(B_h)
+    split_b0 = !isempty(B0_h)
+    inv_mu0 = sim.inv_mu0
+    target_id = obstacle_id === nothing ? 0 : Int(obstacle_id)
+    C = size(sim.state.fields.u, D + 1)
+
+    force_scale = _force_scale_factor(sim, scale, FT)
+    lever_scale = scale === :lattice ? (one(FT) / sim.grid.dx) : one(FT)
+
+    if D == 2
+        tau_z = zero(FT)
+        @inbounds for l in 1:links_h.n_links
+            if target_id == 0 || links_h.obstacle_id[l] == target_id
+                Fl = _link_force_lattice(
+                    f_h, rho_h, B_h, B0_h, links_h, lat, inv_mu0, mode_code,
+                    has_mhd, split_b0, include_maxwell, l,
+                )
+                rx = (links_h.cut_pos[l, 1] - c_vec[1]) * lever_scale
+                ry = (links_h.cut_pos[l, 2] - c_vec[2]) * lever_scale
+                tau_z += rx * Fl[2] - ry * Fl[1]
+            end
+        end
+        return tau_z * force_scale
+    else
+        tau = zero(SVector{3, FT})
+        @inbounds for l in 1:links_h.n_links
+            if target_id == 0 || links_h.obstacle_id[l] == target_id
+                Fl = _link_force_lattice(
+                    f_h, rho_h, B_h, B0_h, links_h, lat, inv_mu0, mode_code,
+                    has_mhd, split_b0, include_maxwell, l,
+                )
+                rx = (links_h.cut_pos[l, 1] - c_vec[1]) * lever_scale
+                ry = (links_h.cut_pos[l, 2] - c_vec[2]) * lever_scale
+                rz = (links_h.cut_pos[l, 3] - c_vec[3]) * lever_scale
+                fx = Fl[1]
+                fy = Fl[2]
+                fz = C >= 3 ? Fl[3] : zero(FT)
+                tau += SVector{3, FT}(ry * fz - rz * fy, rz * fx - rx * fz, rx * fy - ry * fx)
+            end
+        end
+        return tau * force_scale
+    end
+end
+
+end # module Bouzidi
