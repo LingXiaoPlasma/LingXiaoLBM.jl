@@ -206,6 +206,27 @@ function main()
     init_fields!(sim_obs_cmhd; rho = 1.0, u = (0.01, 0.0, 0.0), T = 1.0, B = (0.02, 0.01, 0.0))
     JET.@test_opt target_modules = (LBM,) _run_step(sim_obs_cmhd)
 
+    bcs_sponge = DomainBoundaries(
+        2;
+        faces = (
+            RegularizedInflowBoundary((0.03, 0.0)),
+            ExtrapolationOutflowBoundary(; sponge_width = 6, sigma_sponge = 0.2),
+            BounceBackBoundary((0.0, 0.0)),
+            BounceBackBoundary((0.0, 0.0)),
+        ),
+    )
+    sim_sponge = Simulation(
+        ;
+        dim = 2,
+        N = (16, 12),
+        bounds = ((0.0, 1.0), (0.0, 0.75)),
+        collision = HRRCollision(; tau = 0.6),
+        bcs = bcs_sponge,
+        obstacles = CylinderObstacle((0.35, 0.375), 0.12),
+    )
+    init_fields!(sim_sponge; rho = 1.0, u = (0.03, 0.0))
+    JET.@test_opt target_modules = (LBM,) _run_step(sim_sponge)
+
     println("All JET.@test_opt checks passed!")
     return length(reports)
 end

@@ -334,6 +334,37 @@ end
             )
             init_fields!(sim_obs3; rho = 1.0, u = (0.01, 0.0, 0.0), B = (0.0, 0.02, 0.0))
             @test _measure_step_alloc(sim_obs3) == 0
+
+            bcs_sponge2 = DomainBoundaries(
+                2;
+                faces = (
+                    RegularizedInflowBoundary((0.04, 0.0)),
+                    ExtrapolationOutflowBoundary(; sponge_width = 8, sigma_sponge = 0.2),
+                    FreeSlipBoundary(),
+                    FreeSlipBoundary(),
+                ),
+            )
+            sim_sp2 = Simulation(
+                CPU(); dim = 2, N = (24, 16), bounds = ((0.0, 1.5), (0.0, 1.0)),
+                bcs = bcs_sponge2, obstacles = cyl2,
+            )
+            init_fields!(sim_sp2; rho = 1.0, u = (0.04, 0.0))
+            @test _measure_step_alloc(sim_sp2) == 0
+
+            bcs_sponge3 = DomainBoundaries(
+                3;
+                faces = (
+                    RegularizedInflowBoundary((0.03, 0.0, 0.0)),
+                    ExtrapolationOutflowBoundary(; sponge_width = 4, sigma_sponge = 0.2),
+                    FreeSlipBoundary(),
+                    FreeSlipBoundary(),
+                    FreeSlipBoundary(),
+                    FreeSlipBoundary(),
+                ),
+            )
+            sim_sp3 = Simulation(CPU(); dim = 3, N = (10, 6, 6), bcs = bcs_sponge3)
+            init_fields!(sim_sp3; rho = 1.0, u = (0.03, 0.0, 0.0))
+            @test _measure_step_alloc(sim_sp3) == 0
         end
     end
 end

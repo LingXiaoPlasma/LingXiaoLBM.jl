@@ -71,6 +71,10 @@ using LBM
         include("test_bouzidi_obstacles.jl")
     end
 
+    @testset "Schäfer-Turek 2D Cylinder Wake" begin
+        include("test_cylinder_wake.jl")
+    end
+
     @testset "Reference Fingerprints" begin
         include("reference_fingerprints.jl")
     end

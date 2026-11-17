@@ -4406,11 +4406,195 @@ function _extrap_pop_face!(
     return nothing
 end
 
+@inline function _sponge_cell!(
+        pop_src,
+        u_arr,
+        I::CartesianIndex{D},
+        lat::VelocitySet{D, Q, FT},
+        axis::Int,
+        outward_sign::Int,
+        s::FT,
+        vc::Val{C},
+    ) where {D, Q, FT, C}
+    u_loc = _read_u_vec(u_arr, I, vc)
+    u_clamped = SVector{C, FT}(
+        ntuple(Val(C)) do a
+            if a == axis
+                FT(outward_sign) * max(FT(outward_sign) * @inbounds(u_loc[a]), zero(FT))
+            else
+                @inbounds u_loc[a]
+            end
+        end,
+    )
+    z_vec = zero(SVector{C, FT})
+    pi_dev = compute_stress_deviator(
+        one(FT), u_clamped, lat.cs2, z_vec, z_vec, one(FT), lat.cs2, Val(D), Val(false), Val(false),
+    )
+    one_m_s = one(FT) - s
+    @inbounds for q in 1:Q
+        f_eq_q = equilibrium_hydro(lat, q, one(FT), u_clamped, pi_dev, Val(false))
+        f_cur = _get_pop(pop_src, I, q)
+        _set_pop!(pop_src, I, q, @_fma(one_m_s, f_cur, s * f_eq_q))
+    end
+    return nothing
+end
+
+@kernel function _sponge_pop_2d_kernel!(
+        pop_src,
+        @Const(u_arr),
+        lat::VelocitySet{2, Q, FT},
+        sigma::FT,
+        cfg::NTuple{6, Int},
+        vc::Val{C},
+    ) where {Q, FT, C}
+    # cfg = (h, axis, outward_sign, k_edge, step_in, W)
+    kt = @index(Global, Linear)
+    h, axis, outward_sign, k_edge, step_in, W = cfg
+    inv_W = one(FT) / FT(W)
+    for dist in 0:(W - 1)
+        s = sigma * ((FT(W - dist) * inv_W)^2)
+        I = _make_ci_2d(axis, k_edge + step_in * dist, h + kt)
+        _sponge_cell!(pop_src, u_arr, I, lat, axis, outward_sign, s, vc)
+    end
+end
+
+@kernel function _sponge_pop_3d_kernel!(
+        pop_src,
+        @Const(u_arr),
+        lat::VelocitySet{3, Q, FT},
+        sigma::FT,
+        cfg::NTuple{6, Int},
+        vc::Val{C},
+    ) where {Q, FT, C}
+    k1, k2 = @index(Global, NTuple)
+    h, axis, outward_sign, k_edge, step_in, W = cfg
+    inv_W = one(FT) / FT(W)
+    for dist in 0:(W - 1)
+        s = sigma * ((FT(W - dist) * inv_W)^2)
+        I = _make_ci_3d(axis, k_edge + step_in * dist, h + k1, h + k2)
+        _sponge_cell!(pop_src, u_arr, I, lat, axis, outward_sign, s, vc)
+    end
+end
+
+function _sponge_pop_face!(
+        pop_src,
+        u_arr,
+        grid::UniformGrid{1, FT},
+        lat::VelocitySet{1, Q, FT},
+        axis::Int,
+        side::Int,
+        sponge_width::Int,
+        sigma::FT,
+        vc::Val{C},
+        backend,
+        use_ka::Bool,
+    ) where {Q, FT, C}
+    W = min(sponge_width, grid.N[1])
+    W <= 0 && return nothing
+    h = grid.halo
+    k_edge = side == 1 ? (h + 1) : (h + grid.N[1])
+    step_in = side == 1 ? 1 : -1
+    outward_sign = side == 1 ? -1 : 1
+    inv_W = one(FT) / FT(W)
+    for dist in 0:(W - 1)
+        s = sigma * ((FT(W - dist) * inv_W)^2)
+        _sponge_cell!(pop_src, u_arr, CartesianIndex(k_edge + step_in * dist), lat, 1, outward_sign, s, vc)
+    end
+    return nothing
+end
+
+function _sponge_pop_face!(
+        pop_src,
+        u_arr,
+        grid::UniformGrid{2, FT},
+        lat::VelocitySet{2, Q, FT},
+        axis::Int,
+        side::Int,
+        sponge_width::Int,
+        sigma::FT,
+        vc::Val{C},
+        backend,
+        use_ka::Bool,
+    ) where {Q, FT, C}
+    W = min(sponge_width, grid.N[axis])
+    W <= 0 && return nothing
+    h = grid.halo
+    N_ax = grid.N[axis]
+    t_ax = axis == 1 ? 2 : 1
+    Nt = grid.N[t_ax]
+    k_edge = side == 1 ? (h + 1) : (h + N_ax)
+    step_in = side == 1 ? 1 : -1
+    outward_sign = side == 1 ? -1 : 1
+    cfg = (h, axis, outward_sign, k_edge, step_in, W)
+    if !use_ka && backend isa CPU && pop_src isa Array
+        inv_W = one(FT) / FT(W)
+        @_cpu_batch for kt in 1:Nt
+            h_l, ax_l, out_l, ke_l, st_l, w_l = cfg
+            for dist in 0:(w_l - 1)
+                s = sigma * ((FT(w_l - dist) * inv_W)^2)
+                I = _make_ci_2d(ax_l, ke_l + st_l * dist, h_l + kt)
+                _sponge_cell!(pop_src, u_arr, I, lat, ax_l, out_l, s, vc)
+            end
+        end
+    else
+        k = _sponge_pop_2d_kernel!(backend)
+        k(pop_src, u_arr, lat, sigma, cfg, vc; ndrange = (Nt,))
+    end
+    return nothing
+end
+
+function _sponge_pop_face!(
+        pop_src,
+        u_arr,
+        grid::UniformGrid{3, FT},
+        lat::VelocitySet{3, Q, FT},
+        axis::Int,
+        side::Int,
+        sponge_width::Int,
+        sigma::FT,
+        vc::Val{C},
+        backend,
+        use_ka::Bool,
+    ) where {Q, FT, C}
+    W = min(sponge_width, grid.N[axis])
+    W <= 0 && return nothing
+    h = grid.halo
+    N_ax = grid.N[axis]
+    t1, t2 = axis == 1 ? (2, 3) : (axis == 2 ? (1, 3) : (1, 2))
+    N1, N2 = grid.N[t1], grid.N[t2]
+    k_edge = side == 1 ? (h + 1) : (h + N_ax)
+    step_in = side == 1 ? 1 : -1
+    outward_sign = side == 1 ? -1 : 1
+    cfg = (h, axis, outward_sign, k_edge, step_in, W)
+    if !use_ka && backend isa CPU && pop_src isa Array
+        inv_W = one(FT) / FT(W)
+        @_cpu_batch for lin in 1:(N1 * N2)
+            h_l, ax_l, out_l, ke_l, st_l, w_l = cfg
+            k1 = mod1(lin, N1)
+            k2 = fld1(lin, N1)
+            for dist in 0:(w_l - 1)
+                s = sigma * ((FT(w_l - dist) * inv_W)^2)
+                I = _make_ci_3d(ax_l, ke_l + st_l * dist, h_l + k1, h_l + k2)
+                _sponge_cell!(pop_src, u_arr, I, lat, ax_l, out_l, s, vc)
+            end
+        end
+    else
+        k = _sponge_pop_3d_kernel!(backend)
+        k(pop_src, u_arr, lat, sigma, cfg, vc; ndrange = (N1, N2))
+    end
+    return nothing
+end
+
 function _apply_face_pop_bc!(
         bc::ExtrapolationOutflowBoundary, pop_src, rho_arr, u_arr,
         grid::UniformGrid{D, FT}, lat::VelocitySet{D, Q, FT}, axis::Int, side::Int,
         vc::Val{C}, backend, use_ka::Bool,
     ) where {D, Q, FT, C}
+    if bc.sponge_width > 0 && bc.sigma_sponge > zero(FT)
+        _sponge_pop_face!(
+            pop_src, u_arr, grid, lat, axis, side, bc.sponge_width, FT(bc.sigma_sponge), vc, backend, use_ka,
+        )
+    end
     _extrap_pop_face!(pop_src, grid, Q, axis, side, backend, use_ka)
     return nothing
 end
