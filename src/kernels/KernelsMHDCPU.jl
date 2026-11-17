@@ -5,8 +5,7 @@ using ..Collisions:
     AbstractCollisionModel,
     collide_cell,
     collide_magnetic,
-    collide_transverse,
-    collision_tau
+    collide_transverse
 using ..Equilibrium: compute_transverse_flux
 using ..Forcing: AbstractForcing, AbstractForcingScheme, eval_body_force
 using ..Grids: UniformGrid, interior_range
@@ -121,7 +120,6 @@ end
         vmhd::Val{HasMHD},
         vsplit::Val{SplitB0},
     ) where {D, Q, Qt, Qm, C, FT, HasMHD, SplitB0}
-    tau_phi = FT(collision_tau(coll))
     f_loc = _pull_pop(f_src, lat, I)
     F_vec = eval_body_force(forcing, vc, FT)
     rho, u_in = extract_hydro_moments(lat, f_loc, F_vec, forcing)
@@ -168,7 +166,7 @@ end
                 inv_mu0, Val(D), vmhd, vsplit,
             )
             phi1_star = collide_transverse(
-                tau_phi, lat_t, phi1_loc, rho * u_full[D + 1], u_full[D + 1], u_full,
+                coll, lat_t, phi1_loc, rho * u_full[D + 1], u_full[D + 1], u_full,
                 flux1, F_vec[D + 1], F_vec, forcing,
             )
         end
@@ -182,7 +180,7 @@ end
                 inv_mu0, Val(D), vmhd, vsplit,
             )
             phi2_star = collide_transverse(
-                tau_phi, lat_t, phi2_loc, rho * u_full[D + 2], u_full[D + 2], u_full,
+                coll, lat_t, phi2_loc, rho * u_full[D + 2], u_full[D + 2], u_full,
                 flux2, F_vec[D + 2], F_vec, forcing,
             )
         end
@@ -282,7 +280,6 @@ end
         vmhd::Val{HasMHD},
         vsplit::Val{SplitB0},
     ) where {D, Q, Qt, Qm, C, FT, HasMHD, SplitB0}
-    tau_phi = FT(collision_tau(coll))
     f_loc = _read_pop(f_dst, I, Val(Q), FT)
     rho = _read_scalar(rho_arr, I)
     u_full = _read_vec(u_arr, I, vc, FT)
@@ -306,7 +303,7 @@ end
                 inv_mu0, Val(D), vmhd, vsplit,
             )
             phi1_star = collide_transverse(
-                tau_phi, lat_t, phi1_loc, rho * u_full[D + 1], u_full[D + 1], u_full,
+                coll, lat_t, phi1_loc, rho * u_full[D + 1], u_full[D + 1], u_full,
                 flux1, F_vec[D + 1], F_vec, forcing,
             )
         end
@@ -321,7 +318,7 @@ end
                 inv_mu0, Val(D), vmhd, vsplit,
             )
             phi2_star = collide_transverse(
-                tau_phi, lat_t, phi2_loc, rho * u_full[D + 2], u_full[D + 2], u_full,
+                coll, lat_t, phi2_loc, rho * u_full[D + 2], u_full[D + 2], u_full,
                 flux2, F_vec[D + 2], F_vec, forcing,
             )
         end

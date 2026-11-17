@@ -38,4 +38,8 @@ using LBM
         include("test_alfven_wave.jl")
         include("test_field_splitting.jl")
     end
+
+    @testset "Hartmann Channel Flow (1D2C & 2D2C)" begin
+        include("test_hartmann.jl")
+    end
 end

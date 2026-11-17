@@ -96,5 +96,28 @@ end
                 @test _measure_step_alloc(sim) == 0
             end
         end
+
+        @testset "Hartmann Magnetic Wall BCs 0 B" begin
+            for w in (
+                    InsulatingWallBoundary((0.0, 0.0); u_wall = (0.0, 0.0)),
+                    ConductingWallBoundary((0.0, 0.0); Bn_wall = 0.0),
+                )
+                bcs_h = DomainBoundaries(2; faces = (PeriodicBoundary(), PeriodicBoundary(), w, w))
+                sim = Simulation(
+                    CPU();
+                    dim = 2,
+                    n_comp = 2,
+                    N = (4, 8),
+                    collision = HRRCollision(; tau = 0.8),
+                    forcing = ConstantBodyForce((1.0e-6, 0.0)),
+                    bcs = bcs_h,
+                    mhd = true,
+                    field_splitting = UniformBackgroundField((0.0, 0.02)),
+                    tau_g = 0.8,
+                )
+                init_fields!(sim; rho = 1.0, u = 0.0, B = 0.0)
+                @test _measure_step_alloc(sim) == 0
+            end
+        end
     end
 end

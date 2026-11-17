@@ -18,6 +18,9 @@ export AbstractDomainBC,
     FreeSlipBoundary,
     RegularizedInflowBoundary,
     RegularizedOutflowBoundary,
+    InsulatingWallBoundary,
+    PrescribedBWallBoundary,
+    ConductingWallBoundary,
     DomainBoundaries,
     materialize_bcs,
     apply_population_bcs!,
@@ -130,6 +133,138 @@ function RegularizedOutflowBoundary(;
     return RegularizedOutflowBoundary{FT}(FT(rho_out), extrapolate_tangential)
 end
 
+@inline _bc_to_svec(::Nothing, ::Val{C}, ::Type{FT}) where {C, FT} = zero(SVector{C, FT})
+@inline _bc_to_svec(v::Real, ::Val{C}, ::Type{FT}) where {C, FT} =
+    SVector{C, FT}(ntuple(a -> a == 1 ? FT(v) : zero(FT), Val(C)))
+@inline _bc_to_svec(v::NTuple{N, Real}, ::Val{C}, ::Type{FT}) where {N, C, FT} =
+    SVector{C, FT}(ntuple(a -> a <= N ? FT(@inbounds(v[a])) : zero(FT), Val(C)))
+@inline _bc_to_svec(v::AbstractVector{<:Real}, ::Val{C}, ::Type{FT}) where {C, FT} =
+    SVector{C, FT}(ntuple(a -> a <= length(v) ? FT(@inbounds(v[a])) : zero(FT), Val(C)))
+
+"""
+    InsulatingWallBoundary(; dim=2, n_comp=dim, u_wall=0.0, B_wall=0.0, FT=Float64)
+    InsulatingWallBoundary(B_wall; u_wall=nothing, FT=Float64)
+
+No-slip halfway bounce-back fluid wall with prescribed Dirichlet magnetic field `B_wall`
+imposed via anti-bounce-back on Dellar's vector distribution `g_k` (electrically insulating
+or external-field boundary).
+"""
+struct InsulatingWallBoundary{C, FT <: AbstractFloat} <: AbstractDomainBC
+    u_wall::SVector{C, FT}
+    B_wall::SVector{C, FT}
+end
+
+const PrescribedBWallBoundary = InsulatingWallBoundary
+
+function InsulatingWallBoundary(
+        ;
+        dim::Integer = 2,
+        n_comp::Integer = dim,
+        u_wall = nothing,
+        B_wall = nothing,
+        FT::Type{<:AbstractFloat} = Float64,
+    )
+    C = Int(n_comp)
+    return InsulatingWallBoundary{C, FT}(
+        _bc_to_svec(u_wall, Val(C), FT),
+        _bc_to_svec(B_wall, Val(C), FT),
+    )
+end
+
+function InsulatingWallBoundary(
+        B_wall::NTuple{C, Real}; u_wall = nothing, FT::Type{<:AbstractFloat} = Float64
+    ) where {C}
+    return InsulatingWallBoundary{C, FT}(
+        _bc_to_svec(u_wall, Val(C), FT),
+        SVector{C, FT}(FT.(B_wall)),
+    )
+end
+
+function InsulatingWallBoundary(
+        B_wall::SVector{C, T}; u_wall = nothing, FT::Type{<:AbstractFloat} = T
+    ) where {C, T <: Real}
+    return InsulatingWallBoundary{C, FT}(
+        _bc_to_svec(u_wall, Val(C), FT),
+        SVector{C, FT}(B_wall),
+    )
+end
+
+function InsulatingWallBoundary(
+        B_wall::AbstractVector{<:Real}; u_wall = nothing, FT::Type{<:AbstractFloat} = Float64
+    )
+    C = length(B_wall)
+    return InsulatingWallBoundary{C, FT}(
+        _bc_to_svec(u_wall, Val(C), FT),
+        SVector{C, FT}(FT.(B_wall)),
+    )
+end
+
+function InsulatingWallBoundary(
+        B_wall::Real; u_wall = nothing, n_comp::Integer = 1, FT::Type{<:AbstractFloat} = Float64
+    )
+    C = Int(n_comp)
+    return InsulatingWallBoundary{C, FT}(
+        _bc_to_svec(u_wall, Val(C), FT),
+        _bc_to_svec(B_wall, Val(C), FT),
+    )
+end
+
+"""
+    ConductingWallBoundary(; dim=2, n_comp=dim, u_wall=0.0, Bn_wall=0.0, FT=Float64)
+    ConductingWallBoundary(u_wall; Bn_wall=0.0, FT=Float64)
+
+No-slip halfway bounce-back fluid wall with perfect magnetic conductor conditions:
+Dirichlet `B_n = Bn_wall` (anti-bounce-back) and Neumann `∂_n B_t = 0` (specular reflection).
+"""
+struct ConductingWallBoundary{C, FT <: AbstractFloat} <: AbstractDomainBC
+    u_wall::SVector{C, FT}
+    Bn_wall::FT
+end
+
+function ConductingWallBoundary(
+        ;
+        dim::Integer = 2,
+        n_comp::Integer = dim,
+        u_wall = nothing,
+        Bn_wall::Real = 0.0,
+        FT::Type{<:AbstractFloat} = Float64,
+    )
+    C = Int(n_comp)
+    return ConductingWallBoundary{C, FT}(_bc_to_svec(u_wall, Val(C), FT), FT(Bn_wall))
+end
+
+function ConductingWallBoundary(
+        u_wall::NTuple{C, Real}; Bn_wall::Real = 0.0, FT::Type{<:AbstractFloat} = Float64
+    ) where {C}
+    return ConductingWallBoundary{C, FT}(SVector{C, FT}(FT.(u_wall)), FT(Bn_wall))
+end
+
+function ConductingWallBoundary(
+        u_wall::SVector{C, T}; Bn_wall::Real = 0.0, FT::Type{<:AbstractFloat} = T
+    ) where {C, T <: Real}
+    return ConductingWallBoundary{C, FT}(SVector{C, FT}(u_wall), FT(Bn_wall))
+end
+
+function ConductingWallBoundary(
+        u_wall::AbstractVector{<:Real}; Bn_wall::Real = 0.0, FT::Type{<:AbstractFloat} = Float64
+    )
+    C = length(u_wall)
+    return ConductingWallBoundary{C, FT}(SVector{C, FT}(FT.(u_wall)), FT(Bn_wall))
+end
+
+function ConductingWallBoundary(
+        u_wall::Real; Bn_wall::Real = 0.0, n_comp::Integer = 1, FT::Type{<:AbstractFloat} = Float64
+    )
+    C = Int(n_comp)
+    return ConductingWallBoundary{C, FT}(_bc_to_svec(u_wall, Val(C), FT), FT(Bn_wall))
+end
+
+const WallBounceDomainBC = Union{
+    BounceBackBoundary,
+    InsulatingWallBoundary,
+    ConductingWallBoundary,
+}
+
 """
     DomainBoundaries{D, BCs<:Tuple}
 
@@ -181,18 +316,41 @@ end
     return nothing
 end
 
-# Materialize callable inflow profiles and coerce BounceBack/Outflow scalar types to (C, FT)
-function _materialize_face(
-        bc::BounceBackBoundary{C0, FT0}, ::UniformGrid{D, FT}, ::Int, ::Int, ::Val{C}, backend
-    ) where {C0, FT0, D, FT, C}
+@inline function _coerce_wall_svec(
+        v::SVector{C0, FT0}, ::Val{C}, ::Type{FT}, label::AbstractString
+    ) where {C0, FT0, C, FT}
     if C0 == C
-        return BounceBackBoundary{C, FT}(SVector{C, FT}(bc.u_wall))
+        return SVector{C, FT}(v)
     elseif C0 < C
-        u_padded = SVector{C, FT}(ntuple(a -> a <= C0 ? FT(bc.u_wall[a]) : zero(FT), Val(C)))
-        return BounceBackBoundary{C, FT}(u_padded)
+        return SVector{C, FT}(ntuple(a -> a <= C0 ? FT(@inbounds(v[a])) : zero(FT), Val(C)))
     else
-        throw(ArgumentError("BounceBackBoundary has $C0 components, expected <= C=$C"))
+        throw(ArgumentError("$label has $C0 components, expected <= C=$C"))
     end
+end
+
+# Materialize callable inflow profiles and coerce wall/outflow scalar types to (C, FT)
+function _materialize_face(
+        bc::BounceBackBoundary{C0, FT0}, ::UniformGrid{D, FT}, ::Int, ::Int, vc::Val{C}, backend
+    ) where {C0, FT0, D, FT, C}
+    return BounceBackBoundary{C, FT}(_coerce_wall_svec(bc.u_wall, vc, FT, "BounceBackBoundary"))
+end
+
+function _materialize_face(
+        bc::InsulatingWallBoundary{C0, FT0}, ::UniformGrid{D, FT}, ::Int, ::Int, vc::Val{C}, backend
+    ) where {C0, FT0, D, FT, C}
+    return InsulatingWallBoundary{C, FT}(
+        _coerce_wall_svec(bc.u_wall, vc, FT, "InsulatingWallBoundary"),
+        _coerce_wall_svec(bc.B_wall, vc, FT, "InsulatingWallBoundary"),
+    )
+end
+
+function _materialize_face(
+        bc::ConductingWallBoundary{C0, FT0}, ::UniformGrid{D, FT}, ::Int, ::Int, vc::Val{C}, backend
+    ) where {C0, FT0, D, FT, C}
+    return ConductingWallBoundary{C, FT}(
+        _coerce_wall_svec(bc.u_wall, vc, FT, "ConductingWallBoundary"),
+        FT(bc.Bn_wall),
+    )
 end
 
 function _materialize_face(
@@ -202,16 +360,11 @@ function _materialize_face(
 end
 
 function _materialize_face(
-        bc::RegularizedInflowBoundary{SVector{C0, FT0}}, ::UniformGrid{D, FT}, ::Int, ::Int, ::Val{C}, backend
+        bc::RegularizedInflowBoundary{SVector{C0, FT0}}, ::UniformGrid{D, FT}, ::Int, ::Int, vc::Val{C}, backend
     ) where {C0, FT0, D, FT, C}
-    if C0 == C
-        return RegularizedInflowBoundary{SVector{C, FT}}(SVector{C, FT}(bc.profile))
-    elseif C0 < C
-        u_padded = SVector{C, FT}(ntuple(a -> a <= C0 ? FT(bc.profile[a]) : zero(FT), Val(C)))
-        return RegularizedInflowBoundary{SVector{C, FT}}(u_padded)
-    else
-        throw(ArgumentError("RegularizedInflowBoundary has $C0 components, expected <= C=$C"))
-    end
+    return RegularizedInflowBoundary{SVector{C, FT}}(
+        _coerce_wall_svec(bc.profile, vc, FT, "RegularizedInflowBoundary"),
+    )
 end
 
 function _materialize_face(
@@ -836,7 +989,7 @@ function _apply_face_pop_bc!(
 end
 
 function _apply_face_pop_bc!(
-        bc::BounceBackBoundary,
+        bc::WallBounceDomainBC,
         pop_src,
         rho_arr,
         u_arr,
@@ -856,7 +1009,7 @@ function _apply_face_pop_bc!(
 end
 
 function _apply_face_pop_bc!(
-        bc::BounceBackBoundary,
+        bc::WallBounceDomainBC,
         pop_src,
         rho_arr,
         u_arr,
@@ -888,7 +1041,7 @@ function _apply_face_pop_bc!(
 end
 
 function _apply_face_pop_bc!(
-        bc::BounceBackBoundary,
+        bc::WallBounceDomainBC,
         pop_src,
         rho_arr,
         u_arr,
@@ -1106,7 +1259,7 @@ domain faces (running periodic sweeps first, then bounce-back/free-slip walls, t
 regularized open faces).
 """
 @inline _apply_wall_only!(
-    bc::Union{BounceBackBoundary, FreeSlipBoundary}, pop_src, rho_arr, u_arr, grid, lat, ax, side, vc, backend, use_ka
+    bc::Union{WallBounceDomainBC, FreeSlipBoundary}, pop_src, rho_arr, u_arr, grid, lat, ax, side, vc, backend, use_ka
 ) = _apply_face_pop_bc!(bc, pop_src, rho_arr, u_arr, grid, lat, ax, side, vc, backend, use_ka)
 @inline _apply_wall_only!(::AbstractDomainBC, pop_src, rho_arr, u_arr, grid, lat, ax, side, vc, backend, use_ka) = nothing
 
@@ -1237,12 +1390,11 @@ end
 
 @inline function _set_ghost_u_cell!(
         u, I_g::CartesianIndex{D}, I_b::CartesianIndex{D}, I_2::CartesianIndex{D},
-        bc::BounceBackBoundary, axis::Int, ::Val{C}
-    ) where {D, C}
+        u_wall::SVector{C, FT}, axis::Int, ::Val{C}
+    ) where {D, C, FT}
     # Halfway wall: u_wall = (u_b + u_g)/2 => u_g = 2*u_wall - u_b
-    FT = eltype(u)
     @inbounds for a in 1:C
-        _set_u_comp!(u, I_g, a, FT(2) * bc.u_wall[a] - _get_u_comp(u, I_b, a))
+        _set_u_comp!(u, I_g, a, FT(2) * u_wall[a] - _get_u_comp(u, I_b, a))
     end
     return nothing
 end
@@ -1271,7 +1423,8 @@ end
     return nothing
 end
 
-@inline _vel_bc_spec(bc::Union{BounceBackBoundary, FreeSlipBoundary}) = bc
+@inline _vel_bc_spec(bc::WallBounceDomainBC) = bc.u_wall
+@inline _vel_bc_spec(bc::FreeSlipBoundary) = bc
 @inline _vel_bc_spec(::Union{RegularizedInflowBoundary, RegularizedOutflowBoundary}) = Val(:extrapolate)
 
 @kernel function _vel_face_2d_kernel!(u, bc, h::Int, N_ax::Int, axis::Int, side::Int, vc::Val{C}) where {C}
@@ -1301,6 +1454,8 @@ const NonPeriodicDomainBC = Union{
     FreeSlipBoundary,
     RegularizedInflowBoundary,
     RegularizedOutflowBoundary,
+    InsulatingWallBoundary,
+    ConductingWallBoundary,
 }
 
 function _apply_face_vel_bc!(::PeriodicBoundary, u, grid, axis, side, vc, backend, use_ka)
@@ -1578,7 +1733,7 @@ function _apply_face_phi_bc!(
 end
 
 function _apply_face_phi_bc!(
-        bc::BounceBackBoundary, phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0,
+        bc::WallBounceDomainBC, phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0,
         grid::UniformGrid{1, FT}, lat_t::VelocitySet{1, Qt, FT},
         axis::Int, side::Int, a_comp::Int, vc::Val{C}, vmhd, vsplit, backend, use_ka::Bool
     ) where {Qt, FT, C}
@@ -1591,7 +1746,7 @@ function _apply_face_phi_bc!(
 end
 
 function _apply_face_phi_bc!(
-        bc::BounceBackBoundary, phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0,
+        bc::WallBounceDomainBC, phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0,
         grid::UniformGrid{2, FT}, lat_t::VelocitySet{2, Qt, FT},
         axis::Int, side::Int, a_comp::Int, vc::Val{C}, vmhd, vsplit, backend, use_ka::Bool
     ) where {Qt, FT, C}
@@ -1685,7 +1840,7 @@ function _apply_face_phi_bc!(
 end
 
 @inline _apply_phi_wall_only!(
-    bc::Union{BounceBackBoundary, FreeSlipBoundary},
+    bc::Union{WallBounceDomainBC, FreeSlipBoundary},
     phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_t, ax, side, a_comp, vc, vmhd, vsplit, backend, use_ka
 ) = _apply_face_phi_bc!(bc, phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_t, ax, side, a_comp, vc, vmhd, vsplit, backend, use_ka)
 @inline _apply_phi_wall_only!(::AbstractDomainBC, phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_t, ax, side, a_comp, vc, vmhd, vsplit, backend, use_ka) = nothing
@@ -2029,7 +2184,56 @@ end
     return nothing
 end
 
-@inline _mag_bc_spec(bc::Union{BounceBackBoundary, FreeSlipBoundary}) = bc
+@inline function _cell_mag_face_bc!(
+        g_src,
+        I_b::CartesianIndex{D},
+        lat_m::VelocitySet{D, Qm, FT},
+        refl::SVector{Qm, Int},
+        bc::InsulatingWallBoundary,
+        axis::Int,
+        inward_sign::Int,
+        ::Val{C},
+    ) where {D, Qm, C, FT}
+    @inbounds for k in 1:Qm
+        if lat_m.c[axis, k] * inward_sign > 0
+            I_g = _shift_ci(I_b, lat_m, k)
+            ok = lat_m.opp[k]
+            two_w = FT(2) * lat_m.w[k]
+            for c in 1:C
+                _set_mag!(g_src, I_g, k, c, @_fma(two_w, bc.B_wall[c], -_get_mag(g_src, I_b, ok, c)))
+            end
+        end
+    end
+    return nothing
+end
+
+@inline function _cell_mag_face_bc!(
+        g_src,
+        I_b::CartesianIndex{D},
+        lat_m::VelocitySet{D, Qm, FT},
+        refl::SVector{Qm, Int},
+        bc::ConductingWallBoundary,
+        axis::Int,
+        inward_sign::Int,
+        ::Val{C},
+    ) where {D, Qm, C, FT}
+    @inbounds for k in 1:Qm
+        if lat_m.c[axis, k] * inward_sign > 0
+            I_g = _shift_ci(I_b, lat_m, k)
+            I_tan = _shift_tan_ci(I_b, lat_m, axis, k)
+            ok = lat_m.opp[k]
+            rk = refl[k]
+            pref_n = FT(2) * lat_m.w[k] * bc.Bn_wall
+            for c in 1:C
+                val = c == axis ? (pref_n - _get_mag(g_src, I_b, ok, c)) : _get_mag(g_src, I_tan, rk, c)
+                _set_mag!(g_src, I_g, k, c, val)
+            end
+        end
+    end
+    return nothing
+end
+
+@inline _mag_bc_spec(bc::Union{WallBounceDomainBC, FreeSlipBoundary}) = bc
 @inline _mag_bc_spec(::Union{RegularizedInflowBoundary, RegularizedOutflowBoundary}) = Val(:mag_extrapolate)
 
 @kernel function _mag_face_2d_kernel!(
@@ -2122,7 +2326,7 @@ function _apply_face_mag_bc!(
 end
 
 @inline _apply_mag_wall_only!(
-    bc::Union{BounceBackBoundary, FreeSlipBoundary}, g_src, grid, lat_m, ax, side, vc, backend, use_ka
+    bc::Union{WallBounceDomainBC, FreeSlipBoundary}, g_src, grid, lat_m, ax, side, vc, backend, use_ka
 ) = _apply_face_mag_bc!(bc, g_src, grid, lat_m, ax, side, vc, backend, use_ka)
 @inline _apply_mag_wall_only!(::AbstractDomainBC, g_src, grid, lat_m, ax, side, vc, backend, use_ka) = nothing
 

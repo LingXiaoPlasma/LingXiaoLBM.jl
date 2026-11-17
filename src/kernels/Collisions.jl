@@ -521,12 +521,15 @@ end
 # Transverse auxiliary momentum ϕ_{a,k} collision (C > D)
 # ------------------------------------------------------------------------------
 """
-    collide_transverse(tau_phi, lat_t, phi_loc, rho_ua, u_a, u, flux_a, F_a, F, forcing) -> SVector{Qt, FT}
+    collide_transverse(coll::AbstractCollisionModel, lat_t, phi_loc, rho_ua, u_a, u, flux_a, F_a, F, forcing) -> SVector{Qt, FT}
+    collide_transverse(tau_phi::FT, lat_t, phi_loc, rho_ua, u_a, u, flux_a, F_a, F, forcing) -> SVector{Qt, FT}
 
 Relax transverse auxiliary momentum distribution `ϕ_{a,k}` toward `ϕ_{a,k}^{eq}` with Guo forcing.
+When `coll` is `TRTCollision`, relaxes the odd diffusive flux mode at `omega_plus` (`1/tau`)
+and the even mode at `omega_minus` (`Λ = coll.magic`) for exact halfway wall placement.
 """
 @inline function collide_transverse(
-        tau_phi::FT,
+        coll::AbstractCollisionModel{FT},
         lat_t::VelocitySet{D, Qt, FT},
         phi_loc::SVector{Qt, FT},
         rho_ua::FT,
@@ -537,7 +540,7 @@ Relax transverse auxiliary momentum distribution `ϕ_{a,k}` toward `ϕ_{a,k}^{eq
         F::SVector{C, FT},
         forcing::AbstractForcing,
     ) where {D, Qt, C, FT <: AbstractFloat}
-    omega_phi = one(FT) / tau_phi
+    omega_phi = one(FT) / FT(collision_tau(coll))
     has_f = has_forcing(forcing)
     fac = one(FT) - FT(0.5) * omega_phi
     inv_cs2 = lat_t.inv_cs2
@@ -561,6 +564,71 @@ Relax transverse auxiliary momentum distribution `ϕ_{a,k}` toward `ϕ_{a,k}^{eq
                 @_fma(-omega_phi, phi_loc[k] - phi_eq_k, phi_loc[k] + s_k)
             end
         end,
+    )
+end
+
+@inline function collide_transverse(
+        coll::TRTCollision{FT},
+        lat_t::VelocitySet{D, Qt, FT},
+        phi_loc::SVector{Qt, FT},
+        rho_ua::FT,
+        u_a::FT,
+        u::SVector{C, FT},
+        flux_a::SVector{D, FT},
+        F_a::FT,
+        F::SVector{C, FT},
+        forcing::AbstractForcing,
+    ) where {D, Qt, C, FT <: AbstractFloat}
+    omega_odd = coll.omega_plus
+    omega_even = coll.omega_minus
+    has_f = has_forcing(forcing)
+    fac_even = one(FT) - FT(0.5) * omega_even
+    fac_odd = one(FT) - FT(0.5) * omega_odd
+    inv_cs2 = lat_t.inv_cs2
+    df = SVector{Qt, FT}(
+        ntuple(k -> @inbounds(phi_loc[k]) - equilibrium_transverse(lat_t, k, rho_ua, flux_a), Val(Qt)),
+    )
+    return SVector{Qt, FT}(
+        ntuple(Val(Qt)) do k
+            @inbounds begin
+                ok = lat_t.opp[k]
+                df_p = FT(0.5) * (df[k] + df[ok])
+                df_m = FT(0.5) * (df[k] - df[ok])
+                s_k = if has_f
+                    c_dot_fu = zero(FT)
+                    for β in 1:D
+                        c_dot_fu = @_fma(
+                            FT(lat_t.c[β, k]),
+                            @_fma(F_a, u[β], u_a * F[β]),
+                            c_dot_fu,
+                        )
+                    end
+                    w_k = lat_t.w[k]
+                    @_fma(fac_even * w_k, F_a, fac_odd * w_k * inv_cs2 * c_dot_fu)
+                else
+                    zero(FT)
+                end
+                phi_loc[k] - omega_even * df_p - omega_odd * df_m + s_k
+            end
+        end,
+    )
+end
+
+@inline function collide_transverse(
+        tau_phi::FT,
+        lat_t::VelocitySet{D, Qt, FT},
+        phi_loc::SVector{Qt, FT},
+        rho_ua::FT,
+        u_a::FT,
+        u::SVector{C, FT},
+        flux_a::SVector{D, FT},
+        F_a::FT,
+        F::SVector{C, FT},
+        forcing::AbstractForcing,
+    ) where {D, Qt, C, FT <: AbstractFloat}
+    return collide_transverse(
+        BGKCollision{FT}(tau_phi, one(FT) / tau_phi),
+        lat_t, phi_loc, rho_ua, u_a, u, flux_a, F_a, F, forcing,
     )
 end
 
