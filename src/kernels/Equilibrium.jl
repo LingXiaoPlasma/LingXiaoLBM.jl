@@ -4,7 +4,13 @@ using StaticArrays: SMatrix, SVector
 using ..Lattices: VelocitySet, hermite3
 using ..TimerUtils: @_fma
 
-export compute_stress_deviator, equilibrium_hydro, hermite3_equilibrium_term, hermite3_hrr_term
+export compute_stress_deviator,
+    compute_transverse_flux,
+    equilibrium_hydro,
+    equilibrium_transverse,
+    equilibrium_magnetic,
+    hermite3_equilibrium_term,
+    hermite3_hrr_term
 
 """
     compute_stress_deviator(rho, u, p, B, B0, inv_mu0, cs2, ::Val{D}, ::Val{HasMHD}, ::Val{SplitB0}) -> SMatrix{D, D, FT}
@@ -258,6 +264,90 @@ Evaluate the discrete fluid equilibrium `f_i^{eq}` for velocity index `i`.
     end
 
     @inbounds return lat.w[i] * val
+end
+
+"""
+    compute_transverse_flux(rho, u_a, u, B_a, B, B0_a, B0, inv_mu0, ::Val{D}, ::Val{HasMHD}, ::Val{SplitB0}) -> SVector{D, FT}
+
+Compute the in-plane flux `ρ u_a u_β - (1/μ₀) (B B)_aβ` for out-of-plane momentum
+component `a > D` (cancelling the static `B0_a B0_β` self-stress when `SplitB0 == true`).
+"""
+@inline function compute_transverse_flux(
+        rho::FT,
+        u_a::FT,
+        u::SVector{C, FT},
+        B_a::FT,
+        B::SVector{C, FT},
+        B0_a::FT,
+        B0::SVector{C, FT},
+        inv_mu0::FT,
+        ::Val{D},
+        ::Val{HasMHD},
+        ::Val{SplitB0},
+    ) where {D, C, FT <: AbstractFloat, HasMHD, SplitB0}
+    return SVector{D, FT}(
+        ntuple(Val(D)) do β
+            @inbounds begin
+                adv = rho * u_a * u[β]
+                if HasMHD
+                    if SplitB0
+                        bb = @_fma(B0_a, B[β], @_fma(B_a, B0[β], B_a * B[β]))
+                        adv - inv_mu0 * bb
+                    else
+                        adv - inv_mu0 * B_a * B[β]
+                    end
+                else
+                    adv
+                end
+            end
+        end,
+    )
+end
+
+"""
+    equilibrium_transverse(lat_t::VelocitySet{D, Qt, FT}, k::Int, rho_ua::FT, flux_a::SVector{D, FT}) -> FT
+
+Evaluate equilibrium scalar distribution `ϕ_{a,k}^{eq}` for out-of-plane velocity component `a > D`.
+"""
+@inline function equilibrium_transverse(
+        lat_t::VelocitySet{D, Qt, FT},
+        k::Int,
+        rho_ua::FT,
+        flux_a::SVector{D, FT},
+    ) where {D, Qt, FT <: AbstractFloat}
+    c_dot_f = zero(FT)
+    @inbounds for β in 1:D
+        c_dot_f = @_fma(FT(lat_t.c[β, k]), flux_a[β], c_dot_f)
+    end
+    @inbounds return lat_t.w[k] * @_fma(lat_t.inv_cs2, c_dot_f, rho_ua)
+end
+
+"""
+    equilibrium_magnetic(lat_m::VelocitySet{D, Qm, FT}, k::Int, u::SVector{C, FT},
+                         B_evol::SVector{C, FT}, B_tot::SVector{C, FT}) -> SVector{C, FT}
+
+Evaluate Dellar (2002) vector magnetic equilibrium `g_k^{eq}` for discrete velocity index `k`.
+When background field splitting is active, `B_evol = B₁` and `B_tot = B₀ + B₁`.
+"""
+@inline function equilibrium_magnetic(
+        lat_m::VelocitySet{D, Qm, FT},
+        k::Int,
+        u::SVector{C, FT},
+        B_evol::SVector{C, FT},
+        B_tot::SVector{C, FT},
+    ) where {D, Qm, C, FT <: AbstractFloat}
+    w_k = @inbounds lat_m.w[k]
+    inv_cs2 = lat_m.inv_cs2
+    return SVector{C, FT}(
+        ntuple(Val(C)) do α
+            flux = zero(FT)
+            @inbounds for β in 1:D
+                λ_βα = @_fma(u[β], B_tot[α], -B_tot[β] * u[α])
+                flux = @_fma(FT(lat_m.c[β, k]), λ_βα, flux)
+            end
+            @inbounds w_k * @_fma(inv_cs2, flux, B_evol[α])
+        end,
+    )
 end
 
 end # module Equilibrium

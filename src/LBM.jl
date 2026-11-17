@@ -150,8 +150,20 @@ export AbstractTurbulenceModel, NoTurbulenceModel, SmagorinskyLES, effective_tau
 
 include("kernels/Equilibrium.jl")
 using .Equilibrium:
-    compute_stress_deviator, equilibrium_hydro, hermite3_equilibrium_term, hermite3_hrr_term
-export compute_stress_deviator, equilibrium_hydro, hermite3_equilibrium_term, hermite3_hrr_term
+    compute_stress_deviator,
+    compute_transverse_flux,
+    equilibrium_hydro,
+    equilibrium_magnetic,
+    equilibrium_transverse,
+    hermite3_equilibrium_term,
+    hermite3_hrr_term
+export compute_stress_deviator,
+    compute_transverse_flux,
+    equilibrium_hydro,
+    equilibrium_magnetic,
+    equilibrium_transverse,
+    hermite3_equilibrium_term,
+    hermite3_hrr_term
 
 include("kernels/Collisions.jl")
 using .Collisions:
@@ -163,7 +175,9 @@ using .Collisions:
     needs_grad_u,
     collision_tau,
     mrt_rates,
-    collide_cell
+    collide_cell,
+    collide_transverse,
+    collide_magnetic
 export AbstractCollisionModel,
     BGKCollision,
     TRTCollision,
@@ -172,11 +186,39 @@ export AbstractCollisionModel,
     needs_grad_u,
     collision_tau,
     mrt_rates,
-    collide_cell
+    collide_cell,
+    collide_transverse,
+    collide_magnetic
 
 include("kernels/Moments.jl")
-using .Moments: extract_hydro_moments
-export extract_hydro_moments
+using .Moments:
+    extract_hydro_moments,
+    extract_transverse_moment,
+    extract_magnetic_moment,
+    diagnose_current_density
+export extract_hydro_moments,
+    extract_transverse_moment,
+    extract_magnetic_moment,
+    diagnose_current_density
+
+include("physics/FieldSplitting.jl")
+using .FieldSplitting:
+    AbstractBackgroundField,
+    NoBackgroundField,
+    UniformBackgroundField,
+    LineDipole2D,
+    DipoleField,
+    has_field_splitting,
+    evaluate_B0,
+    populate_B0!
+export AbstractBackgroundField,
+    NoBackgroundField,
+    UniformBackgroundField,
+    LineDipole2D,
+    DipoleField,
+    has_field_splitting,
+    evaluate_B0,
+    populate_B0!
 
 include("physics/Boundaries.jl")
 using .Boundaries:
@@ -189,6 +231,8 @@ using .Boundaries:
     DomainBoundaries,
     materialize_bcs,
     apply_population_bcs!,
+    apply_transverse_bcs!,
+    apply_magnetic_bcs!,
     apply_velocity_bcs!
 export AbstractDomainBC,
     PeriodicBoundary,
@@ -199,10 +243,14 @@ export AbstractDomainBC,
     DomainBoundaries,
     materialize_bcs,
     apply_population_bcs!,
+    apply_transverse_bcs!,
+    apply_magnetic_bcs!,
     apply_velocity_bcs!
 
 include("kernels/KernelsHydroCPU.jl")
 include("kernels/KernelsHydroKA.jl")
+include("kernels/KernelsMHDCPU.jl")
+include("kernels/KernelsMHDKA.jl")
 
 include("simulation/Simulation.jl")
 using .SimulationModule:
@@ -210,12 +258,14 @@ using .SimulationModule:
     init_fields!,
     step!,
     run_simulation!,
+    total_magnetic_field,
     reset_timer!,
     print_timer
 export Simulation,
     init_fields!,
     step!,
     run_simulation!,
+    total_magnetic_field,
     reset_timer!,
     print_timer
 

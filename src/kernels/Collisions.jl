@@ -10,7 +10,12 @@ using ..Forcing:
     has_forcing,
     guo_raw_term
 using ..TurbulenceLES: AbstractTurbulenceModel, NoTurbulenceModel, effective_tau
-using ..Equilibrium: compute_stress_deviator, equilibrium_hydro, hermite3_hrr_term
+using ..Equilibrium:
+    compute_stress_deviator,
+    equilibrium_hydro,
+    equilibrium_magnetic,
+    equilibrium_transverse,
+    hermite3_hrr_term
 using ..TimerUtils: @_fma
 
 export AbstractCollisionModel,
@@ -21,7 +26,9 @@ export AbstractCollisionModel,
     needs_grad_u,
     collision_tau,
     mrt_rates,
-    collide_cell
+    collide_cell,
+    collide_transverse,
+    collide_magnetic
 
 abstract type AbstractCollisionModel{FT <: AbstractFloat} end
 
@@ -506,6 +513,80 @@ end
             @inbounds f_neq_hrr = lat.w[i] * @_fma(FT(0.5) * inv_cs4, h2_sum, h3_sum)
             s_i = has_f ? (fac_guo * guo_raw_term(lat, i, u, F)) : zero(FT)
             @inbounds @_fma(one_minus_omega, f_neq_hrr, f_eq[i] + s_i)
+        end,
+    )
+end
+
+# ------------------------------------------------------------------------------
+# Transverse auxiliary momentum ϕ_{a,k} collision (C > D)
+# ------------------------------------------------------------------------------
+"""
+    collide_transverse(tau_phi, lat_t, phi_loc, rho_ua, u_a, u, flux_a, F_a, F, forcing) -> SVector{Qt, FT}
+
+Relax transverse auxiliary momentum distribution `ϕ_{a,k}` toward `ϕ_{a,k}^{eq}` with Guo forcing.
+"""
+@inline function collide_transverse(
+        tau_phi::FT,
+        lat_t::VelocitySet{D, Qt, FT},
+        phi_loc::SVector{Qt, FT},
+        rho_ua::FT,
+        u_a::FT,
+        u::SVector{C, FT},
+        flux_a::SVector{D, FT},
+        F_a::FT,
+        F::SVector{C, FT},
+        forcing::AbstractForcing,
+    ) where {D, Qt, C, FT <: AbstractFloat}
+    omega_phi = one(FT) / tau_phi
+    has_f = has_forcing(forcing)
+    fac = one(FT) - FT(0.5) * omega_phi
+    inv_cs2 = lat_t.inv_cs2
+    return SVector{Qt, FT}(
+        ntuple(Val(Qt)) do k
+            @inbounds begin
+                phi_eq_k = equilibrium_transverse(lat_t, k, rho_ua, flux_a)
+                s_k = if has_f
+                    c_dot_fu = zero(FT)
+                    for β in 1:D
+                        c_dot_fu = @_fma(
+                            FT(lat_t.c[β, k]),
+                            @_fma(F_a, u[β], u_a * F[β]),
+                            c_dot_fu,
+                        )
+                    end
+                    fac * lat_t.w[k] * @_fma(inv_cs2, c_dot_fu, F_a)
+                else
+                    zero(FT)
+                end
+                @_fma(-omega_phi, phi_loc[k] - phi_eq_k, phi_loc[k] + s_k)
+            end
+        end,
+    )
+end
+
+# ------------------------------------------------------------------------------
+# Dellar vector magnetic distribution g_k collision
+# ------------------------------------------------------------------------------
+"""
+    collide_magnetic(tau_g, lat_m, g_loc, u, B_evol, B_tot) -> SMatrix{Qm, C, FT}
+
+Perform vector BGK relaxation on Dellar's magnetic distribution `g_k` toward `g_k^{eq}`.
+"""
+@inline function collide_magnetic(
+        tau_g::FT,
+        lat_m::VelocitySet{D, Qm, FT},
+        g_loc::SMatrix{Qm, C, FT},
+        u::SVector{C, FT},
+        B_evol::SVector{C, FT},
+        B_tot::SVector{C, FT},
+    ) where {D, Qm, C, FT <: AbstractFloat}
+    omega_g = one(FT) / tau_g
+    g_eq_vecs = ntuple(k -> equilibrium_magnetic(lat_m, k, u, B_evol, B_tot), Val(Qm))
+    return SMatrix{Qm, C, FT, Qm * C}(
+        ntuple(Val(Qm * C)) do idx
+            k = mod1(idx, Qm)
+            a = fld1(idx, Qm)
+            @inbounds @_fma(-omega_g, g_loc[k, a] - g_eq_vecs[k][a], g_loc[k, a])
         end,
     )
 end

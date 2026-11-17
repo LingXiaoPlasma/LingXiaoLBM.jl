@@ -1,14 +1,27 @@
 module SimulationModule
 
 using KernelAbstractions: CPU, synchronize
-using StaticArrays: SVector
+using StaticArrays: SMatrix, SVector
 using TimerOutputs: TimerOutput, reset_timer!, print_timer
-using ..Boundaries: DomainBoundaries, apply_population_bcs!, apply_velocity_bcs!, materialize_bcs
+using ..Boundaries:
+    DomainBoundaries,
+    apply_magnetic_bcs!,
+    apply_population_bcs!,
+    apply_transverse_bcs!,
+    apply_velocity_bcs!,
+    materialize_bcs
 using ..Collisions:
     AbstractCollisionModel, HRRCollision, collision_tau, needs_grad_u
 using ..Distributions:
     active_dst, active_src, allocate_state_bundle
-using ..Equilibrium: compute_stress_deviator, equilibrium_hydro
+using ..Equilibrium:
+    compute_stress_deviator,
+    compute_transverse_flux,
+    equilibrium_hydro,
+    equilibrium_magnetic,
+    equilibrium_transverse
+using ..FieldSplitting:
+    AbstractBackgroundField, NoBackgroundField, evaluate_B0, has_field_splitting, populate_B0!
 using ..Forcing:
     AbstractForcing, AbstractForcingScheme, GuoForcing, NoForcing
 using ..Grids: UniformGrid, cell_coord, interior_ranges
@@ -25,7 +38,16 @@ using ..KernelsHydroKA:
     hrr_collide_hydro_ka!,
     hrr_pull_moments_hydro_ka!,
     step_hydro_ka!
-using ..Lattices: D1Q3, D2Q9, D3Q19, VelocitySet
+using ..KernelsMHDCPU:
+    _write_mag!,
+    hrr_collide_mhd_cpu!,
+    hrr_pull_moments_mhd_cpu!,
+    step_mhd_cpu!
+using ..KernelsMHDKA:
+    hrr_collide_mhd_ka!,
+    hrr_pull_moments_mhd_ka!,
+    step_mhd_ka!
+using ..Lattices: D1Q3, D1Q3_mag, D2Q5, D2Q9, D3Q7, D3Q19, VelocitySet
 using ..TimerUtils: @optional_timeit
 using ..TurbulenceLES: AbstractTurbulenceModel, NoTurbulenceModel
 using ..Units: LBMUnits
@@ -35,41 +57,51 @@ export Simulation,
     init_fields!,
     step!,
     run_simulation!,
+    total_magnetic_field,
     reset_timer!,
     print_timer
 
 """
-    Simulation{D, C, FT, Grid, Lat, State, Coll, Force, Scheme, LES, BCs, Units, Backend, Work}
+    Simulation{D, C, FT, HasMHD, SplitB0, ...}
 
 High-level LBM simulation state bundling grid, compile-time velocity sets, double-buffered
-SoA state arrays, collision/forcing/turbulence operators, boundary conditions, units,
-backend, and zero-allocation workspace. Internal field and population arrays operate in
-lattice units (`dx_lat = 1, dt_lat = 1`); `units` converts to/from physical units.
+SoA state arrays, collision/forcing/turbulence operators, boundary conditions, background
+magnetic field splitting, units, backend, and zero-allocation workspace.
 """
 mutable struct Simulation{
         D,
         C,
         FT <: AbstractFloat,
+        HasMHD,
+        SplitB0,
         Grid,
         Lat,
+        LatT,
+        LatM,
         State,
         Coll,
         Force,
         Scheme,
         LES,
         BCs,
+        BgField,
         UnitsT,
         Backend,
         Work,
     }
     grid::Grid
     lattice::Lat
+    transverse_lattice::LatT
+    magnetic_lattice::LatM
     state::State
     collision::Coll
     forcing::Force
     forcing_scheme::Scheme
     les::LES
     bcs::BCs
+    field_splitting::BgField
+    tau_g::FT
+    inv_mu0::FT
     units::UnitsT
     backend::Backend
     work::Work
@@ -94,6 +126,28 @@ function _default_hydro_lattice(dim::Int, ::Type{FT}) where {FT <: AbstractFloat
     end
 end
 
+function _default_transverse_lattice(dim::Int, lat::VelocitySet, ::Type{FT}) where {FT <: AbstractFloat}
+    if dim == 1
+        return isapprox(lat.cs2, FT(1 // 3); atol = FT(1.0e-6)) ? D1Q3(FT) : D1Q3_mag(FT; cs2 = Float64(lat.cs2))
+    elseif dim == 2
+        return isapprox(lat.cs2, FT(1 // 3); atol = FT(1.0e-6)) ? D2Q5(FT) : D2Q5(FT; cs2 = Float64(lat.cs2))
+    else
+        throw(ArgumentError("Transverse auxiliary lattice undefined for D=$dim"))
+    end
+end
+
+function _default_magnetic_lattice(dim::Int, ::Type{FT}) where {FT <: AbstractFloat}
+    if dim == 1
+        return D1Q3_mag(FT)
+    elseif dim == 2
+        return D2Q5(FT)
+    elseif dim == 3
+        return D3Q7(FT)
+    else
+        throw(ArgumentError("dim must be 1, 2, or 3, got $dim"))
+    end
+end
+
 function Simulation(
         backend = CPU();
         dim::Integer = 2,
@@ -102,11 +156,17 @@ function Simulation(
         bounds::Union{Nothing, Tuple{Vararg{Tuple{Real, Real}}}} = nothing,
         dx::Union{Nothing, Real} = nothing,
         lattice::Union{Nothing, VelocitySet} = nothing,
+        transverse_lattice::Union{Nothing, VelocitySet} = nothing,
+        magnetic_lattice::Union{Nothing, VelocitySet} = nothing,
         collision::Union{Nothing, AbstractCollisionModel} = nothing,
         forcing::AbstractForcing = NoForcing(),
         forcing_scheme::AbstractForcingScheme = GuoForcing(),
         les::AbstractTurbulenceModel = NoTurbulenceModel(),
         bcs::Union{Nothing, DomainBoundaries} = nothing,
+        mhd::Bool = false,
+        field_splitting::AbstractBackgroundField = NoBackgroundField(),
+        tau_g::Union{Nothing, Real} = nothing,
+        mu0::Union{Nothing, Real} = nothing,
         units::Union{Nothing, LBMUnits} = nothing,
         use_ka_on_cpu::Bool = false,
         enable_timer::Bool = false,
@@ -117,22 +177,54 @@ function Simulation(
     C = Int(n_comp)
     1 <= D <= C <= 3 || throw(ArgumentError("Must satisfy 1 <= dim <= n_comp <= 3, got D=$D, C=$C"))
 
+    split_b0 = mhd && has_field_splitting(field_splitting)
     lat = lattice === nothing ? _default_hydro_lattice(D, FT) : lattice
+    lat_t = C > D ? (transverse_lattice === nothing ? _default_transverse_lattice(D, lat, FT) : transverse_lattice) : lat
+    lat_m = mhd ? (magnetic_lattice === nothing ? _default_magnetic_lattice(D, FT) : magnetic_lattice) : lat
+
+    halo_req = max(lat.halo, lat_t.halo, lat_m.halo)
     N_tup = N isa Integer ? ntuple(_ -> Int(N), D) : NTuple{D, Int}(Int.(N))
-    grid = UniformGrid(N_tup; halo = lat.halo, bounds = bounds, dx = dx, FT = FT)
+    grid = UniformGrid(N_tup; halo = halo_req, bounds = bounds, dx = dx, FT = FT)
 
     coll = collision === nothing ? HRRCollision(; tau = 0.8, FT = FT) : collision
     bcs_raw = bcs === nothing ? DomainBoundaries(D) : bcs
     bcs_resolved = materialize_bcs(bcs_raw, grid, Val(C), backend)
+
+    tau_f_val = FT(collision_tau(coll))
+    tau_g_val = tau_g === nothing ? (units === nothing ? tau_f_val : FT(units.tau_g)) : FT(tau_g)
+    tau_g_val > FT(0.5) || throw(ArgumentError("tau_g must be > 0.5, got $tau_g_val"))
+
+    mu0_val = mu0 === nothing ? (units === nothing ? one(FT) : FT(units.mu0_lat)) : FT(mu0)
+    mu0_val > zero(FT) || throw(ArgumentError("mu0 must be positive, got $mu0_val"))
+    inv_mu0_val = one(FT) / mu0_val
+
     units_resolved = if units === nothing
-        tau_val = collision_tau(coll)
-        nu_val = lat.cs2 * (tau_val - FT(0.5))
-        LBMUnits(; dx = grid.dx, dt = FT(1), nu_lat = nu_val, tau_f = tau_val, FT = FT)
+        nu_val = lat.cs2 * (tau_f_val - FT(0.5))
+        eta_val = lat_m.cs2 * (tau_g_val - FT(0.5))
+        LBMUnits(;
+            dx = grid.dx,
+            dt = FT(1),
+            mu0_lat = mu0_val,
+            nu_lat = nu_val,
+            eta_lat = eta_val,
+            tau_f = tau_f_val,
+            tau_g = tau_g_val,
+            FT = FT,
+        )
     else
         units
     end
 
-    state = allocate_state_bundle(backend, grid, lat, Val(C))
+    state = allocate_state_bundle(
+        backend,
+        grid,
+        lat,
+        Val(C);
+        lat_trans = C > D ? lat_t : nothing,
+        lat_m = mhd ? lat_m : nothing,
+        mhd = mhd,
+        field_splitting = split_b0,
+    )
     work = create_step_workspace(backend, grid, Val(C); need_grad_u = needs_grad_u(coll))
     timer = enable_timer ? TimerOutput() : nothing
 
@@ -140,26 +232,36 @@ function Simulation(
         D,
         C,
         FT,
+        mhd,
+        split_b0,
         typeof(grid),
         typeof(lat),
+        typeof(lat_t),
+        typeof(lat_m),
         typeof(state),
         typeof(coll),
         typeof(forcing),
         typeof(forcing_scheme),
         typeof(les),
         typeof(bcs_resolved),
+        typeof(field_splitting),
         typeof(units_resolved),
         typeof(backend),
         typeof(work),
     }(
         grid,
         lat,
+        lat_t,
+        lat_m,
         state,
         coll,
         forcing,
         forcing_scheme,
         les,
         bcs_resolved,
+        field_splitting,
+        tau_g_val,
+        inv_mu0_val,
         units_resolved,
         backend,
         work,
@@ -173,58 +275,123 @@ function Simulation(
     )
 end
 
-"""
-    init_fields!(sim::Simulation{D, C, FT}; rho=1.0, u=0.0)
+@inline function _coerce_vec(val, x::SVector{D, FT}, ::Val{C}, ::Type{FT}) where {D, C, FT}
+    if val isa Function
+        raw = val(x)
+        return raw isa Number ? SVector{C, FT}(ntuple(a -> a == 1 ? FT(raw) : zero(FT), Val(C))) :
+            SVector{C, FT}(FT.(raw))
+    elseif val isa Real
+        return SVector{C, FT}(ntuple(a -> a == 1 ? FT(val) : zero(FT), Val(C)))
+    else
+        return SVector{C, FT}(FT.(val))
+    end
+end
 
-Initialize macroscopic fields and post-collision equilibrium populations `f*` consistently
-across all grid points (and synchronize boundary ghost halos). `rho` and `u` may be constants
-or callables `f(x::SVector{D, FT})` returning lattice-unit values.
+"""
+    init_fields!(sim::Simulation{D, C, FT, HasMHD, SplitB0}; rho=1.0, u=0.0, B=0.0)
+
+Initialize macroscopic fields, background `B0`, and post-collision equilibrium populations
+`(f*, ϕ*, g*)` consistently across all grid points (and synchronize boundary ghost halos).
 """
 function init_fields!(
-        sim::Simulation{D, C, FT};
+        sim::Simulation{D, C, FT, HasMHD, SplitB0};
         rho::Union{Real, Function} = one(FT),
-        u::Union{Real, NTuple{C, Real}, SVector{C, <:Real}, Function} = ntuple(_ -> zero(FT), C),
-    ) where {D, C, FT}
+        u::Union{Real, NTuple{C, Real}, SVector{C, <:Real}, AbstractVector{<:Real}, Function} = ntuple(_ -> zero(FT), C),
+        B::Union{Real, NTuple{C, Real}, SVector{C, <:Real}, AbstractVector{<:Real}, Function} = ntuple(_ -> zero(FT), C),
+    ) where {D, C, FT, HasMHD, SplitB0}
     grid = sim.grid
     lat = sim.lattice
+    lat_t = sim.transverse_lattice
+    lat_m = sim.magnetic_lattice
     f_src = active_src(sim.state.f, sim.parity)
     f_dst = active_dst(sim.state.f, sim.parity)
     fields = sim.state.fields
     Q = length(lat.w)
-    z_vec = zero(SVector{C, FT})
+    Qt = length(lat_t.w)
+    Qm = length(lat_m.w)
+
+    if HasMHD && SplitB0
+        populate_B0!(fields.B0, grid, sim.field_splitting, Val(C))
+    end
 
     is_host = sim.backend isa CPU && f_src isa Array
     f_host = is_host ? f_src : zeros(FT, size(f_src)...)
     rho_host = is_host ? fields.rho : zeros(FT, size(fields.rho)...)
     u_host = is_host ? fields.u : zeros(FT, size(fields.u)...)
     p_host = is_host ? fields.p : zeros(FT, size(fields.p)...)
+    B_host = HasMHD ? (is_host ? fields.B : zeros(FT, size(fields.B)...)) : zeros(FT, ntuple(_ -> 0, D)..., C)
+
+    phi1_src = (C - D >= 1) ? active_src(sim.state.phi[1], sim.parity) : nothing
+    phi1_dst = (C - D >= 1) ? active_dst(sim.state.phi[1], sim.parity) : nothing
+    phi2_src = (C - D >= 2) ? active_src(sim.state.phi[2], sim.parity) : nothing
+    phi2_dst = (C - D >= 2) ? active_dst(sim.state.phi[2], sim.parity) : nothing
+    phi1_host = phi1_src === nothing ? nothing : (is_host ? phi1_src : zeros(FT, size(phi1_src)...))
+    phi2_host = phi2_src === nothing ? nothing : (is_host ? phi2_src : zeros(FT, size(phi2_src)...))
+
+    g_src = HasMHD ? active_src(sim.state.g, sim.parity) : nothing
+    g_dst = HasMHD ? active_dst(sim.state.g, sim.parity) : nothing
+    g_host = g_src === nothing ? nothing : (is_host ? g_src : zeros(FT, size(g_src)...))
 
     h = grid.halo
+    inv_mu0 = sim.inv_mu0
     for I in CartesianIndices(interior_ranges(grid))
         x = SVector{D, FT}(ntuple(d -> cell_coord(grid, d, I[d] - h), Val(D)))
         rho_val = rho isa Function ? FT(rho(x)) : FT(rho)
-        u_val = if u isa Function
-            raw = u(x)
-            raw isa Number ? SVector{C, FT}(ntuple(a -> a == 1 ? FT(raw) : zero(FT), Val(C))) :
-                SVector{C, FT}(FT.(raw))
-        elseif u isa Real
-            SVector{C, FT}(ntuple(a -> a == 1 ? FT(u) : zero(FT), Val(C)))
-        else
-            SVector{C, FT}(FT.(u))
-        end
-
+        u_val = _coerce_vec(u, x, Val(C), FT)
+        B_val = HasMHD ? _coerce_vec(B, x, Val(C), FT) : zero(SVector{C, FT})
+        B0_val = (HasMHD && SplitB0) ? evaluate_B0(sim.field_splitting, x, Val(C)) : zero(SVector{C, FT})
         p_val = rho_val * lat.cs2
+
         _write_scalar!(rho_host, I, rho_val)
         _write_scalar!(p_host, I, p_val)
         _write_vec!(u_host, I, u_val)
+        if HasMHD
+            _write_vec!(B_host, I, B_val)
+        end
 
         pi_dev = compute_stress_deviator(
-            rho_val, u_val, p_val, z_vec, z_vec, one(FT), lat.cs2, Val(D), Val(false), Val(false)
+            rho_val, u_val, p_val, B_val, B0_val, inv_mu0, lat.cs2,
+            Val(D), Val(HasMHD), Val(SplitB0),
         )
         f_eq = SVector{Q, FT}(
             ntuple(i -> equilibrium_hydro(lat, i, rho_val, u_val, pi_dev, Val(false)), Val(Q)),
         )
         _write_pop!(f_host, I, f_eq)
+
+        if C - D >= 1 && phi1_host !== nothing
+            a = D + 1
+            flux1 = compute_transverse_flux(
+                rho_val, u_val[a], u_val, B_val[a], B_val, B0_val[a], B0_val,
+                inv_mu0, Val(D), Val(HasMHD), Val(SplitB0),
+            )
+            phi1_eq = SVector{Qt, FT}(
+                ntuple(k -> equilibrium_transverse(lat_t, k, rho_val * u_val[a], flux1), Val(Qt)),
+            )
+            _write_pop!(phi1_host, I, phi1_eq)
+        end
+        if C - D >= 2 && phi2_host !== nothing
+            a = D + 2
+            flux2 = compute_transverse_flux(
+                rho_val, u_val[a], u_val, B_val[a], B_val, B0_val[a], B0_val,
+                inv_mu0, Val(D), Val(HasMHD), Val(SplitB0),
+            )
+            phi2_eq = SVector{Qt, FT}(
+                ntuple(k -> equilibrium_transverse(lat_t, k, rho_val * u_val[a], flux2), Val(Qt)),
+            )
+            _write_pop!(phi2_host, I, phi2_eq)
+        end
+        if HasMHD && g_host !== nothing
+            B_tot = B_val + B0_val
+            g_eq_vecs = ntuple(k -> equilibrium_magnetic(lat_m, k, u_val, B_val, B_tot), Val(Qm))
+            g_mat = SMatrix{Qm, C, FT, Qm * C}(
+                ntuple(Val(Qm * C)) do idx
+                    k = mod1(idx, Qm)
+                    a = fld1(idx, Qm)
+                    @inbounds g_eq_vecs[k][a]
+                end,
+            )
+            _write_mag!(g_host, I, g_mat)
+        end
     end
 
     if !is_host
@@ -232,124 +399,216 @@ function init_fields!(
         copyto!(fields.rho, rho_host)
         copyto!(fields.u, u_host)
         copyto!(fields.p, p_host)
+        HasMHD && copyto!(fields.B, B_host)
+        phi1_src !== nothing && copyto!(phi1_src, phi1_host)
+        phi2_src !== nothing && copyto!(phi2_src, phi2_host)
+        g_src !== nothing && copyto!(g_src, g_host)
     end
+
     copyto!(f_dst, f_src)
+    phi1_src !== nothing && copyto!(phi1_dst, phi1_src)
+    phi2_src !== nothing && copyto!(phi2_dst, phi2_src)
+    g_src !== nothing && copyto!(g_dst, g_src)
+
     apply_population_bcs!(
         f_src, fields.rho, fields.u, grid, lat, sim.bcs, Val(C), sim.backend; use_ka = sim.use_ka_on_cpu
     )
+    if C - D >= 1 && phi1_src !== nothing
+        apply_transverse_bcs!(
+            phi1_src, fields.rho, fields.u, fields.B, fields.B0, inv_mu0, grid, lat_t, sim.bcs,
+            D + 1, Val(C), Val(HasMHD), Val(SplitB0), sim.backend; use_ka = sim.use_ka_on_cpu,
+        )
+    end
+    if C - D >= 2 && phi2_src !== nothing
+        apply_transverse_bcs!(
+            phi2_src, fields.rho, fields.u, fields.B, fields.B0, inv_mu0, grid, lat_t, sim.bcs,
+            D + 2, Val(C), Val(HasMHD), Val(SplitB0), sim.backend; use_ka = sim.use_ka_on_cpu,
+        )
+    end
+    if HasMHD && g_src !== nothing
+        apply_magnetic_bcs!(
+            g_src, grid, lat_m, sim.bcs, Val(C), sim.backend; use_ka = sim.use_ka_on_cpu
+        )
+    end
     apply_velocity_bcs!(fields.u, grid, sim.bcs, Val(C), sim.backend; use_ka = sim.use_ka_on_cpu)
     return sim
 end
 
 """
-    step!(sim::Simulation{D, C, FT})
+    step!(sim::Simulation{D, C, FT, HasMHD, SplitB0})
 
 Advance the simulation by one lattice time step `Δt_lat = 1` (`sim.dt` in physical time).
 """
-function step!(sim::Simulation{D, C, FT}) where {D, C, FT}
+function step!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, C, FT, HasMHD, SplitB0}
     grid = sim.grid
     lat = sim.lattice
     f_src = active_src(sim.state.f, sim.parity)
     f_dst = active_dst(sim.state.f, sim.parity)
     fields = sim.state.fields
     use_cpu_fast = !sim.use_ka_on_cpu && sim.backend isa CPU && f_src isa Array
+    vc = Val(C)
 
     @optional_timeit sim.timer "bcs" begin
         apply_population_bcs!(
-            f_src, fields.rho, fields.u, grid, lat, sim.bcs, Val(C), sim.backend;
+            f_src, fields.rho, fields.u, grid, lat, sim.bcs, vc, sim.backend;
             use_ka = sim.use_ka_on_cpu,
         )
     end
 
-    if sim.collision isa HRRCollision
-        @optional_timeit sim.timer "hrr_pull_moments" begin
-            if use_cpu_fast
-                hrr_pull_moments_hydro_cpu!(
-                    f_dst, f_src, fields.rho, fields.u, fields.p, grid, lat, sim.forcing, Val(C)
-                )
-            else
-                hrr_pull_moments_hydro_ka!(
-                    sim.backend, f_dst, f_src, fields.rho, fields.u, fields.p, grid, lat, sim.forcing, Val(C)
-                )
+    if !HasMHD && C == D
+        if sim.collision isa HRRCollision
+            @optional_timeit sim.timer "hrr_pull_moments" begin
+                if use_cpu_fast
+                    hrr_pull_moments_hydro_cpu!(
+                        f_dst, f_src, fields.rho, fields.u, fields.p, grid, lat, sim.forcing, vc
+                    )
+                else
+                    hrr_pull_moments_hydro_ka!(
+                        sim.backend, f_dst, f_src, fields.rho, fields.u, fields.p, grid, lat, sim.forcing, vc
+                    )
+                end
             end
-        end
-        @optional_timeit sim.timer "hrr_grad_u" begin
-            apply_velocity_bcs!(
-                fields.u, grid, sim.bcs, Val(C), sim.backend; use_ka = sim.use_ka_on_cpu
-            )
-            if use_cpu_fast
-                compute_grad_u_cpu!(sim.work.grad_u, fields.u, grid, Val(C))
-            else
-                compute_grad_u_ka!(sim.backend, sim.work.grad_u, fields.u, grid, Val(C))
+            @optional_timeit sim.timer "hrr_grad_u" begin
+                apply_velocity_bcs!(
+                    fields.u, grid, sim.bcs, vc, sim.backend; use_ka = sim.use_ka_on_cpu
+                )
+                if use_cpu_fast
+                    compute_grad_u_cpu!(sim.work.grad_u, fields.u, grid, vc)
+                else
+                    compute_grad_u_ka!(sim.backend, sim.work.grad_u, fields.u, grid, vc)
+                end
             end
-        end
-        @optional_timeit sim.timer "hrr_collide" begin
-            if use_cpu_fast
-                hrr_collide_hydro_cpu!(
-                    f_dst,
-                    fields.rho,
-                    fields.u,
-                    fields.p,
-                    sim.work.grad_u,
-                    grid,
-                    lat,
-                    sim.collision,
-                    sim.forcing,
-                    sim.forcing_scheme,
-                    sim.les,
-                    Val(C),
-                )
-            else
-                hrr_collide_hydro_ka!(
-                    sim.backend,
-                    f_dst,
-                    fields.rho,
-                    fields.u,
-                    fields.p,
-                    sim.work.grad_u,
-                    grid,
-                    lat,
-                    sim.collision,
-                    sim.forcing,
-                    sim.forcing_scheme,
-                    sim.les,
-                    Val(C),
-                )
+            @optional_timeit sim.timer "hrr_collide" begin
+                if use_cpu_fast
+                    hrr_collide_hydro_cpu!(
+                        f_dst, fields.rho, fields.u, fields.p, sim.work.grad_u,
+                        grid, lat, sim.collision, sim.forcing, sim.forcing_scheme, sim.les, vc,
+                    )
+                else
+                    hrr_collide_hydro_ka!(
+                        sim.backend, f_dst, fields.rho, fields.u, fields.p, sim.work.grad_u,
+                        grid, lat, sim.collision, sim.forcing, sim.forcing_scheme, sim.les, vc,
+                    )
+                end
+            end
+        else
+            @optional_timeit sim.timer "pull_collide" begin
+                if use_cpu_fast
+                    step_hydro_cpu!(
+                        f_dst, f_src, fields.rho, fields.u, fields.p,
+                        grid, lat, sim.collision, sim.forcing, sim.forcing_scheme, sim.les, vc,
+                    )
+                else
+                    step_hydro_ka!(
+                        sim.backend, f_dst, f_src, fields.rho, fields.u, fields.p,
+                        grid, lat, sim.collision, sim.forcing, sim.forcing_scheme, sim.les, vc,
+                    )
+                end
             end
         end
     else
-        @optional_timeit sim.timer "pull_collide" begin
-            if use_cpu_fast
-                step_hydro_cpu!(
-                    f_dst,
-                    f_src,
-                    fields.rho,
-                    fields.u,
-                    fields.p,
-                    grid,
-                    lat,
-                    sim.collision,
-                    sim.forcing,
-                    sim.forcing_scheme,
-                    sim.les,
-                    Val(C),
+        lat_t = sim.transverse_lattice
+        lat_m = sim.magnetic_lattice
+        vmhd = Val(HasMHD)
+        vsplit = Val(SplitB0)
+        inv_mu0 = sim.inv_mu0
+        tau_g = sim.tau_g
+
+        phi1_dst, phi1_src, phi2_dst, phi2_src = if C - D == 0
+            (nothing, nothing, nothing, nothing)
+        elseif C - D == 1
+            (active_dst(sim.state.phi[1], sim.parity), active_src(sim.state.phi[1], sim.parity), nothing, nothing)
+        else
+            (
+                active_dst(sim.state.phi[1], sim.parity),
+                active_src(sim.state.phi[1], sim.parity),
+                active_dst(sim.state.phi[2], sim.parity),
+                active_src(sim.state.phi[2], sim.parity),
+            )
+        end
+        g_dst = HasMHD ? active_dst(sim.state.g, sim.parity) : nothing
+        g_src = HasMHD ? active_src(sim.state.g, sim.parity) : nothing
+
+        @optional_timeit sim.timer "mhd_bcs" begin
+            if C - D >= 1 && phi1_src !== nothing
+                apply_transverse_bcs!(
+                    phi1_src, fields.rho, fields.u, fields.B, fields.B0, inv_mu0, grid, lat_t,
+                    sim.bcs, D + 1, vc, vmhd, vsplit, sim.backend; use_ka = sim.use_ka_on_cpu,
                 )
-            else
-                step_hydro_ka!(
-                    sim.backend,
-                    f_dst,
-                    f_src,
-                    fields.rho,
-                    fields.u,
-                    fields.p,
-                    grid,
-                    lat,
-                    sim.collision,
-                    sim.forcing,
-                    sim.forcing_scheme,
-                    sim.les,
-                    Val(C),
+            end
+            if C - D >= 2 && phi2_src !== nothing
+                apply_transverse_bcs!(
+                    phi2_src, fields.rho, fields.u, fields.B, fields.B0, inv_mu0, grid, lat_t,
+                    sim.bcs, D + 2, vc, vmhd, vsplit, sim.backend; use_ka = sim.use_ka_on_cpu,
                 )
+            end
+            if HasMHD && g_src !== nothing
+                apply_magnetic_bcs!(
+                    g_src, grid, lat_m, sim.bcs, vc, sim.backend; use_ka = sim.use_ka_on_cpu
+                )
+            end
+        end
+
+        if sim.collision isa HRRCollision
+            @optional_timeit sim.timer "hrr_pull_moments_mhd" begin
+                if use_cpu_fast
+                    hrr_pull_moments_mhd_cpu!(
+                        f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src,
+                        fields.rho, fields.u, fields.p, fields.B,
+                        grid, lat, lat_t, lat_m, sim.forcing, vc, vmhd,
+                    )
+                else
+                    hrr_pull_moments_mhd_ka!(
+                        sim.backend, f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src,
+                        fields.rho, fields.u, fields.p, fields.B,
+                        grid, lat, lat_t, lat_m, sim.forcing, vc, vmhd,
+                    )
+                end
+            end
+            @optional_timeit sim.timer "hrr_grad_u" begin
+                apply_velocity_bcs!(
+                    fields.u, grid, sim.bcs, vc, sim.backend; use_ka = sim.use_ka_on_cpu
+                )
+                if use_cpu_fast
+                    compute_grad_u_cpu!(sim.work.grad_u, fields.u, grid, vc)
+                else
+                    compute_grad_u_ka!(sim.backend, sim.work.grad_u, fields.u, grid, vc)
+                end
+            end
+            @optional_timeit sim.timer "hrr_collide_mhd" begin
+                if use_cpu_fast
+                    hrr_collide_mhd_cpu!(
+                        f_dst, phi1_dst, phi2_dst, g_dst,
+                        fields.rho, fields.u, fields.p, fields.B, fields.B0, sim.work.grad_u,
+                        grid, lat, lat_t, lat_m, sim.collision, tau_g, inv_mu0,
+                        sim.forcing, sim.forcing_scheme, sim.les, vc, vmhd, vsplit,
+                    )
+                else
+                    hrr_collide_mhd_ka!(
+                        sim.backend, f_dst, phi1_dst, phi2_dst, g_dst,
+                        fields.rho, fields.u, fields.p, fields.B, fields.B0, sim.work.grad_u,
+                        grid, lat, lat_t, lat_m, sim.collision, tau_g, inv_mu0,
+                        sim.forcing, sim.forcing_scheme, sim.les, vc, vmhd, vsplit,
+                    )
+                end
+            end
+        else
+            @optional_timeit sim.timer "pull_collide_mhd" begin
+                if use_cpu_fast
+                    step_mhd_cpu!(
+                        f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src,
+                        fields.rho, fields.u, fields.p, fields.B, fields.B0,
+                        grid, lat, lat_t, lat_m, sim.collision, tau_g, inv_mu0,
+                        sim.forcing, sim.forcing_scheme, sim.les, vc, vmhd, vsplit,
+                    )
+                else
+                    step_mhd_ka!(
+                        sim.backend, f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src,
+                        fields.rho, fields.u, fields.p, fields.B, fields.B0,
+                        grid, lat, lat_t, lat_m, sim.collision, tau_g, inv_mu0,
+                        sim.forcing, sim.forcing_scheme, sim.les, vc, vmhd, vsplit,
+                    )
+                end
             end
         end
     end
@@ -362,6 +621,16 @@ function step!(sim::Simulation{D, C, FT}) where {D, C, FT}
     sim.step += 1
     sim.t += sim.dt
     return sim
+end
+
+"""
+    total_magnetic_field(sim::Simulation) -> Array{FT}
+
+Return total magnetic field `B_tot = B₀ + B₁` (or `B` when no splitting is active) as a host `Array`.
+"""
+function total_magnetic_field(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, C, FT, HasMHD, SplitB0}
+    HasMHD || throw(ArgumentError("Simulation does not have MHD enabled"))
+    return SplitB0 ? (Array(sim.state.fields.B) .+ Array(sim.state.fields.B0)) : copy(Array(sim.state.fields.B))
 end
 
 """

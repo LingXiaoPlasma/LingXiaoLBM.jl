@@ -33,4 +33,9 @@ using LBM
     @testset "Poiseuille, Couette & Domain BCs" begin
         include("test_poiseuille_couette.jl")
     end
+
+    @testset "1D3C Alfvén Wave & MHD Field Splitting" begin
+        include("test_alfven_wave.jl")
+        include("test_field_splitting.jl")
+    end
 end

@@ -3,7 +3,11 @@ module Boundaries
 using Adapt: @adapt_structure
 using KernelAbstractions: @Const, @index, @kernel, CPU, KernelAbstractions, synchronize
 using StaticArrays: SMatrix, SVector
-using ..Equilibrium: compute_stress_deviator, equilibrium_hydro
+using ..Equilibrium:
+    compute_stress_deviator,
+    compute_transverse_flux,
+    equilibrium_hydro,
+    equilibrium_transverse
 using ..Grids: UniformGrid, cell_coord
 using ..Lattices: VelocitySet, hermite2
 using ..TimerUtils: @_cpu_batch, @_fma
@@ -17,6 +21,8 @@ export AbstractDomainBC,
     DomainBoundaries,
     materialize_bcs,
     apply_population_bcs!,
+    apply_transverse_bcs!,
+    apply_magnetic_bcs!,
     apply_velocity_bcs!
 
 abstract type AbstractDomainBC end
@@ -1433,6 +1439,786 @@ function apply_velocity_bcs!(
     _apply_face_vel_bc!(bcs.faces[4], u, grid, 2, 2, vc, backend, use_ka)
     _apply_face_vel_bc!(bcs.faces[5], u, grid, 3, 1, vc, backend, use_ka)
     _apply_face_vel_bc!(bcs.faces[6], u, grid, 3, 2, vc, backend, use_ka)
+    if use_ka || !(backend isa CPU)
+        synchronize(backend)
+    end
+    return nothing
+end
+
+# ------------------------------------------------------------------------------
+# Transverse auxiliary distribution ϕ_{a,k} boundary conditions (C > D)
+# ------------------------------------------------------------------------------
+@inline function _cell_phi_abb!(
+        phi_src,
+        rho_arr,
+        I_b::CartesianIndex{D},
+        lat_t::VelocitySet{D, Qt, FT},
+        u_wall_a::FT,
+        axis::Int,
+        inward_sign::Int,
+    ) where {D, Qt, FT}
+    rho_b = _get_rho(rho_arr, I_b)
+    pref = FT(2) * rho_b * u_wall_a
+    @inbounds for k in 1:Qt
+        if lat_t.c[axis, k] * inward_sign > 0
+            I_g = _shift_ci(I_b, lat_t, k)
+            ok = lat_t.opp[k]
+            val = @_fma(pref, lat_t.w[k], -_get_pop(phi_src, I_b, ok))
+            _set_pop!(phi_src, I_g, k, val)
+        end
+    end
+    return nothing
+end
+
+@inline function _cell_phi_reg_bc!(
+        phi_src,
+        rho_arr,
+        u_arr,
+        B_arr,
+        B0_arr,
+        inv_mu0::FT,
+        I_b::CartesianIndex{D},
+        lat_t::VelocitySet{D, Qt, FT},
+        spec,
+        axis::Int,
+        inward_sign::Int,
+        t1::Int,
+        t2::Int,
+        a_comp::Int,
+        vc::Val{C},
+        vmhd::Val{HasMHD},
+        vsplit::Val{SplitB0},
+    ) where {D, Qt, C, FT, HasMHD, SplitB0}
+    phi_known = SVector{Qt, FT}(
+        ntuple(Val(Qt)) do k
+            if lat_t.c[axis, k] * inward_sign <= 0
+                _get_pop(phi_src, _shift_ci(I_b, lat_t, k), k)
+            else
+                zero(FT)
+            end
+        end,
+    )
+
+    rho_b, u_b = if spec isa RegularizedOutflowBoundary
+        rho_out = spec.rho_out
+        u_adj = _read_u_vec(u_arr, _adj_interior_ci(I_b, axis, inward_sign), vc)
+        u_vec = spec.extrapolate_tangential ? u_adj : zero(SVector{C, FT})
+        (rho_out, u_vec)
+    else
+        u_w = _inflow_vec(spec, t1, t2, vc, FT)
+        (_get_rho(rho_arr, I_b), u_w)
+    end
+
+    B_b = HasMHD ? _read_u_vec(B_arr, I_b, vc) : zero(SVector{C, FT})
+    B0_b = (HasMHD && SplitB0) ? _read_u_vec(B0_arr, I_b, vc) : zero(SVector{C, FT})
+    @inbounds u_ba = u_b[a_comp]
+    @inbounds B_ba = B_b[a_comp]
+    @inbounds B0_ba = B0_b[a_comp]
+    flux_a = compute_transverse_flux(
+        rho_b, u_ba, u_b, B_ba, B_b, B0_ba, B0_b, inv_mu0, Val(D), vmhd, vsplit
+    )
+    rho_ua = rho_b * u_ba
+    phi_eq = SVector{Qt, FT}(
+        ntuple(k -> equilibrium_transverse(lat_t, k, rho_ua, flux_a), Val(Qt)),
+    )
+
+    @inbounds for k in 1:Qt
+        if lat_t.c[axis, k] * inward_sign > 0
+            ok = lat_t.opp[k]
+            phi_reg = phi_eq[k] - (phi_known[ok] - phi_eq[ok])
+            _set_pop!(phi_src, _shift_ci(I_b, lat_t, k), k, phi_reg)
+        end
+    end
+    return nothing
+end
+
+@kernel function _phi_abb_face_2d_kernel!(
+        phi_src, @Const(rho_arr), lat_t::VelocitySet{2, Qt, FT}, u_wall_a::FT,
+        h::Int, N_ax::Int, axis::Int, side::Int, inward_sign::Int
+    ) where {Qt, FT}
+    kt = @index(Global, Linear)
+    k_b = side == 1 ? (h + 1) : (h + N_ax)
+    I_b = _make_ci_2d(axis, k_b, h + kt)
+    _cell_phi_abb!(phi_src, rho_arr, I_b, lat_t, u_wall_a, axis, inward_sign)
+end
+
+@kernel function _phi_reg_arr_2d_kernel!(
+        phi_src, @Const(rho_arr), @Const(u_arr), B_arr, B0_arr, inv_mu0::FT,
+        lat_t::VelocitySet{2, Qt, FT}, @Const(prof), h::Int, N_ax::Int, axis::Int, side::Int,
+        inward_sign::Int, t2_dummy::Int, a_comp::Int, vc::Val{C}, vmhd::Val{HasMHD}, vsplit::Val{SplitB0}
+    ) where {Qt, FT, C, HasMHD, SplitB0}
+    kt = @index(Global, Linear)
+    k_b = side == 1 ? (h + 1) : (h + N_ax)
+    I_b = _make_ci_2d(axis, k_b, h + kt)
+    _cell_phi_reg_bc!(
+        phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, I_b, lat_t, prof,
+        axis, inward_sign, kt, t2_dummy, a_comp, vc, vmhd, vsplit,
+    )
+end
+
+@kernel function _phi_reg_const_2d_kernel!(
+        phi_src, @Const(rho_arr), @Const(u_arr), B_arr, B0_arr, inv_mu0::FT,
+        lat_t::VelocitySet{2, Qt, FT}, spec, h::Int, N_ax::Int, axis::Int, side::Int,
+        inward_sign::Int, t2_dummy::Int, a_comp::Int, vc::Val{C}, vmhd::Val{HasMHD}, vsplit::Val{SplitB0}
+    ) where {Qt, FT, C, HasMHD, SplitB0}
+    kt = @index(Global, Linear)
+    k_b = side == 1 ? (h + 1) : (h + N_ax)
+    I_b = _make_ci_2d(axis, k_b, h + kt)
+    _cell_phi_reg_bc!(
+        phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, I_b, lat_t, spec,
+        axis, inward_sign, kt, t2_dummy, a_comp, vc, vmhd, vsplit,
+    )
+end
+
+function _apply_face_phi_bc!(
+        ::PeriodicBoundary, phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_t,
+        axis::Int, side::Int, a_comp::Int, vc, vmhd, vsplit, backend, use_ka::Bool
+    )
+    return nothing
+end
+
+function _apply_face_phi_bc!(
+        bc::BounceBackBoundary, phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0,
+        grid::UniformGrid{1, FT}, lat_t::VelocitySet{1, Qt, FT},
+        axis::Int, side::Int, a_comp::Int, vc::Val{C}, vmhd, vsplit, backend, use_ka::Bool
+    ) where {Qt, FT, C}
+    h = grid.halo
+    k_b = side == 1 ? (h + 1) : (h + grid.N[1])
+    inward = side == 1 ? 1 : -1
+    @inbounds u_wa = FT(bc.u_wall[a_comp])
+    _cell_phi_abb!(phi_src, rho_arr, CartesianIndex(k_b), lat_t, u_wa, 1, inward)
+    return nothing
+end
+
+function _apply_face_phi_bc!(
+        bc::BounceBackBoundary, phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0,
+        grid::UniformGrid{2, FT}, lat_t::VelocitySet{2, Qt, FT},
+        axis::Int, side::Int, a_comp::Int, vc::Val{C}, vmhd, vsplit, backend, use_ka::Bool
+    ) where {Qt, FT, C}
+    h = grid.halo
+    N_ax = grid.N[axis]
+    t_ax = axis == 1 ? 2 : 1
+    Nt = grid.N[t_ax]
+    k_b = side == 1 ? (h + 1) : (h + N_ax)
+    inward = side == 1 ? 1 : -1
+    @inbounds u_wa = FT(bc.u_wall[a_comp])
+    if !use_ka && backend isa CPU && phi_src isa Array
+        @_cpu_batch for kt in 1:Nt
+            I_b = _make_ci_2d(axis, k_b, h + kt)
+            _cell_phi_abb!(phi_src, rho_arr, I_b, lat_t, u_wa, axis, inward)
+        end
+    else
+        k = _phi_abb_face_2d_kernel!(backend)
+        k(phi_src, rho_arr, lat_t, u_wa, h, N_ax, axis, side, inward; ndrange = (Nt,))
+    end
+    return nothing
+end
+
+function _apply_face_phi_bc!(
+        ::FreeSlipBoundary, phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0,
+        grid::UniformGrid{1, FT}, lat_t::VelocitySet{1, Qt, FT},
+        axis::Int, side::Int, a_comp::Int, vc::Val{C}, vmhd, vsplit, backend, use_ka::Bool
+    ) where {Qt, FT, C}
+    h = grid.halo
+    k_b = side == 1 ? (h + 1) : (h + grid.N[1])
+    inward = side == 1 ? 1 : -1
+    refl = _specular_map(lat_t, 1)
+    _cell_free_slip!(phi_src, CartesianIndex(k_b), lat_t, refl, 1, inward)
+    return nothing
+end
+
+function _apply_face_phi_bc!(
+        ::FreeSlipBoundary, phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0,
+        grid::UniformGrid{2, FT}, lat_t::VelocitySet{2, Qt, FT},
+        axis::Int, side::Int, a_comp::Int, vc::Val{C}, vmhd, vsplit, backend, use_ka::Bool
+    ) where {Qt, FT, C}
+    _apply_face_pop_bc!(FreeSlipBoundary(), phi_src, rho_arr, u_arr, grid, lat_t, axis, side, vc, backend, use_ka)
+    return nothing
+end
+
+function _apply_face_phi_bc!(
+        bc::Union{RegularizedInflowBoundary, RegularizedOutflowBoundary},
+        phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0::FT,
+        grid::UniformGrid{1, FT}, lat_t::VelocitySet{1, Qt, FT},
+        axis::Int, side::Int, a_comp::Int, vc::Val{C}, vmhd::Val{HasMHD}, vsplit::Val{SplitB0}, backend, use_ka::Bool
+    ) where {Qt, FT, C, HasMHD, SplitB0}
+    h = grid.halo
+    k_b = side == 1 ? (h + 1) : (h + grid.N[1])
+    inward = side == 1 ? 1 : -1
+    spec = _pop_reg_spec(bc)
+    _cell_phi_reg_bc!(
+        phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, CartesianIndex(k_b), lat_t, spec,
+        1, inward, 1, 1, a_comp, vc, vmhd, vsplit,
+    )
+    return nothing
+end
+
+function _apply_face_phi_bc!(
+        bc::Union{RegularizedInflowBoundary, RegularizedOutflowBoundary},
+        phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0::FT,
+        grid::UniformGrid{2, FT}, lat_t::VelocitySet{2, Qt, FT},
+        axis::Int, side::Int, a_comp::Int, vc::Val{C}, vmhd::Val{HasMHD}, vsplit::Val{SplitB0}, backend, use_ka::Bool
+    ) where {Qt, FT, C, HasMHD, SplitB0}
+    h = grid.halo
+    N_ax = grid.N[axis]
+    t_ax = axis == 1 ? 2 : 1
+    Nt = grid.N[t_ax]
+    k_b = side == 1 ? (h + 1) : (h + N_ax)
+    inward = side == 1 ? 1 : -1
+    spec = _pop_reg_spec(bc)
+    if !use_ka && backend isa CPU && phi_src isa Array
+        @_cpu_batch for kt in 1:Nt
+            I_b = _make_ci_2d(axis, k_b, h + kt)
+            _cell_phi_reg_bc!(
+                phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, I_b, lat_t, spec,
+                axis, inward, kt, 1, a_comp, vc, vmhd, vsplit,
+            )
+        end
+    else
+        k = spec isa AbstractArray ? _phi_reg_arr_2d_kernel!(backend) : _phi_reg_const_2d_kernel!(backend)
+        k(
+            phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, lat_t, spec,
+            h, N_ax, axis, side, inward, 1, a_comp, vc, vmhd, vsplit; ndrange = (Nt,),
+        )
+    end
+    return nothing
+end
+
+@inline _apply_phi_wall_only!(
+    bc::Union{BounceBackBoundary, FreeSlipBoundary},
+    phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_t, ax, side, a_comp, vc, vmhd, vsplit, backend, use_ka
+) = _apply_face_phi_bc!(bc, phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_t, ax, side, a_comp, vc, vmhd, vsplit, backend, use_ka)
+@inline _apply_phi_wall_only!(::AbstractDomainBC, phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_t, ax, side, a_comp, vc, vmhd, vsplit, backend, use_ka) = nothing
+
+@inline _apply_phi_open_only!(
+    bc::Union{RegularizedInflowBoundary, RegularizedOutflowBoundary},
+    phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_t, ax, side, a_comp, vc, vmhd, vsplit, backend, use_ka
+) = _apply_face_phi_bc!(bc, phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_t, ax, side, a_comp, vc, vmhd, vsplit, backend, use_ka)
+@inline _apply_phi_open_only!(::AbstractDomainBC, phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_t, ax, side, a_comp, vc, vmhd, vsplit, backend, use_ka) = nothing
+
+"""
+    apply_transverse_bcs!(phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_t,
+                          bcs, a_comp, vc, vmhd, vsplit, backend; use_ka=false)
+
+Apply ghost halo boundary conditions for transverse auxiliary momentum distribution `ϕ_{a,k}`.
+"""
+function apply_transverse_bcs!(
+        phi_src::AbstractArray{FT},
+        rho_arr::AbstractArray{FT},
+        u_arr::AbstractArray{FT},
+        B_arr::AbstractArray{FT},
+        B0_arr::AbstractArray{FT},
+        inv_mu0::FT,
+        grid::UniformGrid{1, FT},
+        lat_t::VelocitySet{1, Qt, FT},
+        bcs::DomainBoundaries{1},
+        a_comp::Int,
+        vc::Val{C},
+        vmhd::Val{HasMHD},
+        vsplit::Val{SplitB0},
+        backend;
+        use_ka::Bool = false,
+    ) where {Qt, FT, C, HasMHD, SplitB0}
+    if bcs.faces[1] isa PeriodicBoundary
+        _apply_periodic_sweep!(phi_src, grid, Qt, backend, use_ka)
+    else
+        _apply_face_phi_bc!(bcs.faces[1], phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_t, 1, 1, a_comp, vc, vmhd, vsplit, backend, use_ka)
+        _apply_face_phi_bc!(bcs.faces[2], phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_t, 1, 2, a_comp, vc, vmhd, vsplit, backend, use_ka)
+    end
+    if use_ka || !(backend isa CPU)
+        synchronize(backend)
+    end
+    return nothing
+end
+
+function apply_transverse_bcs!(
+        phi_src::AbstractArray{FT},
+        rho_arr::AbstractArray{FT},
+        u_arr::AbstractArray{FT},
+        B_arr::AbstractArray{FT},
+        B0_arr::AbstractArray{FT},
+        inv_mu0::FT,
+        grid::UniformGrid{2, FT},
+        lat_t::VelocitySet{2, Qt, FT},
+        bcs::DomainBoundaries{2},
+        a_comp::Int,
+        vc::Val{C},
+        vmhd::Val{HasMHD},
+        vsplit::Val{SplitB0},
+        backend;
+        use_ka::Bool = false,
+    ) where {Qt, FT, C, HasMHD, SplitB0}
+    per_x = bcs.faces[1] isa PeriodicBoundary
+    per_y = bcs.faces[3] isa PeriodicBoundary
+    if per_x || per_y
+        _apply_periodic_sweep!(phi_src, grid, Qt, backend, use_ka; per_x = per_x, per_y = per_y)
+    end
+    _apply_phi_wall_only!(bcs.faces[1], phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_t, 1, 1, a_comp, vc, vmhd, vsplit, backend, use_ka)
+    _apply_phi_wall_only!(bcs.faces[2], phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_t, 1, 2, a_comp, vc, vmhd, vsplit, backend, use_ka)
+    _apply_phi_wall_only!(bcs.faces[3], phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_t, 2, 1, a_comp, vc, vmhd, vsplit, backend, use_ka)
+    _apply_phi_wall_only!(bcs.faces[4], phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_t, 2, 2, a_comp, vc, vmhd, vsplit, backend, use_ka)
+    _apply_phi_open_only!(bcs.faces[1], phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_t, 1, 1, a_comp, vc, vmhd, vsplit, backend, use_ka)
+    _apply_phi_open_only!(bcs.faces[2], phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_t, 1, 2, a_comp, vc, vmhd, vsplit, backend, use_ka)
+    _apply_phi_open_only!(bcs.faces[3], phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_t, 2, 1, a_comp, vc, vmhd, vsplit, backend, use_ka)
+    _apply_phi_open_only!(bcs.faces[4], phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_t, 2, 2, a_comp, vc, vmhd, vsplit, backend, use_ka)
+    if use_ka || !(backend isa CPU)
+        synchronize(backend)
+    end
+    return nothing
+end
+
+# ------------------------------------------------------------------------------
+# Dellar vector magnetic distribution g_k boundary conditions
+# ------------------------------------------------------------------------------
+@inline _get_mag(g, I::CartesianIndex{1}, k::Int, c::Int) = @inbounds g[I[1], k, c]
+@inline _get_mag(g, I::CartesianIndex{2}, k::Int, c::Int) = @inbounds g[I[1], I[2], k, c]
+@inline _get_mag(g, I::CartesianIndex{3}, k::Int, c::Int) = @inbounds g[I[1], I[2], I[3], k, c]
+
+@inline _set_mag!(g, I::CartesianIndex{1}, k::Int, c::Int, v) = (@inbounds g[I[1], k, c] = v; nothing)
+@inline _set_mag!(g, I::CartesianIndex{2}, k::Int, c::Int, v) = (@inbounds g[I[1], I[2], k, c] = v; nothing)
+@inline _set_mag!(g, I::CartesianIndex{3}, k::Int, c::Int, v) = (@inbounds g[I[1], I[2], I[3], k, c] = v; nothing)
+
+function _periodic_fill_mag_axis1_cpu!(arr::Array{FT}, grid::UniformGrid{1, FT}, Qm::Int, C_mag::Int) where {FT}
+    h = grid.halo
+    Nx = grid.N[1]
+    @inbounds for c in 1:C_mag, k in 1:Qm, g in 1:h
+        arr[g, k, c] = arr[g + Nx, k, c]
+        arr[h + Nx + g, k, c] = arr[h + g, k, c]
+    end
+    return nothing
+end
+
+function _periodic_fill_mag_axis1_cpu!(arr::Array{FT}, grid::UniformGrid{2, FT}, Qm::Int, C_mag::Int) where {FT}
+    h = grid.halo
+    Nx = grid.N[1]
+    Ny_tot = grid.N_tot[2]
+    @_cpu_batch for iy in 1:Ny_tot
+        @inbounds for c in 1:C_mag, k in 1:Qm, g in 1:h
+            arr[g, iy, k, c] = arr[g + Nx, iy, k, c]
+            arr[h + Nx + g, iy, k, c] = arr[h + g, iy, k, c]
+        end
+    end
+    return nothing
+end
+
+function _periodic_fill_mag_axis2_cpu!(arr::Array{FT}, grid::UniformGrid{2, FT}, Qm::Int, C_mag::Int) where {FT}
+    h = grid.halo
+    Nx_tot = grid.N_tot[1]
+    Ny = grid.N[2]
+    @_cpu_batch for ix in 1:Nx_tot
+        @inbounds for c in 1:C_mag, k in 1:Qm, g in 1:h
+            arr[ix, g, k, c] = arr[ix, g + Ny, k, c]
+            arr[ix, h + Ny + g, k, c] = arr[ix, h + g, k, c]
+        end
+    end
+    return nothing
+end
+
+function _periodic_fill_mag_axis1_cpu!(arr::Array{FT}, grid::UniformGrid{3, FT}, Qm::Int, C_mag::Int) where {FT}
+    h = grid.halo
+    Nx = grid.N[1]
+    Ny_tot = grid.N_tot[2]
+    Nz_tot = grid.N_tot[3]
+    @_cpu_batch for iz in 1:Nz_tot
+        @inbounds for c in 1:C_mag, k in 1:Qm, iy in 1:Ny_tot, g in 1:h
+            arr[g, iy, iz, k, c] = arr[g + Nx, iy, iz, k, c]
+            arr[h + Nx + g, iy, iz, k, c] = arr[h + g, iy, iz, k, c]
+        end
+    end
+    return nothing
+end
+
+function _periodic_fill_mag_axis2_cpu!(arr::Array{FT}, grid::UniformGrid{3, FT}, Qm::Int, C_mag::Int) where {FT}
+    h = grid.halo
+    Nx_tot = grid.N_tot[1]
+    Ny = grid.N[2]
+    Nz_tot = grid.N_tot[3]
+    @_cpu_batch for iz in 1:Nz_tot
+        @inbounds for c in 1:C_mag, k in 1:Qm, g in 1:h, ix in 1:Nx_tot
+            arr[ix, g, iz, k, c] = arr[ix, g + Ny, iz, k, c]
+            arr[ix, h + Ny + g, iz, k, c] = arr[ix, h + g, iz, k, c]
+        end
+    end
+    return nothing
+end
+
+function _periodic_fill_mag_axis3_cpu!(arr::Array{FT}, grid::UniformGrid{3, FT}, Qm::Int, C_mag::Int) where {FT}
+    h = grid.halo
+    Nx_tot = grid.N_tot[1]
+    Ny_tot = grid.N_tot[2]
+    Nz = grid.N[3]
+    @_cpu_batch for iy in 1:Ny_tot
+        @inbounds for c in 1:C_mag, k in 1:Qm, g in 1:h, ix in 1:Nx_tot
+            arr[ix, iy, g, k, c] = arr[ix, iy, g + Nz, k, c]
+            arr[ix, iy, h + Nz + g, k, c] = arr[ix, iy, h + g, k, c]
+        end
+    end
+    return nothing
+end
+
+@kernel function _periodic_mag_axis1_1d_kernel!(arr, h::Int, Nx::Int, Qm::Int, C_mag::Int)
+    g = @index(Global, Linear)
+    @inbounds for c in 1:C_mag, k in 1:Qm
+        arr[g, k, c] = arr[g + Nx, k, c]
+        arr[h + Nx + g, k, c] = arr[h + g, k, c]
+    end
+end
+
+@kernel function _periodic_mag_axis1_2d_kernel!(arr, h::Int, Nx::Int, Qm::Int, C_mag::Int)
+    g, iy = @index(Global, NTuple)
+    @inbounds for c in 1:C_mag, k in 1:Qm
+        arr[g, iy, k, c] = arr[g + Nx, iy, k, c]
+        arr[h + Nx + g, iy, k, c] = arr[h + g, iy, k, c]
+    end
+end
+
+@kernel function _periodic_mag_axis2_2d_kernel!(arr, h::Int, Ny::Int, Qm::Int, C_mag::Int)
+    ix, g = @index(Global, NTuple)
+    @inbounds for c in 1:C_mag, k in 1:Qm
+        arr[ix, g, k, c] = arr[ix, g + Ny, k, c]
+        arr[ix, h + Ny + g, k, c] = arr[ix, h + g, k, c]
+    end
+end
+
+@kernel function _periodic_mag_axis1_3d_kernel!(arr, h::Int, Nx::Int, Qm::Int, C_mag::Int)
+    g, iy, iz = @index(Global, NTuple)
+    @inbounds for c in 1:C_mag, k in 1:Qm
+        arr[g, iy, iz, k, c] = arr[g + Nx, iy, iz, k, c]
+        arr[h + Nx + g, iy, iz, k, c] = arr[h + g, iy, iz, k, c]
+    end
+end
+
+@kernel function _periodic_mag_axis2_3d_kernel!(arr, h::Int, Ny::Int, Qm::Int, C_mag::Int)
+    ix, g, iz = @index(Global, NTuple)
+    @inbounds for c in 1:C_mag, k in 1:Qm
+        arr[ix, g, iz, k, c] = arr[ix, g + Ny, iz, k, c]
+        arr[ix, h + Ny + g, iz, k, c] = arr[ix, h + g, iz, k, c]
+    end
+end
+
+@kernel function _periodic_mag_axis3_3d_kernel!(arr, h::Int, Nz::Int, Qm::Int, C_mag::Int)
+    ix, iy, g = @index(Global, NTuple)
+    @inbounds for c in 1:C_mag, k in 1:Qm
+        arr[ix, iy, g, k, c] = arr[ix, iy, g + Nz, k, c]
+        arr[ix, iy, h + Nz + g, k, c] = arr[ix, iy, h + g, k, c]
+    end
+end
+
+function _apply_periodic_mag_sweep!(
+        arr::AbstractArray{FT}, grid::UniformGrid{1, FT}, Qm::Int, C_mag::Int, backend, use_ka::Bool
+    ) where {FT}
+    if !use_ka && backend isa CPU && arr isa Array
+        _periodic_fill_mag_axis1_cpu!(arr, grid, Qm, C_mag)
+    else
+        k1 = _periodic_mag_axis1_1d_kernel!(backend)
+        k1(arr, grid.halo, grid.N[1], Qm, C_mag; ndrange = (grid.halo,))
+    end
+    return nothing
+end
+
+function _apply_periodic_mag_sweep!(
+        arr::AbstractArray{FT}, grid::UniformGrid{2, FT}, Qm::Int, C_mag::Int, backend, use_ka::Bool;
+        per_x::Bool = true, per_y::Bool = true,
+    ) where {FT}
+    if !use_ka && backend isa CPU && arr isa Array
+        per_x && _periodic_fill_mag_axis1_cpu!(arr, grid, Qm, C_mag)
+        per_y && _periodic_fill_mag_axis2_cpu!(arr, grid, Qm, C_mag)
+    else
+        if per_x
+            k1 = _periodic_mag_axis1_2d_kernel!(backend)
+            k1(arr, grid.halo, grid.N[1], Qm, C_mag; ndrange = (grid.halo, grid.N_tot[2]))
+        end
+        if per_y
+            k2 = _periodic_mag_axis2_2d_kernel!(backend)
+            k2(arr, grid.halo, grid.N[2], Qm, C_mag; ndrange = (grid.N_tot[1], grid.halo))
+        end
+    end
+    return nothing
+end
+
+function _apply_periodic_mag_sweep!(
+        arr::AbstractArray{FT}, grid::UniformGrid{3, FT}, Qm::Int, C_mag::Int, backend, use_ka::Bool;
+        per_x::Bool = true, per_y::Bool = true, per_z::Bool = true,
+    ) where {FT}
+    if !use_ka && backend isa CPU && arr isa Array
+        per_x && _periodic_fill_mag_axis1_cpu!(arr, grid, Qm, C_mag)
+        per_y && _periodic_fill_mag_axis2_cpu!(arr, grid, Qm, C_mag)
+        per_z && _periodic_fill_mag_axis3_cpu!(arr, grid, Qm, C_mag)
+    else
+        if per_x
+            k1 = _periodic_mag_axis1_3d_kernel!(backend)
+            k1(arr, grid.halo, grid.N[1], Qm, C_mag; ndrange = (grid.halo, grid.N_tot[2], grid.N_tot[3]))
+        end
+        if per_y
+            k2 = _periodic_mag_axis2_3d_kernel!(backend)
+            k2(arr, grid.halo, grid.N[2], Qm, C_mag; ndrange = (grid.N_tot[1], grid.halo, grid.N_tot[3]))
+        end
+        if per_z
+            k3 = _periodic_mag_axis3_3d_kernel!(backend)
+            k3(arr, grid.halo, grid.N[3], Qm, C_mag; ndrange = (grid.N_tot[1], grid.N_tot[2], grid.halo))
+        end
+    end
+    return nothing
+end
+
+@inline function _cell_mag_face_bc!(
+        g_src,
+        I_b::CartesianIndex{D},
+        lat_m::VelocitySet{D, Qm, FT},
+        refl::SVector{Qm, Int},
+        ::BounceBackBoundary,
+        axis::Int,
+        inward_sign::Int,
+        ::Val{C},
+    ) where {D, Qm, C, FT}
+    @inbounds for k in 1:Qm
+        if lat_m.c[axis, k] * inward_sign > 0
+            I_g = _shift_ci(I_b, lat_m, k)
+            ok = lat_m.opp[k]
+            for c in 1:C
+                _set_mag!(g_src, I_g, k, c, -_get_mag(g_src, I_b, ok, c))
+            end
+        end
+    end
+    return nothing
+end
+
+@inline function _cell_mag_face_bc!(
+        g_src,
+        I_b::CartesianIndex{D},
+        lat_m::VelocitySet{D, Qm, FT},
+        refl::SVector{Qm, Int},
+        ::FreeSlipBoundary,
+        axis::Int,
+        inward_sign::Int,
+        ::Val{C},
+    ) where {D, Qm, C, FT}
+    @inbounds for k in 1:Qm
+        if lat_m.c[axis, k] * inward_sign > 0
+            I_g = _shift_ci(I_b, lat_m, k)
+            I_tan = _shift_tan_ci(I_b, lat_m, axis, k)
+            ok = lat_m.opp[k]
+            rk = refl[k]
+            for c in 1:C
+                val = c == axis ? -_get_mag(g_src, I_b, ok, c) : _get_mag(g_src, I_tan, rk, c)
+                _set_mag!(g_src, I_g, k, c, val)
+            end
+        end
+    end
+    return nothing
+end
+
+@inline function _cell_mag_face_bc!(
+        g_src,
+        I_b::CartesianIndex{D},
+        lat_m::VelocitySet{D, Qm, FT},
+        refl::SVector{Qm, Int},
+        ::Val{:mag_extrapolate},
+        axis::Int,
+        inward_sign::Int,
+        ::Val{C},
+    ) where {D, Qm, C, FT}
+    @inbounds for k in 1:Qm
+        if lat_m.c[axis, k] * inward_sign > 0
+            I_g = _shift_ci(I_b, lat_m, k)
+            for c in 1:C
+                _set_mag!(g_src, I_g, k, c, _get_mag(g_src, I_b, k, c))
+            end
+        end
+    end
+    return nothing
+end
+
+@inline _mag_bc_spec(bc::Union{BounceBackBoundary, FreeSlipBoundary}) = bc
+@inline _mag_bc_spec(::Union{RegularizedInflowBoundary, RegularizedOutflowBoundary}) = Val(:mag_extrapolate)
+
+@kernel function _mag_face_2d_kernel!(
+        g_src, lat_m::VelocitySet{2, Qm, FT}, refl::SVector{Qm, Int}, mspec,
+        h::Int, N_ax::Int, axis::Int, side::Int, inward_sign::Int, vc::Val{C}
+    ) where {Qm, FT, C}
+    kt = @index(Global, Linear)
+    k_b = side == 1 ? (h + 1) : (h + N_ax)
+    I_b = _make_ci_2d(axis, k_b, h + kt)
+    _cell_mag_face_bc!(g_src, I_b, lat_m, refl, mspec, axis, inward_sign, vc)
+end
+
+@kernel function _mag_face_3d_kernel!(
+        g_src, lat_m::VelocitySet{3, Qm, FT}, refl::SVector{Qm, Int}, mspec,
+        h::Int, N_ax::Int, axis::Int, side::Int, inward_sign::Int, vc::Val{C}
+    ) where {Qm, FT, C}
+    k1, k2 = @index(Global, NTuple)
+    k_b = side == 1 ? (h + 1) : (h + N_ax)
+    I_b = _make_ci_3d(axis, k_b, h + k1, h + k2)
+    _cell_mag_face_bc!(g_src, I_b, lat_m, refl, mspec, axis, inward_sign, vc)
+end
+
+function _apply_face_mag_bc!(
+        ::PeriodicBoundary, g_src, grid, lat_m, axis::Int, side::Int, vc, backend, use_ka::Bool
+    )
+    return nothing
+end
+
+function _apply_face_mag_bc!(
+        bc::NonPeriodicDomainBC, g_src, grid::UniformGrid{1, FT}, lat_m::VelocitySet{1, Qm, FT},
+        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool
+    ) where {Qm, FT, C}
+    h = grid.halo
+    k_b = side == 1 ? (h + 1) : (h + grid.N[1])
+    inward = side == 1 ? 1 : -1
+    refl = _specular_map(lat_m, 1)
+    mspec = _mag_bc_spec(bc)
+    _cell_mag_face_bc!(g_src, CartesianIndex(k_b), lat_m, refl, mspec, 1, inward, vc)
+    return nothing
+end
+
+function _apply_face_mag_bc!(
+        bc::NonPeriodicDomainBC, g_src, grid::UniformGrid{2, FT}, lat_m::VelocitySet{2, Qm, FT},
+        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool
+    ) where {Qm, FT, C}
+    h = grid.halo
+    N_ax = grid.N[axis]
+    t_ax = axis == 1 ? 2 : 1
+    Nt = grid.N[t_ax]
+    k_b = side == 1 ? (h + 1) : (h + N_ax)
+    inward = side == 1 ? 1 : -1
+    refl = _specular_map(lat_m, axis)
+    mspec = _mag_bc_spec(bc)
+    if !use_ka && backend isa CPU && g_src isa Array
+        @_cpu_batch for kt in 1:Nt
+            I_b = _make_ci_2d(axis, k_b, h + kt)
+            _cell_mag_face_bc!(g_src, I_b, lat_m, refl, mspec, axis, inward, vc)
+        end
+    else
+        k = _mag_face_2d_kernel!(backend)
+        k(g_src, lat_m, refl, mspec, h, N_ax, axis, side, inward, vc; ndrange = (Nt,))
+    end
+    return nothing
+end
+
+function _apply_face_mag_bc!(
+        bc::NonPeriodicDomainBC, g_src, grid::UniformGrid{3, FT}, lat_m::VelocitySet{3, Qm, FT},
+        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool
+    ) where {Qm, FT, C}
+    h = grid.halo
+    N_ax = grid.N[axis]
+    t1, t2 = axis == 1 ? (2, 3) : (axis == 2 ? (1, 3) : (1, 2))
+    N1, N2 = grid.N[t1], grid.N[t2]
+    k_b = side == 1 ? (h + 1) : (h + N_ax)
+    inward = side == 1 ? 1 : -1
+    refl = _specular_map(lat_m, axis)
+    mspec = _mag_bc_spec(bc)
+    if !use_ka && backend isa CPU && g_src isa Array
+        @_cpu_batch for lin in 1:(N1 * N2)
+            k1 = mod1(lin, N1)
+            k2 = fld1(lin, N1)
+            I_b = _make_ci_3d(axis, k_b, h + k1, h + k2)
+            _cell_mag_face_bc!(g_src, I_b, lat_m, refl, mspec, axis, inward, vc)
+        end
+    else
+        k = _mag_face_3d_kernel!(backend)
+        k(g_src, lat_m, refl, mspec, h, N_ax, axis, side, inward, vc; ndrange = (N1, N2))
+    end
+    return nothing
+end
+
+@inline _apply_mag_wall_only!(
+    bc::Union{BounceBackBoundary, FreeSlipBoundary}, g_src, grid, lat_m, ax, side, vc, backend, use_ka
+) = _apply_face_mag_bc!(bc, g_src, grid, lat_m, ax, side, vc, backend, use_ka)
+@inline _apply_mag_wall_only!(::AbstractDomainBC, g_src, grid, lat_m, ax, side, vc, backend, use_ka) = nothing
+
+@inline _apply_mag_open_only!(
+    bc::Union{RegularizedInflowBoundary, RegularizedOutflowBoundary}, g_src, grid, lat_m, ax, side, vc, backend, use_ka
+) = _apply_face_mag_bc!(bc, g_src, grid, lat_m, ax, side, vc, backend, use_ka)
+@inline _apply_mag_open_only!(::AbstractDomainBC, g_src, grid, lat_m, ax, side, vc, backend, use_ka) = nothing
+
+"""
+    apply_magnetic_bcs!(g_src, grid, lat_m, bcs, vc, backend; use_ka=false)
+
+Apply ghost halo boundary conditions for Dellar's vector magnetic distribution `g_k`.
+"""
+function apply_magnetic_bcs!(
+        g_src::AbstractArray{FT},
+        grid::UniformGrid{1, FT},
+        lat_m::VelocitySet{1, Qm, FT},
+        bcs::DomainBoundaries{1},
+        vc::Val{C},
+        backend;
+        use_ka::Bool = false,
+    ) where {Qm, FT, C}
+    C_mag = size(g_src, 3)
+    if bcs.faces[1] isa PeriodicBoundary
+        _apply_periodic_mag_sweep!(g_src, grid, Qm, C_mag, backend, use_ka)
+    else
+        _apply_face_mag_bc!(bcs.faces[1], g_src, grid, lat_m, 1, 1, vc, backend, use_ka)
+        _apply_face_mag_bc!(bcs.faces[2], g_src, grid, lat_m, 1, 2, vc, backend, use_ka)
+    end
+    if use_ka || !(backend isa CPU)
+        synchronize(backend)
+    end
+    return nothing
+end
+
+function apply_magnetic_bcs!(
+        g_src::AbstractArray{FT},
+        grid::UniformGrid{2, FT},
+        lat_m::VelocitySet{2, Qm, FT},
+        bcs::DomainBoundaries{2},
+        vc::Val{C},
+        backend;
+        use_ka::Bool = false,
+    ) where {Qm, FT, C}
+    C_mag = size(g_src, 4)
+    per_x = bcs.faces[1] isa PeriodicBoundary
+    per_y = bcs.faces[3] isa PeriodicBoundary
+    if per_x || per_y
+        _apply_periodic_mag_sweep!(
+            g_src, grid, Qm, C_mag, backend, use_ka; per_x = per_x, per_y = per_y
+        )
+    end
+    _apply_mag_wall_only!(bcs.faces[1], g_src, grid, lat_m, 1, 1, vc, backend, use_ka)
+    _apply_mag_wall_only!(bcs.faces[2], g_src, grid, lat_m, 1, 2, vc, backend, use_ka)
+    _apply_mag_wall_only!(bcs.faces[3], g_src, grid, lat_m, 2, 1, vc, backend, use_ka)
+    _apply_mag_wall_only!(bcs.faces[4], g_src, grid, lat_m, 2, 2, vc, backend, use_ka)
+    _apply_mag_open_only!(bcs.faces[1], g_src, grid, lat_m, 1, 1, vc, backend, use_ka)
+    _apply_mag_open_only!(bcs.faces[2], g_src, grid, lat_m, 1, 2, vc, backend, use_ka)
+    _apply_mag_open_only!(bcs.faces[3], g_src, grid, lat_m, 2, 1, vc, backend, use_ka)
+    _apply_mag_open_only!(bcs.faces[4], g_src, grid, lat_m, 2, 2, vc, backend, use_ka)
+    if use_ka || !(backend isa CPU)
+        synchronize(backend)
+    end
+    return nothing
+end
+
+function apply_magnetic_bcs!(
+        g_src::AbstractArray{FT},
+        grid::UniformGrid{3, FT},
+        lat_m::VelocitySet{3, Qm, FT},
+        bcs::DomainBoundaries{3},
+        vc::Val{C},
+        backend;
+        use_ka::Bool = false,
+    ) where {Qm, FT, C}
+    C_mag = size(g_src, 5)
+    per_x = bcs.faces[1] isa PeriodicBoundary
+    per_y = bcs.faces[3] isa PeriodicBoundary
+    per_z = bcs.faces[5] isa PeriodicBoundary
+    if per_x || per_y || per_z
+        _apply_periodic_mag_sweep!(
+            g_src, grid, Qm, C_mag, backend, use_ka; per_x = per_x, per_y = per_y, per_z = per_z
+        )
+    end
+    _apply_mag_wall_only!(bcs.faces[1], g_src, grid, lat_m, 1, 1, vc, backend, use_ka)
+    _apply_mag_wall_only!(bcs.faces[2], g_src, grid, lat_m, 1, 2, vc, backend, use_ka)
+    _apply_mag_wall_only!(bcs.faces[3], g_src, grid, lat_m, 2, 1, vc, backend, use_ka)
+    _apply_mag_wall_only!(bcs.faces[4], g_src, grid, lat_m, 2, 2, vc, backend, use_ka)
+    _apply_mag_wall_only!(bcs.faces[5], g_src, grid, lat_m, 3, 1, vc, backend, use_ka)
+    _apply_mag_wall_only!(bcs.faces[6], g_src, grid, lat_m, 3, 2, vc, backend, use_ka)
+    _apply_mag_open_only!(bcs.faces[1], g_src, grid, lat_m, 1, 1, vc, backend, use_ka)
+    _apply_mag_open_only!(bcs.faces[2], g_src, grid, lat_m, 1, 2, vc, backend, use_ka)
+    _apply_mag_open_only!(bcs.faces[3], g_src, grid, lat_m, 2, 1, vc, backend, use_ka)
+    _apply_mag_open_only!(bcs.faces[4], g_src, grid, lat_m, 2, 2, vc, backend, use_ka)
+    _apply_mag_open_only!(bcs.faces[5], g_src, grid, lat_m, 3, 1, vc, backend, use_ka)
+    _apply_mag_open_only!(bcs.faces[6], g_src, grid, lat_m, 3, 2, vc, backend, use_ka)
     if use_ka || !(backend isa CPU)
         synchronize(backend)
     end

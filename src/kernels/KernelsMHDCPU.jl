@@ -1,0 +1,712 @@
+module KernelsMHDCPU
+
+using StaticArrays: SMatrix, SVector
+using ..Collisions:
+    AbstractCollisionModel,
+    collide_cell,
+    collide_magnetic,
+    collide_transverse,
+    collision_tau
+using ..Equilibrium: compute_transverse_flux
+using ..Forcing: AbstractForcing, AbstractForcingScheme, eval_body_force
+using ..Grids: UniformGrid, interior_range
+using ..KernelsHydroCPU:
+    _pull_pop,
+    _read_grad_u,
+    _read_pop,
+    _read_scalar,
+    _read_vec,
+    _write_pop!,
+    _write_scalar!,
+    _write_vec!
+using ..Lattices: VelocitySet
+using ..Moments:
+    extract_hydro_moments,
+    extract_magnetic_moment,
+    extract_transverse_moment
+using ..TimerUtils: @_cpu_batch
+using ..TurbulenceLES: AbstractTurbulenceModel
+
+export _pull_mag,
+    _read_mag,
+    _write_mag!,
+    _cell_pull_collide_mhd!,
+    _cell_hrr_pull_moments_mhd!,
+    _cell_hrr_collide_mhd!,
+    step_mhd_cpu!,
+    hrr_pull_moments_mhd_cpu!,
+    hrr_collide_mhd_cpu!
+
+@inline _pull_mag_at(src, lat::VelocitySet{1}, I::CartesianIndex{1}, k::Int, a::Int) =
+    @inbounds src[I[1] - lat.c[1, k], k, a]
+@inline _pull_mag_at(src, lat::VelocitySet{2}, I::CartesianIndex{2}, k::Int, a::Int) =
+    @inbounds src[I[1] - lat.c[1, k], I[2] - lat.c[2, k], k, a]
+@inline _pull_mag_at(src, lat::VelocitySet{3}, I::CartesianIndex{3}, k::Int, a::Int) =
+    @inbounds src[I[1] - lat.c[1, k], I[2] - lat.c[2, k], I[3] - lat.c[3, k], k, a]
+
+@inline function _pull_mag(
+        src, lat_m::VelocitySet{D, Qm, FT}, I::CartesianIndex{D}, ::Val{C}
+    ) where {D, Qm, C, FT}
+    return SMatrix{Qm, C, FT, Qm * C}(
+        ntuple(Val(Qm * C)) do idx
+            k = mod1(idx, Qm)
+            a = fld1(idx, Qm)
+            _pull_mag_at(src, lat_m, I, k, a)
+        end,
+    )
+end
+
+@inline _read_mag_at(arr, I::CartesianIndex{1}, k::Int, a::Int) = @inbounds arr[I[1], k, a]
+@inline _read_mag_at(arr, I::CartesianIndex{2}, k::Int, a::Int) = @inbounds arr[I[1], I[2], k, a]
+@inline _read_mag_at(arr, I::CartesianIndex{3}, k::Int, a::Int) = @inbounds arr[I[1], I[2], I[3], k, a]
+
+@inline function _read_mag(
+        arr, I::CartesianIndex{D}, ::Val{Qm}, ::Val{C}, ::Type{FT}
+    ) where {D, Qm, C, FT}
+    return SMatrix{Qm, C, FT, Qm * C}(
+        ntuple(Val(Qm * C)) do idx
+            k = mod1(idx, Qm)
+            a = fld1(idx, Qm)
+            _read_mag_at(arr, I, k, a)
+        end,
+    )
+end
+
+@inline function _write_mag!(dst, I::CartesianIndex{1}, v::SMatrix{Qm, C}) where {Qm, C}
+    @inbounds for a in 1:C, k in 1:Qm
+        dst[I[1], k, a] = v[k, a]
+    end
+    return nothing
+end
+
+@inline function _write_mag!(dst, I::CartesianIndex{2}, v::SMatrix{Qm, C}) where {Qm, C}
+    @inbounds for a in 1:C, k in 1:Qm
+        dst[I[1], I[2], k, a] = v[k, a]
+    end
+    return nothing
+end
+
+@inline function _write_mag!(dst, I::CartesianIndex{3}, v::SMatrix{Qm, C}) where {Qm, C}
+    @inbounds for a in 1:C, k in 1:Qm
+        dst[I[1], I[2], I[3], k, a] = v[k, a]
+    end
+    return nothing
+end
+
+@inline function _cell_pull_collide_mhd!(
+        f_dst,
+        f_src,
+        phi1_dst,
+        phi1_src,
+        phi2_dst,
+        phi2_src,
+        g_dst,
+        g_src,
+        rho_arr,
+        u_arr,
+        p_arr,
+        B_arr,
+        B0_arr,
+        I::CartesianIndex{D},
+        lat::VelocitySet{D, Q, FT},
+        lat_t::VelocitySet{D, Qt, FT},
+        lat_m::VelocitySet{D, Qm, FT},
+        coll::AbstractCollisionModel{FT},
+        tau_g::FT,
+        inv_mu0::FT,
+        forcing::AbstractForcing,
+        scheme::AbstractForcingScheme,
+        les::AbstractTurbulenceModel,
+        vc::Val{C},
+        vmhd::Val{HasMHD},
+        vsplit::Val{SplitB0},
+    ) where {D, Q, Qt, Qm, C, FT, HasMHD, SplitB0}
+    tau_phi = FT(collision_tau(coll))
+    f_loc = _pull_pop(f_src, lat, I)
+    F_vec = eval_body_force(forcing, vc, FT)
+    rho, u_in = extract_hydro_moments(lat, f_loc, F_vec, forcing)
+    p = rho * lat.cs2
+
+    phi1_loc = (C - D >= 1 && phi1_src !== nothing) ? _pull_pop(phi1_src, lat_t, I) :
+        zero(SVector{Qt, FT})
+    @inbounds u_t1 = (C - D >= 1 && phi1_src !== nothing) ?
+        extract_transverse_moment(lat_t, phi1_loc, rho, F_vec[D + 1], forcing) : zero(FT)
+
+    phi2_loc = (C - D >= 2 && phi2_src !== nothing) ? _pull_pop(phi2_src, lat_t, I) :
+        zero(SVector{Qt, FT})
+    @inbounds u_t2 = (C - D >= 2 && phi2_src !== nothing) ?
+        extract_transverse_moment(lat_t, phi2_loc, rho, F_vec[D + 2], forcing) : zero(FT)
+
+    u_full = SVector{C, FT}(
+        ntuple(a -> a <= D ? @inbounds(u_in[a]) : (a == D + 1 ? u_t1 : u_t2), vc),
+    )
+
+    g_loc = (HasMHD && g_src !== nothing) ? _pull_mag(g_src, lat_m, I, vc) :
+        zero(SMatrix{Qm, C, FT})
+    B_evol = (HasMHD && g_src !== nothing) ? extract_magnetic_moment(g_loc) :
+        zero(SVector{C, FT})
+    B0_vec = (HasMHD && SplitB0) ? _read_vec(B0_arr, I, vc, FT) : zero(SVector{C, FT})
+
+    _write_scalar!(rho_arr, I, rho)
+    _write_scalar!(p_arr, I, p)
+    _write_vec!(u_arr, I, u_full)
+    if HasMHD
+        _write_vec!(B_arr, I, B_evol)
+    end
+
+    z_grad = zero(SMatrix{D, C, FT})
+    f_star = collide_cell(
+        coll, lat, f_loc, rho, u_full, p, B_evol, B0_vec, inv_mu0, F_vec, forcing, scheme, les,
+        z_grad, vmhd, vsplit,
+    )
+    _write_pop!(f_dst, I, f_star)
+
+    if C - D >= 1 && phi1_dst !== nothing && phi1_src !== nothing
+        @inbounds begin
+            flux1 = compute_transverse_flux(
+                rho, u_full[D + 1], u_full, B_evol[D + 1], B_evol, B0_vec[D + 1], B0_vec,
+                inv_mu0, Val(D), vmhd, vsplit,
+            )
+            phi1_star = collide_transverse(
+                tau_phi, lat_t, phi1_loc, rho * u_full[D + 1], u_full[D + 1], u_full,
+                flux1, F_vec[D + 1], F_vec, forcing,
+            )
+        end
+        _write_pop!(phi1_dst, I, phi1_star)
+    end
+
+    if C - D >= 2 && phi2_dst !== nothing && phi2_src !== nothing
+        @inbounds begin
+            flux2 = compute_transverse_flux(
+                rho, u_full[D + 2], u_full, B_evol[D + 2], B_evol, B0_vec[D + 2], B0_vec,
+                inv_mu0, Val(D), vmhd, vsplit,
+            )
+            phi2_star = collide_transverse(
+                tau_phi, lat_t, phi2_loc, rho * u_full[D + 2], u_full[D + 2], u_full,
+                flux2, F_vec[D + 2], F_vec, forcing,
+            )
+        end
+        _write_pop!(phi2_dst, I, phi2_star)
+    end
+
+    if HasMHD && g_dst !== nothing && g_src !== nothing
+        B_tot = B_evol + B0_vec
+        g_star = collide_magnetic(tau_g, lat_m, g_loc, u_full, B_evol, B_tot)
+        _write_mag!(g_dst, I, g_star)
+    end
+
+    return nothing
+end
+
+@inline function _cell_hrr_pull_moments_mhd!(
+        f_dst,
+        f_src,
+        phi1_dst,
+        phi1_src,
+        phi2_dst,
+        phi2_src,
+        g_dst,
+        g_src,
+        rho_arr,
+        u_arr,
+        p_arr,
+        B_arr,
+        I::CartesianIndex{D},
+        lat::VelocitySet{D, Q, FT},
+        lat_t::VelocitySet{D, Qt, FT},
+        lat_m::VelocitySet{D, Qm, FT},
+        forcing::AbstractForcing,
+        vc::Val{C},
+        vmhd::Val{HasMHD},
+    ) where {D, Q, Qt, Qm, C, FT, HasMHD}
+    f_loc = _pull_pop(f_src, lat, I)
+    _write_pop!(f_dst, I, f_loc)
+    F_vec = eval_body_force(forcing, vc, FT)
+    rho, u_in = extract_hydro_moments(lat, f_loc, F_vec, forcing)
+
+    phi1_loc = (C - D >= 1 && phi1_src !== nothing) ? _pull_pop(phi1_src, lat_t, I) :
+        zero(SVector{Qt, FT})
+    if C - D >= 1 && phi1_dst !== nothing && phi1_src !== nothing
+        _write_pop!(phi1_dst, I, phi1_loc)
+    end
+    @inbounds u_t1 = (C - D >= 1 && phi1_src !== nothing) ?
+        extract_transverse_moment(lat_t, phi1_loc, rho, F_vec[D + 1], forcing) : zero(FT)
+
+    phi2_loc = (C - D >= 2 && phi2_src !== nothing) ? _pull_pop(phi2_src, lat_t, I) :
+        zero(SVector{Qt, FT})
+    if C - D >= 2 && phi2_dst !== nothing && phi2_src !== nothing
+        _write_pop!(phi2_dst, I, phi2_loc)
+    end
+    @inbounds u_t2 = (C - D >= 2 && phi2_src !== nothing) ?
+        extract_transverse_moment(lat_t, phi2_loc, rho, F_vec[D + 2], forcing) : zero(FT)
+
+    u_full = SVector{C, FT}(
+        ntuple(a -> a <= D ? @inbounds(u_in[a]) : (a == D + 1 ? u_t1 : u_t2), vc),
+    )
+
+    _write_scalar!(rho_arr, I, rho)
+    _write_scalar!(p_arr, I, rho * lat.cs2)
+    _write_vec!(u_arr, I, u_full)
+
+    if HasMHD && g_dst !== nothing && g_src !== nothing
+        g_loc = _pull_mag(g_src, lat_m, I, vc)
+        _write_mag!(g_dst, I, g_loc)
+        B_evol = extract_magnetic_moment(g_loc)
+        _write_vec!(B_arr, I, B_evol)
+    end
+    return nothing
+end
+
+@inline function _cell_hrr_collide_mhd!(
+        f_dst,
+        phi1_dst,
+        phi2_dst,
+        g_dst,
+        rho_arr,
+        u_arr,
+        p_arr,
+        B_arr,
+        B0_arr,
+        grad_u,
+        I::CartesianIndex{D},
+        lat::VelocitySet{D, Q, FT},
+        lat_t::VelocitySet{D, Qt, FT},
+        lat_m::VelocitySet{D, Qm, FT},
+        coll::AbstractCollisionModel{FT},
+        tau_g::FT,
+        inv_mu0::FT,
+        forcing::AbstractForcing,
+        scheme::AbstractForcingScheme,
+        les::AbstractTurbulenceModel,
+        vc::Val{C},
+        vmhd::Val{HasMHD},
+        vsplit::Val{SplitB0},
+    ) where {D, Q, Qt, Qm, C, FT, HasMHD, SplitB0}
+    tau_phi = FT(collision_tau(coll))
+    f_loc = _read_pop(f_dst, I, Val(Q), FT)
+    rho = _read_scalar(rho_arr, I)
+    u_full = _read_vec(u_arr, I, vc, FT)
+    p = _read_scalar(p_arr, I)
+    B_evol = HasMHD ? _read_vec(B_arr, I, vc, FT) : zero(SVector{C, FT})
+    B0_vec = (HasMHD && SplitB0) ? _read_vec(B0_arr, I, vc, FT) : zero(SVector{C, FT})
+    g_u = _read_grad_u(grad_u, I, Val(D), vc, FT)
+    F_vec = eval_body_force(forcing, vc, FT)
+
+    f_star = collide_cell(
+        coll, lat, f_loc, rho, u_full, p, B_evol, B0_vec, inv_mu0, F_vec, forcing, scheme, les,
+        g_u, vmhd, vsplit,
+    )
+    _write_pop!(f_dst, I, f_star)
+
+    if C - D >= 1 && phi1_dst !== nothing
+        phi1_loc = _read_pop(phi1_dst, I, Val(Qt), FT)
+        @inbounds begin
+            flux1 = compute_transverse_flux(
+                rho, u_full[D + 1], u_full, B_evol[D + 1], B_evol, B0_vec[D + 1], B0_vec,
+                inv_mu0, Val(D), vmhd, vsplit,
+            )
+            phi1_star = collide_transverse(
+                tau_phi, lat_t, phi1_loc, rho * u_full[D + 1], u_full[D + 1], u_full,
+                flux1, F_vec[D + 1], F_vec, forcing,
+            )
+        end
+        _write_pop!(phi1_dst, I, phi1_star)
+    end
+
+    if C - D >= 2 && phi2_dst !== nothing
+        phi2_loc = _read_pop(phi2_dst, I, Val(Qt), FT)
+        @inbounds begin
+            flux2 = compute_transverse_flux(
+                rho, u_full[D + 2], u_full, B_evol[D + 2], B_evol, B0_vec[D + 2], B0_vec,
+                inv_mu0, Val(D), vmhd, vsplit,
+            )
+            phi2_star = collide_transverse(
+                tau_phi, lat_t, phi2_loc, rho * u_full[D + 2], u_full[D + 2], u_full,
+                flux2, F_vec[D + 2], F_vec, forcing,
+            )
+        end
+        _write_pop!(phi2_dst, I, phi2_star)
+    end
+
+    if HasMHD && g_dst !== nothing
+        g_loc = _read_mag(g_dst, I, Val(Qm), vc, FT)
+        B_tot = B_evol + B0_vec
+        g_star = collide_magnetic(tau_g, lat_m, g_loc, u_full, B_evol, B_tot)
+        _write_mag!(g_dst, I, g_star)
+    end
+
+    return nothing
+end
+
+@inline _unwrap_mcfg(::Val{T}) where {T} = (Val(T[1]), Val(T[2]), Val(T[3]))
+
+# ------------------------------------------------------------------------------
+# Native Polyester CPU drivers (D ∈ {1, 2, 3}, 0 B heap allocation)
+# ------------------------------------------------------------------------------
+function step_mhd_cpu!(
+        f_dst::Array{FT},
+        f_src::Array{FT},
+        phi1_dst,
+        phi1_src,
+        phi2_dst,
+        phi2_src,
+        g_dst,
+        g_src,
+        rho_arr::Array{FT},
+        u_arr::Array{FT},
+        p_arr::Array{FT},
+        B_arr::Array{FT},
+        B0_arr::Array{FT},
+        grid::UniformGrid{1, FT},
+        lat::VelocitySet{1, Q, FT},
+        lat_t::VelocitySet{1, Qt, FT},
+        lat_m::VelocitySet{1, Qm, FT},
+        coll::AbstractCollisionModel{FT},
+        tau_g::FT,
+        inv_mu0::FT,
+        forcing::AbstractForcing,
+        scheme::AbstractForcingScheme,
+        les::AbstractTurbulenceModel,
+        ::Val{C},
+        ::Val{HasMHD},
+        ::Val{SplitB0},
+    ) where {Q, Qt, Qm, FT, C, HasMHD, SplitB0}
+    xr = interior_range(grid, 1)
+    mcfg = Val{(C, HasMHD, SplitB0)}()
+    @_cpu_batch for ix in xr
+        vc, vmhd, vsplit = _unwrap_mcfg(mcfg)
+        _cell_pull_collide_mhd!(
+            f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src,
+            rho_arr, u_arr, p_arr, B_arr, B0_arr, CartesianIndex(ix),
+            lat, lat_t, lat_m, coll, tau_g, inv_mu0, forcing, scheme, les,
+            vc, vmhd, vsplit,
+        )
+    end
+    return nothing
+end
+
+function step_mhd_cpu!(
+        f_dst::Array{FT},
+        f_src::Array{FT},
+        phi1_dst,
+        phi1_src,
+        phi2_dst,
+        phi2_src,
+        g_dst,
+        g_src,
+        rho_arr::Array{FT},
+        u_arr::Array{FT},
+        p_arr::Array{FT},
+        B_arr::Array{FT},
+        B0_arr::Array{FT},
+        grid::UniformGrid{2, FT},
+        lat::VelocitySet{2, Q, FT},
+        lat_t::VelocitySet{2, Qt, FT},
+        lat_m::VelocitySet{2, Qm, FT},
+        coll::AbstractCollisionModel{FT},
+        tau_g::FT,
+        inv_mu0::FT,
+        forcing::AbstractForcing,
+        scheme::AbstractForcingScheme,
+        les::AbstractTurbulenceModel,
+        ::Val{C},
+        ::Val{HasMHD},
+        ::Val{SplitB0},
+    ) where {Q, Qt, Qm, FT, C, HasMHD, SplitB0}
+    xr = interior_range(grid, 1)
+    yr = interior_range(grid, 2)
+    mcfg = Val{(C, HasMHD, SplitB0)}()
+    @_cpu_batch for iy in yr
+        vc, vmhd, vsplit = _unwrap_mcfg(mcfg)
+        for ix in xr
+            _cell_pull_collide_mhd!(
+                f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src,
+                rho_arr, u_arr, p_arr, B_arr, B0_arr, CartesianIndex(ix, iy),
+                lat, lat_t, lat_m, coll, tau_g, inv_mu0, forcing, scheme, les,
+                vc, vmhd, vsplit,
+            )
+        end
+    end
+    return nothing
+end
+
+function step_mhd_cpu!(
+        f_dst::Array{FT},
+        f_src::Array{FT},
+        phi1_dst,
+        phi1_src,
+        phi2_dst,
+        phi2_src,
+        g_dst,
+        g_src,
+        rho_arr::Array{FT},
+        u_arr::Array{FT},
+        p_arr::Array{FT},
+        B_arr::Array{FT},
+        B0_arr::Array{FT},
+        grid::UniformGrid{3, FT},
+        lat::VelocitySet{3, Q, FT},
+        lat_t::VelocitySet{3, Qt, FT},
+        lat_m::VelocitySet{3, Qm, FT},
+        coll::AbstractCollisionModel{FT},
+        tau_g::FT,
+        inv_mu0::FT,
+        forcing::AbstractForcing,
+        scheme::AbstractForcingScheme,
+        les::AbstractTurbulenceModel,
+        ::Val{C},
+        ::Val{HasMHD},
+        ::Val{SplitB0},
+    ) where {Q, Qt, Qm, FT, C, HasMHD, SplitB0}
+    xr = interior_range(grid, 1)
+    Ny = grid.N[2]
+    nyz = Ny * grid.N[3]
+    h = grid.halo
+    mcfg = Val{(C, HasMHD, SplitB0)}()
+    @_cpu_batch for lin_yz in 1:nyz
+        vc, vmhd, vsplit = _unwrap_mcfg(mcfg)
+        iy = h + mod1(lin_yz, Ny)
+        iz = h + fld1(lin_yz, Ny)
+        for ix in xr
+            _cell_pull_collide_mhd!(
+                f_dst, f_src, nothing, nothing, nothing, nothing, g_dst, g_src,
+                rho_arr, u_arr, p_arr, B_arr, B0_arr, CartesianIndex(ix, iy, iz),
+                lat, lat, lat_m, coll, tau_g, inv_mu0, forcing, scheme, les,
+                vc, vmhd, vsplit,
+            )
+        end
+    end
+    return nothing
+end
+
+function hrr_pull_moments_mhd_cpu!(
+        f_dst::Array{FT},
+        f_src::Array{FT},
+        phi1_dst,
+        phi1_src,
+        phi2_dst,
+        phi2_src,
+        g_dst,
+        g_src,
+        rho_arr::Array{FT},
+        u_arr::Array{FT},
+        p_arr::Array{FT},
+        B_arr::Array{FT},
+        grid::UniformGrid{1, FT},
+        lat::VelocitySet{1, Q, FT},
+        lat_t::VelocitySet{1, Qt, FT},
+        lat_m::VelocitySet{1, Qm, FT},
+        forcing::AbstractForcing,
+        vc::Val{C},
+        vmhd::Val{HasMHD},
+    ) where {Q, Qt, Qm, FT, C, HasMHD}
+    xr = interior_range(grid, 1)
+    @_cpu_batch for ix in xr
+        _cell_hrr_pull_moments_mhd!(
+            f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src,
+            rho_arr, u_arr, p_arr, B_arr, CartesianIndex(ix),
+            lat, lat_t, lat_m, forcing, vc, vmhd,
+        )
+    end
+    return nothing
+end
+
+function hrr_pull_moments_mhd_cpu!(
+        f_dst::Array{FT},
+        f_src::Array{FT},
+        phi1_dst,
+        phi1_src,
+        phi2_dst,
+        phi2_src,
+        g_dst,
+        g_src,
+        rho_arr::Array{FT},
+        u_arr::Array{FT},
+        p_arr::Array{FT},
+        B_arr::Array{FT},
+        grid::UniformGrid{2, FT},
+        lat::VelocitySet{2, Q, FT},
+        lat_t::VelocitySet{2, Qt, FT},
+        lat_m::VelocitySet{2, Qm, FT},
+        forcing::AbstractForcing,
+        vc::Val{C},
+        vmhd::Val{HasMHD},
+    ) where {Q, Qt, Qm, FT, C, HasMHD}
+    xr = interior_range(grid, 1)
+    yr = interior_range(grid, 2)
+    @_cpu_batch for iy in yr
+        for ix in xr
+            _cell_hrr_pull_moments_mhd!(
+                f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src,
+                rho_arr, u_arr, p_arr, B_arr, CartesianIndex(ix, iy),
+                lat, lat_t, lat_m, forcing, vc, vmhd,
+            )
+        end
+    end
+    return nothing
+end
+
+function hrr_pull_moments_mhd_cpu!(
+        f_dst::Array{FT},
+        f_src::Array{FT},
+        phi1_dst,
+        phi1_src,
+        phi2_dst,
+        phi2_src,
+        g_dst,
+        g_src,
+        rho_arr::Array{FT},
+        u_arr::Array{FT},
+        p_arr::Array{FT},
+        B_arr::Array{FT},
+        grid::UniformGrid{3, FT},
+        lat::VelocitySet{3, Q, FT},
+        lat_t::VelocitySet{3, Qt, FT},
+        lat_m::VelocitySet{3, Qm, FT},
+        forcing::AbstractForcing,
+        vc::Val{C},
+        vmhd::Val{HasMHD},
+    ) where {Q, Qt, Qm, FT, C, HasMHD}
+    xr = interior_range(grid, 1)
+    Ny = grid.N[2]
+    Nz = grid.N[3]
+    h = grid.halo
+    @_cpu_batch for lin_yz in 1:(Ny * Nz)
+        iy = h + mod1(lin_yz, Ny)
+        iz = h + fld1(lin_yz, Ny)
+        for ix in xr
+            _cell_hrr_pull_moments_mhd!(
+                f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src,
+                rho_arr, u_arr, p_arr, B_arr, CartesianIndex(ix, iy, iz),
+                lat, lat_t, lat_m, forcing, vc, vmhd,
+            )
+        end
+    end
+    return nothing
+end
+
+function hrr_collide_mhd_cpu!(
+        f_dst::Array{FT},
+        phi1_dst,
+        phi2_dst,
+        g_dst,
+        rho_arr::Array{FT},
+        u_arr::Array{FT},
+        p_arr::Array{FT},
+        B_arr::Array{FT},
+        B0_arr::Array{FT},
+        grad_u::Array{FT},
+        grid::UniformGrid{1, FT},
+        lat::VelocitySet{1, Q, FT},
+        lat_t::VelocitySet{1, Qt, FT},
+        lat_m::VelocitySet{1, Qm, FT},
+        coll::AbstractCollisionModel{FT},
+        tau_g::FT,
+        inv_mu0::FT,
+        forcing::AbstractForcing,
+        scheme::AbstractForcingScheme,
+        les::AbstractTurbulenceModel,
+        ::Val{C},
+        ::Val{HasMHD},
+        ::Val{SplitB0},
+    ) where {Q, Qt, Qm, FT, C, HasMHD, SplitB0}
+    xr = interior_range(grid, 1)
+    mcfg = Val{(C, HasMHD, SplitB0)}()
+    @_cpu_batch for ix in xr
+        vc, vmhd, vsplit = _unwrap_mcfg(mcfg)
+        _cell_hrr_collide_mhd!(
+            f_dst, phi1_dst, phi2_dst, g_dst, rho_arr, u_arr, p_arr, B_arr, B0_arr, grad_u,
+            CartesianIndex(ix), lat, lat_t, lat_m, coll, tau_g, inv_mu0,
+            forcing, scheme, les, vc, vmhd, vsplit,
+        )
+    end
+    return nothing
+end
+
+function hrr_collide_mhd_cpu!(
+        f_dst::Array{FT},
+        phi1_dst,
+        phi2_dst,
+        g_dst,
+        rho_arr::Array{FT},
+        u_arr::Array{FT},
+        p_arr::Array{FT},
+        B_arr::Array{FT},
+        B0_arr::Array{FT},
+        grad_u::Array{FT},
+        grid::UniformGrid{2, FT},
+        lat::VelocitySet{2, Q, FT},
+        lat_t::VelocitySet{2, Qt, FT},
+        lat_m::VelocitySet{2, Qm, FT},
+        coll::AbstractCollisionModel{FT},
+        tau_g::FT,
+        inv_mu0::FT,
+        forcing::AbstractForcing,
+        scheme::AbstractForcingScheme,
+        les::AbstractTurbulenceModel,
+        ::Val{C},
+        ::Val{HasMHD},
+        ::Val{SplitB0},
+    ) where {Q, Qt, Qm, FT, C, HasMHD, SplitB0}
+    xr = interior_range(grid, 1)
+    yr = interior_range(grid, 2)
+    mcfg = Val{(C, HasMHD, SplitB0)}()
+    @_cpu_batch for iy in yr
+        vc, vmhd, vsplit = _unwrap_mcfg(mcfg)
+        for ix in xr
+            _cell_hrr_collide_mhd!(
+                f_dst, phi1_dst, phi2_dst, g_dst, rho_arr, u_arr, p_arr, B_arr, B0_arr, grad_u,
+                CartesianIndex(ix, iy), lat, lat_t, lat_m, coll, tau_g, inv_mu0,
+                forcing, scheme, les, vc, vmhd, vsplit,
+            )
+        end
+    end
+    return nothing
+end
+
+function hrr_collide_mhd_cpu!(
+        f_dst::Array{FT},
+        phi1_dst,
+        phi2_dst,
+        g_dst,
+        rho_arr::Array{FT},
+        u_arr::Array{FT},
+        p_arr::Array{FT},
+        B_arr::Array{FT},
+        B0_arr::Array{FT},
+        grad_u::Array{FT},
+        grid::UniformGrid{3, FT},
+        lat::VelocitySet{3, Q, FT},
+        lat_t::VelocitySet{3, Qt, FT},
+        lat_m::VelocitySet{3, Qm, FT},
+        coll::AbstractCollisionModel{FT},
+        tau_g::FT,
+        inv_mu0::FT,
+        forcing::AbstractForcing,
+        scheme::AbstractForcingScheme,
+        les::AbstractTurbulenceModel,
+        ::Val{C},
+        ::Val{HasMHD},
+        ::Val{SplitB0},
+    ) where {Q, Qt, Qm, FT, C, HasMHD, SplitB0}
+    xr = interior_range(grid, 1)
+    Ny = grid.N[2]
+    nyz = Ny * grid.N[3]
+    h = grid.halo
+    mcfg = Val{(C, HasMHD, SplitB0)}()
+    @_cpu_batch for lin_yz in 1:nyz
+        vc, vmhd, vsplit = _unwrap_mcfg(mcfg)
+        iy = h + mod1(lin_yz, Ny)
+        iz = h + fld1(lin_yz, Ny)
+        for ix in xr
+            _cell_hrr_collide_mhd!(
+                f_dst, nothing, nothing, g_dst, rho_arr, u_arr, p_arr, B_arr, B0_arr, grad_u,
+                CartesianIndex(ix, iy, iz), lat, lat, lat_m, coll, tau_g, inv_mu0,
+                forcing, scheme, les, vc, vmhd, vsplit,
+            )
+        end
+    end
+    return nothing
+end
+
+end # module KernelsMHDCPU

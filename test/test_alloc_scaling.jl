@@ -72,4 +72,29 @@ end
             @test _measure_step_alloc(sim) == 0
         end
     end
+
+    @testset "Unified D×C MHD & FieldSplitting 0 B" begin
+        for (dim, nc, N) in ((1, 3, 12), (2, 2, (8, 8)), (2, 3, (8, 8)), (3, 3, (6, 6, 6)))
+            bg = UniformBackgroundField(ntuple(a -> a == 1 ? 0.04 : 0.0, nc))
+            for coll in (TRTCollision(; tau = 0.8), HRRCollision(; tau = 0.8))
+                sim = Simulation(
+                    CPU();
+                    dim = dim,
+                    n_comp = nc,
+                    N = N,
+                    collision = coll,
+                    mhd = true,
+                    field_splitting = bg,
+                    tau_g = 0.75,
+                )
+                init_fields!(
+                    sim;
+                    rho = 1.0,
+                    u = ntuple(a -> a == 1 ? 0.01 : 0.0, nc),
+                    B = ntuple(a -> a == 2 ? 0.002 : 0.0, nc),
+                )
+                @test _measure_step_alloc(sim) == 0
+            end
+        end
+    end
 end
