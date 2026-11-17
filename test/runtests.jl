@@ -79,6 +79,10 @@ using LBM
         include("test_io_callbacks.jl")
     end
 
+    @testset "2D2C & 2D3C Harris Sheet Reconnection" begin
+        include("test_harris_reconnection.jl")
+    end
+
     @testset "Reference Fingerprints" begin
         include("reference_fingerprints.jl")
     end
