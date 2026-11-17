@@ -25,7 +25,7 @@ export evaluate_shock_sensor
     end
     b_sq = sum(
         ntuple(Val(C)) do a
-            b = _read_vc_ci(B_arr, I, a) + (SplitB0 ? _read_vc_ci(B0_arr, I, a) : zero(FT))
+            b = _read_vc_ci(B_arr, I, a)
             b * b
         end,
     )
@@ -96,12 +96,14 @@ end
 end
 
 """
-    evaluate_shock_sensor(rho_arr, u_arr, p_arr, B_arr, B0_arr, grad_u,
-                          rho_c, p_c, B_tot_c, I, cparams)
+    evaluate_shock_sensor(rho_arr, p_arr, B_arr, B0_arr, grad_u,
+                          rho_c, p_c, B_pert_c, I, cparams)
         -> (s_shock, s_disc, zeta_art, mu_art, kappa_art, eta_art)
 
 Evaluate the Jameson second-difference pressure/density/magnetic jump indicator gated by
 a compressive Ducros switch, returning discontinuity weights and artificial transport.
+Under `SplitB0`, uses perturbation magnetic pressure `p + |B_1|^2 / (2 mu_0)` so static
+background field curvature does not falsely trigger the shock sensor.
 """
 @inline function evaluate_shock_sensor(
         rho_arr,
@@ -111,14 +113,14 @@ a compressive Ducros switch, returning discontinuity weights and artificial tran
         grad_u::SMatrix{D, C, FT},
         rho_c::FT,
         p_c::FT,
-        B_tot_c::SVector{C, FT},
+        B_pert_c::SVector{C, FT},
         I::CartesianIndex{D},
         cparams::CompressibleParams{D, C, FT, HasMHD, SplitB0},
     ) where {D, C, FT <: AbstractFloat, HasMHD, SplitB0}
     vc = Val(C)
     vmhd = Val(HasMHD)
     vsplit = Val(SplitB0)
-    b_sq_c = HasMHD ? sum(abs2, B_tot_c) : zero(FT)
+    b_sq_c = HasMHD ? sum(abs2, B_pert_c) : zero(FT)
     pstar_c = p_c + FT(0.5) * cparams.inv_mu0 * b_sq_c
 
     chi_p = maximum(

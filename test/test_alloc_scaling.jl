@@ -366,5 +366,80 @@ end
             init_fields!(sim_sp3; rho = 1.0, u = (0.03, 0.0, 0.0))
             @test _measure_step_alloc(sim_sp3) == 0
         end
+
+        @testset "Supersonic Magnetized Obstacles (2D2C & 3D3C c_hyper) 0 B" begin
+            p_inf = 0.18^2 / (5 / 3)
+            dip2 = LineDipole2D((0.0, -0.18 * 0.25^2), (-0.5, 0.0); r_min = 0.08)
+            obs2 = CylinderObstacle((-0.5, 0.0), 0.25; thermal_bc = :adiabatic, magnetic_bc = :insulating)
+            bcs2_bow = DomainBoundaries(
+                2;
+                faces = (
+                    SupersonicInflowBoundary(
+                        1.0, (0.279, 0.0), p_inf; B_in = (0.0, 0.015), dim = 2, n_comp = 2
+                    ),
+                    ExtrapolationOutflowBoundary(),
+                    ExtrapolationOutflowBoundary(),
+                    ExtrapolationOutflowBoundary(),
+                ),
+            )
+            sim_bow2 = Simulation(
+                CPU();
+                dim = 2,
+                n_comp = 2,
+                N = (24, 18),
+                bounds = ((-2.0, 2.0), (-1.5, 1.5)),
+                collision = HRRCollision(; tau = 0.56),
+                bcs = bcs2_bow,
+                mhd = true,
+                tau_g = 0.58,
+                compressible = true,
+                gamma = 5 / 3,
+                glm = true,
+                shock_sensor = true,
+                cubic_defect = true,
+                field_splitting = dip2,
+                obstacles = obs2,
+            )
+            init_fields!(sim_bow2; rho = 1.0, u = (0.279, 0.0), p = p_inf, B = (0.0, 0.015))
+            @test sim_bow2.comp_params.c_hyper ≈ 0.25
+            @test _measure_step_alloc(sim_bow2) == 0
+
+            dip3 = DipoleField((0.0, 0.0, -0.2 * 0.3^3), (-0.4, 0.0, 0.0); r_min = 0.08)
+            obs3 = SphereObstacle((-0.4, 0.0, 0.0), 0.3; thermal_bc = :adiabatic, magnetic_bc = :insulating)
+            bcs3_bow = DomainBoundaries(
+                3;
+                faces = (
+                    SupersonicInflowBoundary(
+                        1.0, (0.279, 0.0, 0.0), p_inf; B_in = (0.0, 0.0, 0.015), dim = 3, n_comp = 3
+                    ),
+                    ExtrapolationOutflowBoundary(),
+                    ExtrapolationOutflowBoundary(),
+                    ExtrapolationOutflowBoundary(),
+                    ExtrapolationOutflowBoundary(),
+                    ExtrapolationOutflowBoundary(),
+                ),
+            )
+            sim_bow3 = Simulation(
+                CPU();
+                dim = 3,
+                n_comp = 3,
+                N = (16, 12, 12),
+                bounds = ((-2.0, 2.0), (-1.5, 1.5), (-1.5, 1.5)),
+                collision = HRRCollision(; tau = 0.56),
+                bcs = bcs3_bow,
+                mhd = true,
+                tau_g = 0.58,
+                compressible = true,
+                gamma = 5 / 3,
+                glm = true,
+                shock_sensor = true,
+                cubic_defect = true,
+                field_splitting = dip3,
+                obstacles = obs3,
+            )
+            init_fields!(sim_bow3; rho = 1.0, u = (0.279, 0.0, 0.0), p = p_inf, B = (0.0, 0.0, 0.015))
+            @test sim_bow3.comp_params.c_hyper ≈ 0.25
+            @test _measure_step_alloc(sim_bow3) == 0
+        end
     end
 end

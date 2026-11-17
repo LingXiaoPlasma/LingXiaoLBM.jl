@@ -10,7 +10,7 @@ using ..Collisions:
     collide_energy,
     collide_magnetic
 using ..CompressibleConfig: CompressibleParams
-using ..CubicDefect: compute_cubic_defect_tensor
+using ..CubicDefect: _shift_axis_ci, compute_cubic_defect_tensor
 using ..Equilibrium: compute_transverse_flux
 using ..Forcing: AbstractForcing, eval_body_force
 using ..ShockSensor: evaluate_shock_sensor
@@ -43,7 +43,9 @@ export _pull_pop_shifted,
     compressible_pull_moments_cpu!,
     compressible_pull_moments_ka!,
     compressible_collide_cpu!,
-    compressible_collide_ka!
+    compressible_collide_ka!,
+    compressible_stabilize_cpu!,
+    compressible_stabilize_ka!
 
 # ------------------------------------------------------------------------------
 # Shifted-stencil pull helpers (supports Galilean shift U0 = 0 or U0 != 0)
@@ -186,15 +188,11 @@ end
     _write_pop!(h_dst, I, h_loc)
     E_tot_tilde = extract_energy_moment(h_loc)
 
-    B_tot = if HasMHD
-        B_evol = _read_vec(B_arr, I, vc, FT)
-        SplitB0 ? (B_evol + _read_vec(B0_arr, I, vc, FT)) : B_evol
-    else
-        zero(SVector{C, FT})
-    end
+    B_evol = HasMHD ? _read_vec(B_arr, I, vc, FT) : zero(SVector{C, FT})
+    B0_vec = (HasMHD && SplitB0) ? _read_vec(B0_arr, I, vc, FT) : zero(SVector{C, FT})
 
     p, T, hit_p = extract_compressible_primitives(
-        rho, u_tilde, E_tot_tilde, B_tot,
+        rho, u_tilde, E_tot_tilde, B_evol,
         cparams.inv_mu0, cparams.gamma, cparams.R_gas, cparams.p_floor, Val(HasMHD),
     )
 
@@ -203,13 +201,24 @@ end
     end
 
     u_lab = u_tilde + U0_ft
-    u_dot_U0 = zero(FT)
-    U0_sq = zero(FT)
-    @inbounds for d in 1:D
-        u_dot_U0 = @_fma(u_tilde[d], U0_ft[d], u_dot_U0)
-        U0_sq = @_fma(U0_ft[d], U0_ft[d], U0_sq)
+    E_lab = if HasMHD && SplitB0
+        B_tot = B_evol + B0_vec
+        u_sq_lab = zero(FT)
+        b_sq_tot = zero(FT)
+        @inbounds for a in 1:C
+            u_sq_lab = @_fma(u_lab[a], u_lab[a], u_sq_lab)
+            b_sq_tot = @_fma(B_tot[a], B_tot[a], b_sq_tot)
+        end
+        p / (cparams.gamma - one(FT)) + FT(0.5) * rho * u_sq_lab + FT(0.5) * cparams.inv_mu0 * b_sq_tot
+    else
+        u_dot_U0 = zero(FT)
+        U0_sq = zero(FT)
+        @inbounds for d in 1:D
+            u_dot_U0 = @_fma(u_tilde[d], U0_ft[d], u_dot_U0)
+            U0_sq = @_fma(U0_ft[d], U0_ft[d], U0_sq)
+        end
+        E_tot_tilde + rho * (u_dot_U0 + FT(0.5) * U0_sq)
     end
-    E_lab = E_tot_tilde + rho * (u_dot_U0 + FT(0.5) * U0_sq)
 
     _write_scalar!(rho_arr, I, rho)
     _write_scalar!(p_arr, I, p)
@@ -300,19 +309,117 @@ end
         tau_h_eff = clamp(FT(0.5) + kappa_eff / (cparams.cp * p), tau_min, tau_max)
         tau_g_eff = HasMHD ? clamp(FT(0.5) + eta_eff * lat_m.inv_cs2, tau_min, tau_max) : cparams.tau_g
         sigma_f = cparams.sigma_hrr * (one(FT) - s_shock)
-        sigma_h = one(FT) - s_shock
+        sigma_h = (cparams.c_hyper > zero(FT) ? cparams.sigma_hrr : one(FT)) * (one(FT) - s_shock)
         return s_shock, s_disc, tau_f_eff, tau_h_eff, tau_g_eff, mu_eff, zeta_eff, kappa_eff, eta_eff, sigma_f, sigma_h
     else
         tau_f_eff = clamp(FT(0.5) + (mu_base + FT(0.75) * zeta_base) / p, tau_min, tau_max)
         tau_h_eff = clamp(FT(0.5) + kappa_base / (cparams.cp * p), tau_min, tau_max)
         tau_g_eff = cparams.tau_g
-        return zero(FT), zero(FT), tau_f_eff, tau_h_eff, tau_g_eff, mu_base, zeta_base, kappa_base, eta_base, cparams.sigma_hrr, one(FT)
+        sigma_h = cparams.c_hyper > zero(FT) ? cparams.sigma_hrr : one(FT)
+        return zero(FT), zero(FT), tau_f_eff, tau_h_eff, tau_g_eff, mu_base, zeta_base, kappa_base, eta_base, cparams.sigma_hrr, sigma_h
     end
 end
 
+@inline function _cell_E1_val(
+        rho_arr,
+        u_arr,
+        p_arr,
+        B_arr,
+        J::CartesianIndex{D},
+        cparams::CompressibleParams{D, C, FT, HasMHD},
+        vc::Val{C},
+    ) where {D, C, FT, HasMHD}
+    r = _read_scalar(rho_arr, J)
+    p_v = _read_scalar(p_arr, J)
+    u_l = _read_vec(u_arr, J, vc, FT) - cparams.U0_ft
+    u_sq = zero(FT)
+    @inbounds for a in 1:C
+        u_sq = @_fma(u_l[a], u_l[a], u_sq)
+    end
+    e_mag = if HasMHD
+        b_v = _read_vec(B_arr, J, vc, FT)
+        b_sq = zero(FT)
+        @inbounds for a in 1:C
+            b_sq = @_fma(b_v[a], b_v[a], b_sq)
+        end
+        FT(0.5) * cparams.inv_mu0 * b_sq
+    else
+        zero(FT)
+    end
+    return p_v / (cparams.gamma - one(FT)) + FT(0.5) * r * u_sq + e_mag
+end
+
+@inline function _apply_hyper2_dissipation(
+        lat::VelocitySet{D, Q, FT},
+        f_star::SVector{Q, FT},
+        h_star::SVector{Q, FT},
+        rho_arr,
+        u_arr,
+        p_arr,
+        B_arr,
+        solid_mask,
+        I::CartesianIndex{D},
+        rho::FT,
+        u_tilde::SVector{C, FT},
+        p::FT,
+        E_tot_tilde::FT,
+        B_sensor::SVector{C, FT},
+        cparams::CompressibleParams{D, C, FT, HasMHD},
+        vc::Val{C},
+    ) where {D, Q, C, FT, HasMHD}
+    va_sq = HasMHD ? (cparams.inv_mu0 * sum(abs2, B_sensor) / rho) : zero(FT)
+    a_sq = cparams.gamma * p / rho + va_sq
+    c4v = ntuple(d -> cparams.c_hyper * max(@inbounds(u_tilde[d]) * @inbounds(u_tilde[d]) - a_sq, zero(FT)), Val(D))
+    d2r = ntuple(Val(D)) do d
+        Jp = _shift_axis_ci(I, d, 1)
+        Jm = _shift_axis_ci(I, d, -1)
+        rp = (solid_mask !== nothing && @inbounds(solid_mask[Jp])) ? rho : _read_scalar(rho_arr, Jp)
+        rm = (solid_mask !== nothing && @inbounds(solid_mask[Jm])) ? rho : _read_scalar(rho_arr, Jm)
+        rp - FT(2) * rho + rm
+    end
+    d2E = ntuple(Val(D)) do d
+        Jp = _shift_axis_ci(I, d, 1)
+        Jm = _shift_axis_ci(I, d, -1)
+        Ep = (solid_mask !== nothing && @inbounds(solid_mask[Jp])) ? E_tot_tilde :
+            _cell_E1_val(rho_arr, u_arr, p_arr, B_arr, Jp, cparams, vc)
+        Em = (solid_mask !== nothing && @inbounds(solid_mask[Jm])) ? E_tot_tilde :
+            _cell_E1_val(rho_arr, u_arr, p_arr, B_arr, Jm, cparams, vc)
+        Ep - FT(2) * E_tot_tilde + Em
+    end
+    f_out = SVector{Q, FT}(
+        ntuple(Val(Q)) do i
+            @inbounds begin
+                fac = lat.w[i] * FT(0.5) * lat.inv_cs4
+                sr = zero(FT)
+                for d in 1:D
+                    cd = FT(lat.c[d, i])
+                    sr = @_fma(c4v[d] * d2r[d], @_fma(cd, cd, -lat.cs2), sr)
+                end
+                f_star[i] - fac * sr
+            end
+        end,
+    )
+    h_out = SVector{Q, FT}(
+        ntuple(Val(Q)) do i
+            @inbounds begin
+                fac = lat.w[i] * FT(0.5) * lat.inv_cs4
+                sE = zero(FT)
+                for d in 1:D
+                    cd = FT(lat.c[d, i])
+                    sE = @_fma(c4v[d] * d2E[d], @_fma(cd, cd, -lat.cs2), sE)
+                end
+                h_star[i] - fac * sE
+            end
+        end,
+    )
+    return f_out, h_out
+end
+
 @inline function _cell_collide_hydro_energy!(
-        f_dst,
-        h_dst,
+        f_out,
+        f_in,
+        h_out,
+        h_in,
         rho_arr,
         u_arr,
         p_arr,
@@ -328,9 +435,10 @@ end
         forcing::AbstractForcing,
         les::AbstractTurbulenceModel,
         vc::Val{C},
+        solid_mask = nothing,
     ) where {D, Q, Qm, C, FT, HasMHD, SplitB0, HasGLM, HasSensor}
-    f_loc = _read_pop(f_dst, I, Val(Q), FT)
-    h_loc = _read_pop(h_dst, I, Val(Q), FT)
+    f_loc = _read_pop(f_in, I, Val(Q), FT)
+    h_loc = _read_pop(h_in, I, Val(Q), FT)
     rho = _read_scalar(rho_arr, I)
     p = _read_scalar(p_arr, I)
     u_lab = _read_vec(u_arr, I, vc, FT)
@@ -339,7 +447,7 @@ end
 
     B_evol = HasMHD ? _read_vec(B_arr, I, vc, FT) : zero(SVector{C, FT})
     B0_vec = (HasMHD && SplitB0) ? _read_vec(B0_arr, I, vc, FT) : zero(SVector{C, FT})
-    B_tot = B_evol + B0_vec
+    B_sensor = SplitB0 ? B_evol : B_evol + B0_vec
 
     grad_u = _fd_grad_u(u_arr, I, vc, FT)
     grad_T = _fd_grad_scalar(T_arr, I, Val(D), FT)
@@ -347,10 +455,10 @@ end
 
     s_shock, s_disc, tau_f_eff, tau_h_eff, _tau_g_eff, mu_eff, zeta_eff, kappa_eff, eta_eff, sigma_f, sigma_h =
         _effective_transport_hydro_energy(
-        rho_arr, p_arr, B_arr, B0_arr, I, cparams, lat_m, rho, p, B_tot, grad_u, les,
+        rho_arr, p_arr, B_arr, B0_arr, I, cparams, lat_m, rho, p, B_sensor, grad_u, les,
     )
     if HasSensor
-        _write_scalar!(sensor_arr, I, s_shock)
+        _write_scalar!(sensor_arr, I, cparams.c_hyper > zero(FT) ? s_disc : s_shock)
     end
 
     F_vec = eval_body_force(forcing, vc, FT)
@@ -359,8 +467,9 @@ end
             rho_arr, u_arr, p_arr, grad_u, p, I, lat.cs2, cparams.gamma, cparams.U0_ft, Val(D),
         )
         phi_gated = HasSensor ? (one(FT) - s_disc) * phi_raw : phi_raw
-        # Bound (tau_f_eff - 0.5) * |Phi_corr| <= O(0.05 * p) to preserve positivity at low T_lat
-        phi_lim = FT(0.05) * p / max(tau_f_eff - FT(0.5), FT(0.1))
+        phi_lim = cparams.c_hyper > zero(FT) ?
+            (FT(0.5) * rho * lat.cs2) :
+            (FT(0.05) * p / max(tau_f_eff - FT(0.5), FT(0.1)))
         SMatrix{D, D, FT, D * D}(
             ntuple(idx -> clamp(@inbounds(phi_gated[idx]), -phi_lim, phi_lim), Val(D * D)),
         )
@@ -373,16 +482,24 @@ end
         F_vec, forcing, grad_u, Phi_corr, tau_f_eff, mu_eff, zeta_eff, sigma_f,
         Val(HasMHD), Val(SplitB0),
     )
-    _write_pop!(f_dst, I, f_star)
 
     h_star = collide_energy(
-        lat, h_loc, E_tot_tilde, rho, u_tilde, p, B_tot,
+        lat, h_loc, E_tot_tilde, rho, u_tilde, p, B_evol, B0_vec,
         grad_u, grad_T, grad_B, F_vec, forcing,
         cparams.inv_mu0, cparams.gamma, cparams.cp,
         tau_h_eff, mu_eff, zeta_eff, kappa_eff, eta_eff, sigma_h,
-        Val(HasMHD),
+        Val(HasMHD), Val(SplitB0),
     )
-    _write_pop!(h_dst, I, h_star)
+
+    if cparams.c_hyper > zero(FT)
+        f_star, h_star = _apply_hyper2_dissipation(
+            lat, f_star, h_star, rho_arr, u_arr, p_arr, B_arr, solid_mask,
+            I, rho, u_tilde, p, E_tot_tilde, B_sensor, cparams, vc,
+        )
+    end
+
+    _write_pop!(f_out, I, f_star)
+    _write_pop!(h_out, I, h_star)
     return nothing
 end
 
@@ -418,7 +535,7 @@ end
 
     sigma_phi, mu_eff, tau_g_eff = if HasSensor
         _s_sh, s_disc, _zeta_a, mu_art, _kap_a, eta_art = evaluate_shock_sensor(
-            rho_arr, p_arr, B_arr, B0_arr, grad_u, rho, p, B_tot, I, cparams,
+            rho_arr, p_arr, B_arr, B0_arr, grad_u, rho, p, SplitB0 ? B_evol : B_tot, I, cparams,
         )
         t_g = HasMHD ? clamp(FT(0.5) + (eta_base + eta_art) * lat_m.inv_cs2, FT(0.500001), cparams.tau_max) : cparams.tau_g
         (one(FT) - _s_sh, mu_base + mu_art, t_g)
@@ -481,10 +598,12 @@ end
 end
 
 @inline function _cell_collide_all!(
-        f_dst,
+        f_out,
+        f_in,
         phi1_dst,
         phi2_dst,
-        h_dst,
+        h_out,
+        h_in,
         g_dst,
         rho_arr,
         u_arr,
@@ -509,8 +628,8 @@ end
         return nothing
     end
     _cell_collide_hydro_energy!(
-        f_dst, h_dst, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, sensor_arr,
-        I, lat, lat_m, cparams, coll, forcing, les, vc,
+        f_out, f_in, h_out, h_in, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, sensor_arr,
+        I, lat, lat_m, cparams, coll, forcing, les, vc, solid_mask,
     )
     if HasMHD || C > D
         _cell_collide_transverse_mag!(
@@ -700,10 +819,12 @@ function compressible_pull_moments_cpu!(
 end
 
 function compressible_collide_cpu!(
-        f_dst::Array{FT},
+        f_out::Array{FT},
+        f_in::Array{FT},
         phi1_dst,
         phi2_dst,
-        h_dst::Array{FT},
+        h_out::Array{FT},
+        h_in::Array{FT},
         g_dst,
         rho_arr::Array{FT},
         u_arr::Array{FT},
@@ -725,14 +846,14 @@ function compressible_collide_cpu!(
         solid_mask = nothing,
     ) where {Q, Qt, Qm, C, FT, HasMHD, SplitB0}
     xr = interior_range(grid, 1)
-    bufs1 = (f_dst, h_dst, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, sensor_arr, solid_mask)
+    bufs1 = (f_out, f_in, h_out, h_in, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, sensor_arr, solid_mask)
     cfg1 = (lat, lat_m, cparams, coll, forcing, les)
     @_cpu_batch for ix in xr
         I = CartesianIndex(ix)
-        if bufs1[10] === nothing || !@inbounds(bufs1[10][I])
+        if bufs1[12] === nothing || !@inbounds(bufs1[12][I])
             _cell_collide_hydro_energy!(
-                bufs1[1], bufs1[2], bufs1[3], bufs1[4], bufs1[5], bufs1[6], bufs1[7], bufs1[8], bufs1[9],
-                I, cfg1[1], cfg1[2], cfg1[3], cfg1[4], cfg1[5], cfg1[6], vc,
+                bufs1[1], bufs1[2], bufs1[3], bufs1[4], bufs1[5], bufs1[6], bufs1[7], bufs1[8], bufs1[9], bufs1[10], bufs1[11],
+                I, cfg1[1], cfg1[2], cfg1[3], cfg1[4], cfg1[5], cfg1[6], vc, bufs1[12],
             )
         end
     end
@@ -753,10 +874,12 @@ function compressible_collide_cpu!(
 end
 
 function compressible_collide_cpu!(
-        f_dst::Array{FT},
+        f_out::Array{FT},
+        f_in::Array{FT},
         phi1_dst,
         phi2_dst,
-        h_dst::Array{FT},
+        h_out::Array{FT},
+        h_in::Array{FT},
         g_dst,
         rho_arr::Array{FT},
         u_arr::Array{FT},
@@ -779,15 +902,15 @@ function compressible_collide_cpu!(
     ) where {Q, Qt, Qm, C, FT, HasMHD, SplitB0}
     xr = interior_range(grid, 1)
     yr = interior_range(grid, 2)
-    bufs1 = (f_dst, h_dst, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, sensor_arr, solid_mask)
+    bufs1 = (f_out, f_in, h_out, h_in, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, sensor_arr, solid_mask)
     cfg1 = (lat, lat_m, cparams, coll, forcing, les)
     @_cpu_batch for iy in yr
         for ix in xr
             I = CartesianIndex(ix, iy)
-            if bufs1[10] === nothing || !@inbounds(bufs1[10][I])
+            if bufs1[12] === nothing || !@inbounds(bufs1[12][I])
                 _cell_collide_hydro_energy!(
-                    bufs1[1], bufs1[2], bufs1[3], bufs1[4], bufs1[5], bufs1[6], bufs1[7], bufs1[8], bufs1[9],
-                    I, cfg1[1], cfg1[2], cfg1[3], cfg1[4], cfg1[5], cfg1[6], vc,
+                    bufs1[1], bufs1[2], bufs1[3], bufs1[4], bufs1[5], bufs1[6], bufs1[7], bufs1[8], bufs1[9], bufs1[10], bufs1[11],
+                    I, cfg1[1], cfg1[2], cfg1[3], cfg1[4], cfg1[5], cfg1[6], vc, bufs1[12],
                 )
             end
         end
@@ -811,10 +934,12 @@ function compressible_collide_cpu!(
 end
 
 function compressible_collide_cpu!(
-        f_dst::Array{FT},
+        f_out::Array{FT},
+        f_in::Array{FT},
         phi1_dst,
         phi2_dst,
-        h_dst::Array{FT},
+        h_out::Array{FT},
+        h_in::Array{FT},
         g_dst,
         rho_arr::Array{FT},
         u_arr::Array{FT},
@@ -839,17 +964,17 @@ function compressible_collide_cpu!(
     Ny = grid.N[2]
     nyz = Ny * grid.N[3]
     h = grid.halo
-    bufs1 = (f_dst, h_dst, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, sensor_arr, solid_mask)
+    bufs1 = (f_out, f_in, h_out, h_in, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, sensor_arr, solid_mask)
     cfg1 = (lat, lat_m, cparams, coll, forcing, les)
     @_cpu_batch for lin_yz in 1:nyz
         iy = h + mod1(lin_yz, Ny)
         iz = h + fld1(lin_yz, Ny)
         for ix in xr
             I = CartesianIndex(ix, iy, iz)
-            if bufs1[10] === nothing || !@inbounds(bufs1[10][I])
+            if bufs1[12] === nothing || !@inbounds(bufs1[12][I])
                 _cell_collide_hydro_energy!(
-                    bufs1[1], bufs1[2], bufs1[3], bufs1[4], bufs1[5], bufs1[6], bufs1[7], bufs1[8], bufs1[9],
-                    I, cfg1[1], cfg1[2], cfg1[3], cfg1[4], cfg1[5], cfg1[6], vc,
+                    bufs1[1], bufs1[2], bufs1[3], bufs1[4], bufs1[5], bufs1[6], bufs1[7], bufs1[8], bufs1[9], bufs1[10], bufs1[11],
+                    I, cfg1[1], cfg1[2], cfg1[3], cfg1[4], cfg1[5], cfg1[6], vc, bufs1[12],
                 )
             end
         end
@@ -869,6 +994,189 @@ function compressible_collide_cpu!(
                     )
                 end
             end
+        end
+    end
+    return nothing
+end
+
+function compressible_collide_cpu!(
+        f_dst::Array{FT},
+        phi1_dst,
+        phi2_dst,
+        h_dst::Array{FT},
+        g_dst,
+        rho_arr::Array{FT},
+        u_arr::Array{FT},
+        p_arr::Array{FT},
+        T_arr::Array{FT},
+        B_arr::Array{FT},
+        B0_arr::Array{FT},
+        psi_arr::Array{FT},
+        sensor_arr::Array{FT},
+        grid::UniformGrid{D, FT},
+        lat::VelocitySet{D, Q, FT},
+        lat_t::VelocitySet{D, Qt, FT},
+        lat_m::VelocitySet{D, Qm, FT},
+        cparams::CompressibleParams{D, C, FT, HasMHD, SplitB0},
+        coll::AbstractCollisionModel{FT},
+        forcing::AbstractForcing,
+        les::AbstractTurbulenceModel,
+        vc::Val{C},
+        solid_mask = nothing,
+    ) where {D, Q, Qt, Qm, C, FT, HasMHD, SplitB0}
+    return compressible_collide_cpu!(
+        f_dst, f_dst, phi1_dst, phi2_dst, h_dst, h_dst, g_dst,
+        rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, psi_arr, sensor_arr,
+        grid, lat, lat_t, lat_m, cparams, coll, forcing, les, vc, solid_mask,
+    )
+end
+
+# ------------------------------------------------------------------------------
+# Conservative Pass 2b telescoping fluid-fluid stabilization (for c_hyper > 0)
+# ------------------------------------------------------------------------------
+@inline _get_pop_q(arr, I::CartesianIndex{1}, q::Int) = @inbounds arr[I[1], q]
+@inline _get_pop_q(arr, I::CartesianIndex{2}, q::Int) = @inbounds arr[I[1], I[2], q]
+@inline _get_pop_q(arr, I::CartesianIndex{3}, q::Int) = @inbounds arr[I[1], I[2], I[3], q]
+
+@inline _set_pop_q!(arr, I::CartesianIndex{1}, q::Int, v) = (@inbounds arr[I[1], q] = v; nothing)
+@inline _set_pop_q!(arr, I::CartesianIndex{2}, q::Int, v) = (@inbounds arr[I[1], I[2], q] = v; nothing)
+@inline _set_pop_q!(arr, I::CartesianIndex{3}, q::Int, v) = (@inbounds arr[I[1], I[2], I[3], q] = v; nothing)
+
+@inline function _cell_stabilize!(
+        f_dst,
+        f_src,
+        h_dst,
+        h_src,
+        sensor_arr,
+        I::CartesianIndex{D},
+        ir_bounds::NTuple{D, Tuple{Int, Int}},
+        ::Val{Q},
+        cparams::CompressibleParams{D, C, FT, HasMHD, SplitB0, HasGLM, HasSensor},
+        solid_mask,
+    ) where {D, Q, C, FT, HasMHD, SplitB0, HasGLM, HasSensor}
+    if solid_mask !== nothing && @inbounds(solid_mask[I])
+        return nothing
+    end
+    s_c = HasSensor ? _read_scalar(sensor_arr, I) : zero(FT)
+    c_base = FT(0.04) * cparams.c_hyper
+    c_shock = FT(0.32) * cparams.c_hyper
+    alphas = ntuple(Val(2 * D)) do dir
+        d = (dir + 1) >> 1
+        side = isodd(dir) ? -1 : 1
+        lo_d, hi_d = @inbounds ir_bounds[d]
+        valid_bnd = side == -1 ? (@inbounds(I[d]) > lo_d) : (@inbounds(I[d]) < hi_d)
+        valid_bnd || return zero(FT)
+        Jn = _shift_axis_ci(I, d, side)
+        if solid_mask !== nothing && @inbounds(solid_mask[Jn])
+            return zero(FT)
+        end
+        s_max = HasSensor ? max(s_c, _read_scalar(sensor_arr, Jn)) : zero(FT)
+        @_fma(c_shock, s_max, c_base)
+    end
+    @inbounds for q in 1:Q
+        fc = _get_pop_q(f_src, I, q)
+        hc = _get_pop_q(h_src, I, q)
+        df = zero(FT)
+        dh = zero(FT)
+        for d in 1:D
+            alp_m = alphas[2 * d - 1]
+            if alp_m > zero(FT)
+                Jm = _shift_axis_ci(I, d, -1)
+                df = @_fma(alp_m, _get_pop_q(f_src, Jm, q) - fc, df)
+                dh = @_fma(alp_m, _get_pop_q(h_src, Jm, q) - hc, dh)
+            end
+            alp_p = alphas[2 * d]
+            if alp_p > zero(FT)
+                Jp = _shift_axis_ci(I, d, 1)
+                df = @_fma(alp_p, _get_pop_q(f_src, Jp, q) - fc, df)
+                dh = @_fma(alp_p, _get_pop_q(h_src, Jp, q) - hc, dh)
+            end
+        end
+        _set_pop_q!(f_dst, I, q, fc + df)
+        _set_pop_q!(h_dst, I, q, hc + dh)
+    end
+    return nothing
+end
+
+function compressible_stabilize_cpu!(
+        f_dst::Array{FT},
+        f_src::Array{FT},
+        h_dst::Array{FT},
+        h_src::Array{FT},
+        sensor_arr::Array{FT},
+        grid::UniformGrid{1, FT},
+        lat::VelocitySet{1, Q, FT},
+        cparams::CompressibleParams{1, C, FT},
+        solid_mask = nothing,
+    ) where {Q, C, FT}
+    xr = interior_range(grid, 1)
+    ir_b = ((first(xr), last(xr)),)
+    bufs = (f_dst, f_src, h_dst, h_src, sensor_arr, solid_mask)
+    cfg = (ir_b, Val(Q), cparams)
+    @_cpu_batch for ix in xr
+        _cell_stabilize!(
+            bufs[1], bufs[2], bufs[3], bufs[4], bufs[5],
+            CartesianIndex(ix), cfg[1], cfg[2], cfg[3], bufs[6],
+        )
+    end
+    return nothing
+end
+
+function compressible_stabilize_cpu!(
+        f_dst::Array{FT},
+        f_src::Array{FT},
+        h_dst::Array{FT},
+        h_src::Array{FT},
+        sensor_arr::Array{FT},
+        grid::UniformGrid{2, FT},
+        lat::VelocitySet{2, Q, FT},
+        cparams::CompressibleParams{2, C, FT},
+        solid_mask = nothing,
+    ) where {Q, C, FT}
+    xr = interior_range(grid, 1)
+    yr = interior_range(grid, 2)
+    ir_b = ((first(xr), last(xr)), (first(yr), last(yr)))
+    bufs = (f_dst, f_src, h_dst, h_src, sensor_arr, solid_mask)
+    cfg = (ir_b, Val(Q), cparams)
+    @_cpu_batch for iy in yr
+        for ix in xr
+            _cell_stabilize!(
+                bufs[1], bufs[2], bufs[3], bufs[4], bufs[5],
+                CartesianIndex(ix, iy), cfg[1], cfg[2], cfg[3], bufs[6],
+            )
+        end
+    end
+    return nothing
+end
+
+function compressible_stabilize_cpu!(
+        f_dst::Array{FT},
+        f_src::Array{FT},
+        h_dst::Array{FT},
+        h_src::Array{FT},
+        sensor_arr::Array{FT},
+        grid::UniformGrid{3, FT},
+        lat::VelocitySet{3, Q, FT},
+        cparams::CompressibleParams{3, C, FT},
+        solid_mask = nothing,
+    ) where {Q, C, FT}
+    xr = interior_range(grid, 1)
+    yr = interior_range(grid, 2)
+    zr = interior_range(grid, 3)
+    ir_b = ((first(xr), last(xr)), (first(yr), last(yr)), (first(zr), last(zr)))
+    Ny = grid.N[2]
+    nyz = Ny * grid.N[3]
+    h = grid.halo
+    bufs = (f_dst, f_src, h_dst, h_src, sensor_arr, solid_mask)
+    cfg = (ir_b, Val(Q), cparams)
+    @_cpu_batch for lin_yz in 1:nyz
+        iy = h + mod1(lin_yz, Ny)
+        iz = h + fld1(lin_yz, Ny)
+        for ix in xr
+            _cell_stabilize!(
+                bufs[1], bufs[2], bufs[3], bufs[4], bufs[5],
+                CartesianIndex(ix, iy, iz), cfg[1], cfg[2], cfg[3], bufs[6],
+            )
         end
     end
     return nothing
@@ -920,10 +1228,12 @@ end
 end
 
 @kernel function _compressible_collide_kernel!(
-        f_dst,
+        f_out,
+        f_in,
         phi1_dst,
         phi2_dst,
-        h_dst,
+        h_out,
+        h_in,
         g_dst,
         @Const(rho_arr),
         @Const(u_arr),
@@ -947,10 +1257,27 @@ end
     I_int = @index(Global, Cartesian)
     I = _offset_ci(I_int, halo)
     _cell_collide_all!(
-        f_dst, phi1_dst, phi2_dst, h_dst, g_dst,
+        f_out, f_in, phi1_dst, phi2_dst, h_out, h_in, g_dst,
         rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, psi_arr, sensor_arr,
         I, lat, lat_t, lat_m, cparams, coll, forcing, les, vc, solid_mask,
     )
+end
+
+@kernel function _compressible_stabilize_kernel!(
+        f_dst,
+        @Const(f_src),
+        h_dst,
+        @Const(h_src),
+        @Const(sensor_arr),
+        halo::Int,
+        ir_bounds::NTuple{D, Tuple{Int, Int}},
+        vq::Val{Q},
+        cparams::CompressibleParams{D, C, FT},
+        @Const(solid_mask),
+    ) where {D, Q, C, FT}
+    I_int = @index(Global, Cartesian)
+    I = _offset_ci(I_int, halo)
+    _cell_stabilize!(f_dst, f_src, h_dst, h_src, sensor_arr, I, ir_bounds, vq, cparams, solid_mask)
 end
 
 function compressible_pull_moments_ka!(
@@ -995,6 +1322,44 @@ end
 
 function compressible_collide_ka!(
         backend,
+        f_out,
+        f_in,
+        phi1_dst,
+        phi2_dst,
+        h_out,
+        h_in,
+        g_dst,
+        rho_arr,
+        u_arr,
+        p_arr,
+        T_arr,
+        B_arr,
+        B0_arr,
+        psi_arr,
+        sensor_arr,
+        grid::UniformGrid{D, FT},
+        lat::VelocitySet{D, Q, FT},
+        lat_t::VelocitySet{D, Qt, FT},
+        lat_m::VelocitySet{D, Qm, FT},
+        cparams::CompressibleParams{D, C, FT},
+        coll::AbstractCollisionModel{FT},
+        forcing::AbstractForcing,
+        les::AbstractTurbulenceModel,
+        vc::Val{C},
+        solid_mask = nothing,
+    ) where {D, Q, Qt, Qm, C, FT}
+    k = _compressible_collide_kernel!(backend)
+    k(
+        f_out, f_in, phi1_dst, phi2_dst, h_out, h_in, g_dst,
+        rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, psi_arr, sensor_arr,
+        grid.halo, lat, lat_t, lat_m, cparams, coll, forcing, les, vc, solid_mask; ndrange = grid.N,
+    )
+    synchronize(backend)
+    return nothing
+end
+
+function compressible_collide_ka!(
+        backend,
         f_dst,
         phi1_dst,
         phi2_dst,
@@ -1019,12 +1384,28 @@ function compressible_collide_ka!(
         vc::Val{C},
         solid_mask = nothing,
     ) where {D, Q, Qt, Qm, C, FT}
-    k = _compressible_collide_kernel!(backend)
-    k(
-        f_dst, phi1_dst, phi2_dst, h_dst, g_dst,
+    return compressible_collide_ka!(
+        backend, f_dst, f_dst, phi1_dst, phi2_dst, h_dst, h_dst, g_dst,
         rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, psi_arr, sensor_arr,
-        grid.halo, lat, lat_t, lat_m, cparams, coll, forcing, les, vc, solid_mask; ndrange = grid.N,
+        grid, lat, lat_t, lat_m, cparams, coll, forcing, les, vc, solid_mask,
     )
+end
+
+function compressible_stabilize_ka!(
+        backend,
+        f_dst,
+        f_src,
+        h_dst,
+        h_src,
+        sensor_arr,
+        grid::UniformGrid{D, FT},
+        lat::VelocitySet{D, Q, FT},
+        cparams::CompressibleParams{D, C, FT},
+        solid_mask = nothing,
+    ) where {D, Q, C, FT}
+    ir_b = ntuple(d -> (first(interior_range(grid, d)), last(interior_range(grid, d))), Val(D))
+    k = _compressible_stabilize_kernel!(backend)
+    k(f_dst, f_src, h_dst, h_src, sensor_arr, grid.halo, ir_b, Val(Q), cparams, solid_mask; ndrange = grid.N)
     synchronize(backend)
     return nothing
 end

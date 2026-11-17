@@ -227,6 +227,75 @@ function main()
     init_fields!(sim_sponge; rho = 1.0, u = (0.03, 0.0))
     JET.@test_opt target_modules = (LBM,) _run_step(sim_sponge)
 
+    p_inf = 0.18^2 / (5 / 3)
+    bcs_bow2 = DomainBoundaries(
+        2;
+        faces = (
+            SupersonicInflowBoundary(1.0, (0.279, 0.0), p_inf; B_in = (0.0, 0.015), dim = 2, n_comp = 2),
+            ExtrapolationOutflowBoundary(),
+            ExtrapolationOutflowBoundary(),
+            ExtrapolationOutflowBoundary(),
+        ),
+    )
+    sim_mag_bow2 = Simulation(
+        ;
+        dim = 2,
+        n_comp = 2,
+        N = (16, 12),
+        bounds = ((-2.0, 2.0), (-1.5, 1.5)),
+        collision = HRRCollision(; tau = 0.56),
+        bcs = bcs_bow2,
+        mhd = true,
+        tau_g = 0.58,
+        compressible = true,
+        gamma = 5 / 3,
+        glm = true,
+        shock_sensor = true,
+        cubic_defect = true,
+        field_splitting = LineDipole2D((0.0, -0.18 * 0.25^2), (-0.4, 0.0); r_min = 0.08),
+        obstacles = CylinderObstacle((-0.4, 0.0), 0.25; thermal_bc = :adiabatic, magnetic_bc = :insulating),
+    )
+    init_fields!(sim_mag_bow2; rho = 1.0, u = (0.279, 0.0), p = p_inf, B = (0.0, 0.015))
+    JET.@test_opt target_modules = (LBM,) _run_step(sim_mag_bow2)
+    JET.@test_opt target_modules = (LBM,) compute_obstacle_force(sim_mag_bow2)
+    JET.@test_opt target_modules = (LBM,) compute_obstacle_torque(sim_mag_bow2)
+
+    bcs_bow3 = DomainBoundaries(
+        3;
+        faces = (
+            SupersonicInflowBoundary(
+                1.0, (0.279, 0.0, 0.0), p_inf; B_in = (0.0, 0.0, 0.015), dim = 3, n_comp = 3
+            ),
+            ExtrapolationOutflowBoundary(),
+            ExtrapolationOutflowBoundary(),
+            ExtrapolationOutflowBoundary(),
+            ExtrapolationOutflowBoundary(),
+            ExtrapolationOutflowBoundary(),
+        ),
+    )
+    sim_mag_bow3 = Simulation(
+        ;
+        dim = 3,
+        n_comp = 3,
+        N = (12, 8, 8),
+        bounds = ((-1.5, 1.5), (-1.0, 1.0), (-1.0, 1.0)),
+        collision = HRRCollision(; tau = 0.56),
+        bcs = bcs_bow3,
+        mhd = true,
+        tau_g = 0.58,
+        compressible = true,
+        gamma = 5 / 3,
+        glm = true,
+        shock_sensor = true,
+        cubic_defect = true,
+        field_splitting = DipoleField((0.0, 0.0, -0.2 * 0.3^3), (-0.3, 0.0, 0.0); r_min = 0.08),
+        obstacles = SphereObstacle((-0.3, 0.0, 0.0), 0.3; thermal_bc = :adiabatic, magnetic_bc = :insulating),
+    )
+    init_fields!(sim_mag_bow3; rho = 1.0, u = (0.279, 0.0, 0.0), p = p_inf, B = (0.0, 0.0, 0.015))
+    JET.@test_opt target_modules = (LBM,) _run_step(sim_mag_bow3)
+    JET.@test_opt target_modules = (LBM,) compute_obstacle_force(sim_mag_bow3)
+    JET.@test_opt target_modules = (LBM,) compute_obstacle_torque(sim_mag_bow3)
+
     JET.@test_opt target_modules = (LBM,) compute_total_mass(sim_obs_cmhd)
     JET.@test_opt target_modules = (LBM,) compute_total_energy(sim_obs_cmhd)
     JET.@test_opt target_modules = (LBM,) compute_divergence_B(sim_obs_cmhd)

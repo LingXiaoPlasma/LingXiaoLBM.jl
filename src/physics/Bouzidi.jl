@@ -4,6 +4,7 @@ using Adapt: Adapt
 using KernelAbstractions: KernelAbstractions, @Const, @index, @kernel, synchronize
 using StaticArrays: SVector
 using ..CompressibleConfig: CompressibleParams
+using ..Distributions: StateBundle
 using ..Equilibrium: compute_energy_flux_and_tensor, equilibrium_energy
 using ..FieldSplitting: AbstractBackgroundField, evaluate_B0, has_field_splitting
 using ..Grids: UniformGrid, cell_coord, interior_ranges
@@ -959,31 +960,40 @@ end
         lat::VelocitySet{D, Q, FT},
         cparams::CompressibleParams{D, C, FT, HasMHD, SplitB0},
         use_curved::Bool,
+        mode_code::Int,
         l::Int,
     ) where {D, Q, C, FT, HasMHD, SplitB0}
-    fluid_idx, solid_idx, upstream_idx, _, dir_i, opp_i, is_valid_up, thermal_kind, _, q_arr, wall_T, _, wall_u, _ = larrs
+    fluid_idx, solid_idx, upstream_idx, upstream2_idx, dir_i, opp_i, is_valid_up, thermal_kind, _, q_arr, wall_T, _, wall_u, _ = larrs
     @inbounds begin
         sf = fluid_idx[l]
         ss = solid_idx[l]
         sff = upstream_idx[l]
+        sfff = upstream2_idx[l]
         i = dir_i[l]
         oi = opp_i[l]
         i_off = (i - 1) * n_sp
         oi_off = (oi - 1) * n_sp
 
         if thermal_kind[l] == THERMAL_ADIABATIC
-            h_src[ss + oi_off] = h_src[sf + i_off]
+            h_f = h_src[sf + i_off]
+            h_ff = h_src[sff + i_off]
+            h_fff = h_src[sfff + i_off]
+            h_fo = h_src[sf + oi_off]
+            h_off = h_src[sff + oi_off]
+            h_src[ss + oi_off] = _bouzidi_pop_value(
+                h_f, h_ff, h_fff, h_fo, h_off, zero(FT), q_arr[l], is_valid_up[l], mode_code,
+            )
         else
             p_w = max(p_arr[sf], cparams.p_floor)
             rho_w = max(p_w / (cparams.R_gas * wall_T[l]), cparams.rho_floor)
             u_w = SVector{C, FT}(ntuple(a -> wall_u[l, a], Val(C)))
-            B_tot_w = if HasMHD
-                SVector{C, FT}(
-                    ntuple(Val(C)) do a
-                        off = sf + (a - 1) * n_sp
-                        B_arr[off] + (SplitB0 ? B0_arr[off] : zero(FT))
-                    end,
-                )
+            B_evol_w = if HasMHD
+                SVector{C, FT}(ntuple(a -> B_arr[sf + (a - 1) * n_sp], Val(C)))
+            else
+                zero(SVector{C, FT})
+            end
+            B0_w = if HasMHD && SplitB0
+                SVector{C, FT}(ntuple(a -> B0_arr[sf + (a - 1) * n_sp], Val(C)))
             else
                 zero(SVector{C, FT})
             end
@@ -992,14 +1002,14 @@ end
             for a in 1:C
                 u_sq = @_fma(u_w[a], u_w[a], u_sq)
                 if HasMHD
-                    b_sq = @_fma(B_tot_w[a], B_tot_w[a], b_sq)
+                    b_sq = @_fma(B_evol_w[a], B_evol_w[a], b_sq)
                 end
             end
             E_w = p_w / (cparams.gamma - one(FT)) + FT(0.5) * rho_w * u_sq +
                 (HasMHD ? FT(0.5) * cparams.inv_mu0 * b_sq : zero(FT))
             q_Ew, R_Ew = compute_energy_flux_and_tensor(
-                E_w, rho_w, u_w, p_w, B_tot_w, cparams.inv_mu0, lat.cs2,
-                Val(D), Val(HasMHD),
+                E_w, rho_w, u_w, p_w, B_evol_w, B0_w, cparams.inv_mu0, lat.cs2,
+                Val(D), Val(HasMHD), Val(SplitB0),
             )
             psi_sym = equilibrium_energy(lat, i, E_w, q_Ew, R_Ew) +
                 equilibrium_energy(lat, oi, E_w, q_Ew, R_Ew)
@@ -1023,10 +1033,11 @@ end
         lat::VelocitySet,
         cparams::CompressibleParams,
         use_curved::Bool,
+        mode_code::Int,
         l::Int,
     )
     return _link_energy_bc_raw!(
-        h_src, p_arr, B_arr, B0_arr, _link_arrays(links), links.n_spatial, lat, cparams, use_curved, l,
+        h_src, p_arr, B_arr, B0_arr, _link_arrays(links), links.n_spatial, lat, cparams, use_curved, mode_code, l,
     )
 end
 
@@ -1039,9 +1050,10 @@ end
         lat::VelocitySet,
         cparams::CompressibleParams,
         use_curved::Bool,
+        mode_code::Int,
     )
     l = @index(Global, Linear)
-    _link_energy_bc!(h_src, p_arr, B_arr, B0_arr, links, lat, cparams, use_curved, l)
+    _link_energy_bc!(h_src, p_arr, B_arr, B0_arr, links, lat, cparams, use_curved, mode_code, l)
 end
 
 function apply_obstacle_energy_bcs!(
@@ -1058,16 +1070,17 @@ function apply_obstacle_energy_bcs!(
     links = obs.links_f
     links.n_links == 0 && return nothing
     use_curved = obs.mode !== :bounce_back
+    mode_code = _mode_to_int(obs.mode)
     if !use_ka && backend isa KernelAbstractions.CPU && h_src isa Array
         larrs = _link_arrays(links)
         n_sp = links.n_spatial
         n_links = links.n_links
         @_cpu_batch for l in 1:n_links
-            _link_energy_bc_raw!(h_src, p_arr, B_arr, B0_arr, larrs, n_sp, lat, cparams, use_curved, l)
+            _link_energy_bc_raw!(h_src, p_arr, B_arr, B0_arr, larrs, n_sp, lat, cparams, use_curved, mode_code, l)
         end
     else
         k = _obstacle_energy_bc_kernel!(backend)
-        k(h_src, p_arr, B_arr, B0_arr, links, lat, cparams, use_curved; ndrange = links.n_links)
+        k(h_src, p_arr, B_arr, B0_arr, links, lat, cparams, use_curved, mode_code; ndrange = links.n_links)
         synchronize(backend)
     end
     return nothing
@@ -1346,16 +1359,16 @@ end
 # ------------------------------------------------------------------------------
 # 6. Galilean-invariant surface force & torque diagnostics
 # ------------------------------------------------------------------------------
-function _force_scale_factor(sim, scale::Symbol, ::Type{FT}) where {FT <: AbstractFloat}
-    D = ndims(sim.state.fields.rho)
+function _force_scale_factor(sim, scale::Symbol, ::Val{D}, ::Type{FT}) where {D, FT <: AbstractFloat}
     dx = sim.grid.dx
+    area_scale = D == 1 ? one(FT) : (D == 2 ? dx : dx * dx)
     if scale === :lattice
         return one(FT)
     elseif scale === :grid
-        return dx^(D - 1)
+        return area_scale
     elseif scale === :physical
         u = sim.units
-        return u.rho_phys * (u.c_lat^2) * (dx^(D - 1))
+        return u.rho_phys * (u.c_lat^2) * area_scale
     else
         throw(ArgumentError("scale must be :grid, :lattice, or :physical, got :$scale"))
     end
@@ -1370,8 +1383,8 @@ function _extract_active_host_arrays(sim)
     rho_h = _as_host(fields.rho)
     B_h = _as_host(fields.B)
     B0_h = _as_host(fields.B0)
-    phi_tup = sim.state.phi === nothing ? () :
-        ntuple(m -> _as_host(sim.parity ? sim.state.phi[m].b : sim.state.phi[m].a), length(sim.state.phi))
+    phi = sim.state.phi
+    phi_tup = phi === nothing ? () : map(p -> _as_host(sim.parity ? p.b : p.a), phi)
     return f_src, phi_tup, rho_h, B_h, B0_h
 end
 
@@ -1411,6 +1424,26 @@ end
     end
 end
 
+@inline function _maxwell_link_traction(
+        B1::SVector{C, FT},
+        B0::SVector{C, FT},
+        dS::SVector{D, FT},
+        b1_ds::FT,
+        b0_ds::FT,
+        half_bsq::FT,
+        inv_mu0::FT,
+        split_b0::Bool,
+    ) where {D, C, FT}
+    return SVector{C, FT}(
+        ntuple(Val(C)) do a
+            tension = split_b0 ?
+                ((B0[a] + B1[a]) * b1_ds + B1[a] * b0_ds) :
+                (B1[a] * b1_ds)
+            inv_mu0 * (tension - (a <= D ? half_bsq * dS[a] : zero(FT)))
+        end,
+    )
+end
+
 @inline function _link_force_lattice(
         f_h::Array{FT},
         rho_h::Array{FT},
@@ -1441,49 +1474,46 @@ end
                 end
             end,
         )
-        if has_mhd && include_maxwell
-            B_loc = SVector{C, FT}(
-                ntuple(a -> B_h[sf + (a - 1) * n_sp] + (split_b0 ? B0_h[sf + (a - 1) * n_sp] : zero(FT)), Val(C)),
-            )
-            b_sq = sum(abs2, B_loc)
-            dS = SVector{D, FT}(ntuple(d -> -FT(2) * lat.w[i] * lat.inv_cs2 * FT(lat.c[d, i]), Val(D)))
-            B_dot_dS = zero(FT)
-            for d in 1:D
-                B_dot_dS = @_fma(B_loc[d], dS[d], B_dot_dS)
-            end
-            half_bsq = FT(0.5) * b_sq
-            F_max = SVector{C, FT}(
-                ntuple(Val(C)) do a
-                    val = inv_mu0 * (B_loc[a] * B_dot_dS - (a <= D ? half_bsq * dS[a] : zero(FT)))
-                    val
-                end,
-            )
-            return F_lat + F_max
-        else
+        if !has_mhd || include_maxwell
             return F_lat
+        else
+            B1 = SVector{C, FT}(ntuple(a -> B_h[sf + (a - 1) * n_sp], Val(C)))
+            B0 = split_b0 ?
+                SVector{C, FT}(ntuple(a -> B0_h[sf + (a - 1) * n_sp], Val(C))) :
+                zero(SVector{C, FT})
+            b_sq_pert = sum(abs2, B1)
+            if split_b0
+                for a in 1:C
+                    b_sq_pert = @_fma(FT(2) * B0[a], B1[a], b_sq_pert)
+                end
+            end
+            dS = SVector{D, FT}(ntuple(d -> -FT(2) * lat.w[i] * lat.inv_cs2 * FT(lat.c[d, i]), Val(D)))
+            b1_dot_acc = zero(FT)
+            b0_dot_acc = zero(FT)
+            for d in 1:D
+                b1_dot_acc = @_fma(B1[d], dS[d], b1_dot_acc)
+                if split_b0
+                    b0_dot_acc = @_fma(B0[d], dS[d], b0_dot_acc)
+                end
+            end
+            half_bsq = FT(0.5) * b_sq_pert
+            F_max_pert = _maxwell_link_traction(
+                B1, B0, dS, b1_dot_acc, b0_dot_acc, half_bsq, inv_mu0, split_b0,
+            )
+            return F_lat - F_max_pert
         end
     end
 end
 
-"""
-    compute_obstacle_force(sim; obstacle_id=nothing, include_maxwell=true, scale=:grid) -> SVector{C, FT}
+@inline _zero_force_from_state(::StateBundle{D, C, FT}) where {D, C, FT} = zero(SVector{C, FT})
 
-Compute total hydrodynamic (Wen et al. 2014 Galilean-invariant momentum exchange across
-`BoundaryLinkList`) and magnetic Maxwell stress force exerted by the fluid on obstacles
-matching `obstacle_id` (or all obstacles when `obstacle_id === nothing`).
-"""
-function compute_obstacle_force(
-        sim;
-        obstacle_id::Union{Nothing, Integer} = nothing,
-        include_maxwell::Bool = true,
-        scale::Symbol = :grid,
-    )
-    obs = sim.obstacles
-    D = ndims(sim.state.fields.rho)
-    FT = typeof(sim.t)
-    C = size(sim.state.fields.u, D + 1)
-    obs === nothing && return zero(SVector{C, FT})
-
+function _compute_obstacle_force_bundle(
+        sim,
+        obs::ObstacleBundle{D, C, FT},
+        obstacle_id::Union{Nothing, Integer},
+        include_maxwell::Bool,
+        scale::Symbol,
+    ) where {D, C, FT}
     f_h, phi_tup, rho_h, B_h, B0_h = _extract_active_host_arrays(sim)
     links = obs.links_f
     lat = sim.lattice
@@ -1527,15 +1557,32 @@ function compute_obstacle_force(
                     p_fo = phi_arr[sf + ok_off]
                     psi_sym = FT(2) * lat_t.w[k] * rho_f * links_t_h.wall_u[l, a_comp]
                     p_in = _curved_abb(p_f, p_ff, p_fo, psi_sym, q, vup, use_curved)
-                    # Outward transverse momentum exchange along cut link: phi^* - phi_in? Wait: phi^{bar_k} carries u_a * (-c_{bar_k}) = +u_a * c_k!
-                    # Flux transferred into solid along link: phi^*_k + phi_in (Wait: outgoing carries +c_{kx}*u_a? No: phi^* carries +u_a in direction k, reflected phi_in carries -u_a in opp direction! Check: phi^* + (-phi_in) or wait: p_eq = w*(u_a + c⋅F/cs2), p_eq(k) - p_eq(opp) => total +p_f - (-p_in) = p_f + p_in when symmetric, EXCEPT ABB sets p_in = 2*w*rho*u_w - p_f so p_f + p_in = 2*w*rho*u_w! No, shear stress across wall is tau_{ny} = c_n * phi^{neq}: outgoing - incoming! Wait: c_{oi} = -c_i, so flux to wall is c_i*u_a => u_a_f - u_a_w corresponds to phi_f - phi_in!)
-                    F_tot += SVector{C, FT}(ntuple(a -> a == a_comp ? (p_f - p_in) : zero(FT), Val(C)))
+                    # Outward transverse momentum exchange along cut link: shear flux across wall is proportional to phi_f - phi_in
+                    F_tot = Base.setindex(F_tot, F_tot[a_comp] + (p_f - p_in), a_comp)
                 end
             end
         end
     end
 
-    return F_tot * _force_scale_factor(sim, scale, FT)
+    return F_tot * _force_scale_factor(sim, scale, Val(D), FT)
+end
+
+"""
+    compute_obstacle_force(sim; obstacle_id=nothing, include_maxwell=true, scale=:grid) -> SVector{C, FT}
+
+Compute total hydrodynamic (Wen et al. 2014 Galilean-invariant momentum exchange across
+`BoundaryLinkList`) and magnetic Maxwell stress force exerted by the fluid on obstacles
+matching `obstacle_id` (or all obstacles when `obstacle_id === nothing`).
+"""
+function compute_obstacle_force(
+        sim;
+        obstacle_id::Union{Nothing, Integer} = nothing,
+        include_maxwell::Bool = true,
+        scale::Symbol = :grid,
+    )
+    obs = sim.obstacles
+    obs === nothing && return _zero_force_from_state(sim.state)
+    return _compute_obstacle_force_bundle(sim, obs, obstacle_id, include_maxwell, scale)
 end
 
 function _to_host_links(links::BoundaryLinkList{D, C, FT, Vector{Int}, Vector{FT}, Matrix{FT}}) where {D, C, FT}
@@ -1566,37 +1613,38 @@ function _to_host_links(links::BoundaryLinkList{D, C, FT}) where {D, C, FT}
     )
 end
 
-"""
-    compute_obstacle_torque(sim, center=nothing; obstacle_id=nothing, include_maxwell=true, scale=:grid)
-
-Compute hydrodynamic + magnetic torque around `center` (defaults to the referenced obstacle's
-`center` when available, or grid center) at exact cut points `x_w = cut_pos[l]`.
-Returns scalar torque `τ_z` in `D=2` and `SVector{3, FT}` in `D=3`.
-"""
-function compute_obstacle_torque(
-        sim,
-        center = nothing;
-        obstacle_id::Union{Nothing, Integer} = nothing,
-        include_maxwell::Bool = true,
-        scale::Symbol = :grid,
-    )
-    obs = sim.obstacles
-    D = ndims(sim.state.fields.rho)
-    FT = typeof(sim.t)
+@inline function _zero_torque_from_state(::StateBundle{D, C, FT}) where {D, C, FT}
     D >= 2 || throw(ArgumentError("Torque is undefined for 1D geometry"))
-    if obs === nothing
-        return D == 2 ? zero(FT) : zero(SVector{3, FT})
-    end
+    return D == 2 ? zero(FT) : zero(SVector{3, FT})
+end
 
+@inline function _single_obs_center(o, fallback::SVector{D, FT}) where {D, FT}
+    return hasproperty(o, :center) ? SVector{D, FT}(getproperty(o, :center)) : fallback
+end
+
+@inline _tuple_obs_center(::Tuple{}, ::Int, ::Int, fallback::SVector{D, FT}) where {D, FT} = fallback
+
+@inline function _tuple_obs_center(tup::Tuple, idx::Int, cur::Int, fallback::SVector{D, FT}) where {D, FT}
+    cur == idx && return _single_obs_center(first(tup), fallback)
+    return _tuple_obs_center(Base.tail(tup), idx, cur + 1, fallback)
+end
+
+function _compute_obstacle_torque_bundle(
+        sim,
+        obs::ObstacleBundle{D, C, FT},
+        center,
+        obstacle_id::Union{Nothing, Integer},
+        include_maxwell::Bool,
+        scale::Symbol,
+    ) where {D, C, FT}
+    D >= 2 || throw(ArgumentError("Torque is undefined for 1D geometry"))
+    bnds = sim.grid.bounds
+    fallback = SVector{D, FT}(ntuple(d -> FT(0.5) * (bnds[d][1] + bnds[d][2]), Val(D)))
     c_vec = if center !== nothing
         SVector{D, FT}(ntuple(d -> FT(center[d]), Val(D)))
-    elseif obstacle_id !== nothing && hasproperty(obs.obstacles[Int(obstacle_id)], :center)
-        obs.obstacles[Int(obstacle_id)].center
-    elseif length(obs.obstacles) >= 1 && hasproperty(obs.obstacles[1], :center)
-        obs.obstacles[1].center
     else
-        bnds = sim.grid.bounds
-        SVector{D, FT}(ntuple(d -> FT(0.5) * (bnds[d][1] + bnds[d][2]), Val(D)))
+        target_c = obstacle_id === nothing ? 1 : Int(obstacle_id)
+        _tuple_obs_center(obs.obstacles, target_c, 1, fallback)
     end
 
     f_h, _, rho_h, B_h, B0_h = _extract_active_host_arrays(sim)
@@ -1607,9 +1655,8 @@ function compute_obstacle_torque(
     split_b0 = !isempty(B0_h)
     inv_mu0 = sim.inv_mu0
     target_id = obstacle_id === nothing ? 0 : Int(obstacle_id)
-    C = size(sim.state.fields.u, D + 1)
 
-    force_scale = _force_scale_factor(sim, scale, FT)
+    force_scale = _force_scale_factor(sim, scale, Val(D), FT)
     lever_scale = scale === :lattice ? (one(FT) / sim.grid.dx) : one(FT)
 
     if D == 2
@@ -1645,6 +1692,25 @@ function compute_obstacle_torque(
         end
         return tau * force_scale
     end
+end
+
+"""
+    compute_obstacle_torque(sim, center=nothing; obstacle_id=nothing, include_maxwell=true, scale=:grid)
+
+Compute hydrodynamic + magnetic torque around `center` (defaults to the referenced obstacle's
+`center` when available, or grid center) at exact cut points `x_w = cut_pos[l]`.
+Returns scalar torque `τ_z` in `D=2` and `SVector{3, FT}` in `D=3`.
+"""
+function compute_obstacle_torque(
+        sim,
+        center = nothing;
+        obstacle_id::Union{Nothing, Integer} = nothing,
+        include_maxwell::Bool = true,
+        scale::Symbol = :grid,
+    )
+    obs = sim.obstacles
+    obs === nothing && return _zero_torque_from_state(sim.state)
+    return _compute_obstacle_torque_bundle(sim, obs, center, obstacle_id, include_maxwell, scale)
 end
 
 end # module Bouzidi

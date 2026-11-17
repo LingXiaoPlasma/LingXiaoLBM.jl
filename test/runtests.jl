@@ -83,6 +83,10 @@ using LBM
         include("test_harris_reconnection.jl")
     end
 
+    @testset "2D & 3D Super-Alfvénic Magnetized Obstacle Bow Shock" begin
+        include("test_magnetized_obstacle.jl")
+    end
+
     @testset "Reference Fingerprints" begin
         include("reference_fingerprints.jl")
     end

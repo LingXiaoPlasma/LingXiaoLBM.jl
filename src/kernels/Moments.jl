@@ -181,12 +181,14 @@ Compute total energy density `rho E = sum_{i=1}^Q h_i` in the lattice reference 
 end
 
 """
-    extract_compressible_primitives(rho, u_tilde, E_tot_tilde, B_tot,
+    extract_compressible_primitives(rho, u_tilde, E_tot_tilde, B_energy,
                                     inv_mu0, gamma, R_gas, p_floor, ::Val{HasMHD})
         -> (p, T, hit_p)
 
 Recover pressure `p` and temperature `T` from conserved energy `E_tot_tilde`, kinetic
 energy in the shifted frame, and magnetic energy (when `HasMHD`), clamping `p >= p_floor`.
+Under `SplitB0` Tanaka splitting, `B_energy` is `B_evol` (`B₁`) so `E_tot_tilde` evolves `E₁`;
+otherwise `B_energy` is `B_tot`.
 """
 @inline function extract_compressible_primitives(
         rho::FT,

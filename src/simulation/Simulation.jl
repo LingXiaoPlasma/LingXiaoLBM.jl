@@ -10,6 +10,7 @@ using ..Boundaries:
     FreeSlipBoundary,
     InsulatingWallBoundary,
     PeriodicBoundary,
+    SupersonicInflowBoundary,
     ThermalWallBoundary,
     apply_compressible_macro_bcs!,
     apply_compressible_population_bcs!,
@@ -50,7 +51,9 @@ using ..KernelsCompressible:
     compressible_collide_cpu!,
     compressible_collide_ka!,
     compressible_pull_moments_cpu!,
-    compressible_pull_moments_ka!
+    compressible_pull_moments_ka!,
+    compressible_stabilize_cpu!,
+    compressible_stabilize_ka!
 using ..KernelsHydroCPU:
     _write_pop!,
     _write_scalar!,
@@ -220,6 +223,7 @@ function Simulation(
         c_art_shear::Real = 0.25,
         c_art_kappa::Real = 0.3,
         c_art_eta::Real = 0.2,
+        c_hyper::Union{Nothing, Real} = nothing,
         tau_max::Real = 5.0,
         U0::Union{Nothing, Tuple{Vararg{Integer}}, SVector{<:Any, <:Integer}, AbstractVector{<:Integer}} = nothing,
         units::Union{Nothing, LBMUnits} = nothing,
@@ -299,6 +303,15 @@ function Simulation(
         units
     end
 
+    periodic_axes = ntuple(d -> bcs_resolved.faces[2 * d - 1] isa PeriodicBoundary, Val(D))
+    obs_bundle = build_obstacle_bundle(
+        obstacles, grid, lat, lat_t, lat_m, Val(C), mhd, field_splitting, periodic_axes, backend;
+        mode = obstacle_mode,
+    )
+    if obs_bundle !== nothing && any(!=(0), U0_vec)
+        throw(ArgumentError("Internal obstacles require U0 == 0; nonzero Galilean shift U0=$U0_vec is incompatible with fixed geometry."))
+    end
+
     cparams = if compressible
         gamma_val = FT(gamma)
         gamma_val > one(FT) || throw(ArgumentError("gamma must be > 1, got $gamma_val"))
@@ -316,6 +329,14 @@ function Simulation(
         ch_val = glm_ch === nothing ? ch_default : FT(glm_ch)
         tau_psi_val = tau_psi === nothing ? zero(FT) : FT(tau_psi)
         d_psi = use_glm ? exp(-FT(glm_alpha) * ch_val) : one(FT)
+        c_hyper_val = if c_hyper !== nothing
+            v = FT(c_hyper)
+            v >= zero(FT) || throw(ArgumentError("c_hyper must be >= 0, got $v"))
+            v
+        else
+            has_supersonic_inflow = any(f -> f isa SupersonicInflowBoundary, bcs_resolved.faces)
+            (obs_bundle !== nothing && all(==(0), U0_vec) && has_supersonic_inflow) ? FT(0.25) : zero(FT)
+        end
         CompressibleParams{D, C, FT, mhd, split_b0, use_glm, use_sensor}(
             ;
             gamma = gamma_val,
@@ -339,6 +360,7 @@ function Simulation(
             c_art_shear = FT(c_art_shear),
             c_art_kappa = FT(c_art_kappa),
             c_art_eta = FT(c_art_eta),
+            c_hyper = c_hyper_val,
             tau_max = FT(tau_max),
             constant_transport = constant_transport,
             cubic_corr = cubic_defect,
@@ -363,14 +385,6 @@ function Simulation(
     )
     need_grad = needs_grad_u(coll) || compressible
     work = create_step_workspace(backend, grid, Val(C); need_grad_u = need_grad)
-    periodic_axes = ntuple(d -> bcs_resolved.faces[2 * d - 1] isa PeriodicBoundary, Val(D))
-    obs_bundle = build_obstacle_bundle(
-        obstacles, grid, lat, lat_t, lat_m, Val(C), mhd, field_splitting, periodic_axes, backend;
-        mode = obstacle_mode,
-    )
-    if obs_bundle !== nothing && any(!=(0), U0_vec)
-        throw(ArgumentError("Internal obstacles require U0 == 0; nonzero Galilean shift U0=$U0_vec is incompatible with fixed geometry."))
-    end
     timer = enable_timer ? TimerOutput() : nothing
 
     return Simulation{
@@ -552,21 +566,26 @@ function init_fields!(
             B_tot = B_val + B0_val
             u_sq_tilde = zero(FT)
             u_sq_lab = zero(FT)
+            b_sq_evol = zero(FT)
             b_sq_tot = zero(FT)
             @inbounds for a in 1:C
                 u_sq_tilde += u_tilde[a] * u_tilde[a]
                 u_sq_lab += u_val[a] * u_val[a]
                 if HasMHD
+                    b_sq_evol += B_val[a] * B_val[a]
                     b_sq_tot += B_tot[a] * B_tot[a]
                 end
             end
-            e_mag = HasMHD ? FT(0.5) * inv_mu0 * b_sq_tot : zero(FT)
-            E_tilde = p_val / (cparams.gamma - one(FT)) + FT(0.5) * rho_val * u_sq_tilde + e_mag
-            E_lab = p_val / (cparams.gamma - one(FT)) + FT(0.5) * rho_val * u_sq_lab + e_mag
+            e_mag_evol = HasMHD ? FT(0.5) * inv_mu0 * b_sq_evol : zero(FT)
+            e_mag_tot = HasMHD ? FT(0.5) * inv_mu0 * b_sq_tot : zero(FT)
+            E_tilde = p_val / (cparams.gamma - one(FT)) + FT(0.5) * rho_val * u_sq_tilde +
+                (SplitB0 ? e_mag_evol : e_mag_tot)
+            E_lab = p_val / (cparams.gamma - one(FT)) + FT(0.5) * rho_val * u_sq_lab + e_mag_tot
             _write_scalar!(T_host, I, T_val)
             _write_scalar!(E_host, I, E_lab)
             q_E, R_E_dev = compute_energy_flux_and_tensor(
-                E_tilde, rho_val, u_tilde, p_val, B_tot, inv_mu0, lat.cs2, Val(D), Val(HasMHD),
+                E_tilde, rho_val, u_tilde, p_val, SplitB0 ? B_val : B_tot, B0_val,
+                inv_mu0, lat.cs2, Val(D), Val(HasMHD), Val(SplitB0),
             )
             h_eq = SVector{Q, FT}(
                 ntuple(i -> equilibrium_energy(lat, i, E_tilde, q_E, R_E_dev), Val(Q)),
@@ -850,22 +869,50 @@ function _step_compressible!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
     end
 
     @optional_timeit sim.timer "comp_collide" begin
-        if use_cpu_fast
-            compressible_collide_cpu!(
-                f_dst, phi1_dst, phi2_dst, h_dst, g_dst,
-                fields.rho, fields.u, fields.p, fields.T, fields.B, fields.B0,
-                fields.psi, fields.shock_sensor,
-                grid, lat, lat_t, lat_m, cparams, sim.collision, sim.forcing, sim.les, vc,
-                solid_mask,
-            )
+        if cparams.c_hyper > zero(FT)
+            if use_cpu_fast
+                compressible_collide_cpu!(
+                    f_src, f_dst, phi1_dst, phi2_dst, h_src, h_dst, g_dst,
+                    fields.rho, fields.u, fields.p, fields.T, fields.B, fields.B0,
+                    fields.psi, fields.shock_sensor,
+                    grid, lat, lat_t, lat_m, cparams, sim.collision, sim.forcing, sim.les, vc,
+                    solid_mask,
+                )
+                compressible_stabilize_cpu!(
+                    f_dst, f_src, h_dst, h_src, fields.shock_sensor,
+                    grid, lat, cparams, solid_mask,
+                )
+            else
+                compressible_collide_ka!(
+                    sim.backend, f_src, f_dst, phi1_dst, phi2_dst, h_src, h_dst, g_dst,
+                    fields.rho, fields.u, fields.p, fields.T, fields.B, fields.B0,
+                    fields.psi, fields.shock_sensor,
+                    grid, lat, lat_t, lat_m, cparams, sim.collision, sim.forcing, sim.les, vc,
+                    solid_mask,
+                )
+                compressible_stabilize_ka!(
+                    sim.backend, f_dst, f_src, h_dst, h_src, fields.shock_sensor,
+                    grid, lat, cparams, solid_mask,
+                )
+            end
         else
-            compressible_collide_ka!(
-                sim.backend, f_dst, phi1_dst, phi2_dst, h_dst, g_dst,
-                fields.rho, fields.u, fields.p, fields.T, fields.B, fields.B0,
-                fields.psi, fields.shock_sensor,
-                grid, lat, lat_t, lat_m, cparams, sim.collision, sim.forcing, sim.les, vc,
-                solid_mask,
-            )
+            if use_cpu_fast
+                compressible_collide_cpu!(
+                    f_dst, f_dst, phi1_dst, phi2_dst, h_dst, h_dst, g_dst,
+                    fields.rho, fields.u, fields.p, fields.T, fields.B, fields.B0,
+                    fields.psi, fields.shock_sensor,
+                    grid, lat, lat_t, lat_m, cparams, sim.collision, sim.forcing, sim.les, vc,
+                    solid_mask,
+                )
+            else
+                compressible_collide_ka!(
+                    sim.backend, f_dst, f_dst, phi1_dst, phi2_dst, h_dst, h_dst, g_dst,
+                    fields.rho, fields.u, fields.p, fields.T, fields.B, fields.B0,
+                    fields.psi, fields.shock_sensor,
+                    grid, lat, lat_t, lat_m, cparams, sim.collision, sim.forcing, sim.les, vc,
+                    solid_mask,
+                )
+            end
         end
     end
     return nothing

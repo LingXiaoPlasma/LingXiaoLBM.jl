@@ -3036,25 +3036,21 @@ end
         p_w = max(_get_rho(p_arr, I_b), cparams.p_floor)
         rho_w = max(p_w / (cparams.R_gas * bc.T_wall), cparams.rho_floor)
         u_w_tilde = bc.u_wall - cparams.U0_ft
-        B_tot_w = if HasMHD
-            B_loc = _read_u_vec(B_arr, I_b, vc)
-            SplitB0 ? (B_loc + _read_u_vec(B0_arr, I_b, vc)) : B_loc
-        else
-            zero(SVector{C, FT})
-        end
+        B_evol_w = HasMHD ? _read_u_vec(B_arr, I_b, vc) : zero(SVector{C, FT})
+        B0_w = (HasMHD && SplitB0) ? _read_u_vec(B0_arr, I_b, vc) : zero(SVector{C, FT})
         u_sq = zero(FT)
         b_sq = zero(FT)
         @inbounds for a in 1:C
             u_sq = @_fma(u_w_tilde[a], u_w_tilde[a], u_sq)
             if HasMHD
-                b_sq = @_fma(B_tot_w[a], B_tot_w[a], b_sq)
+                b_sq = @_fma(B_evol_w[a], B_evol_w[a], b_sq)
             end
         end
         E_w_tilde = p_w / (cparams.gamma - one(FT)) + FT(0.5) * rho_w * u_sq +
             (HasMHD ? FT(0.5) * cparams.inv_mu0 * b_sq : zero(FT))
         q_Ew, R_Ew = compute_energy_flux_and_tensor(
-            E_w_tilde, rho_w, u_w_tilde, p_w, B_tot_w, cparams.inv_mu0, lat.cs2,
-            Val(D), Val(HasMHD),
+            E_w_tilde, rho_w, u_w_tilde, p_w, B_evol_w, B0_w, cparams.inv_mu0, lat.cs2,
+            Val(D), Val(HasMHD), Val(SplitB0),
         )
         @inbounds for q in 1:Q
             if lat.c[axis, q] * inward_sign > 0
@@ -4643,13 +4639,135 @@ function _apply_face_energy_bc!(
     return nothing
 end
 
+@inline function _supersonic_energy_cell(
+        lat::VelocitySet{D, Q, FT},
+        bc::SupersonicInflowBoundary{C, FT},
+        cparams::CompressibleParams{D, C, FT, HasMHD, SplitB0},
+        B0_vec::SVector{C, FT},
+    ) where {D, Q, C, FT, HasMHD, SplitB0}
+    u_tilde = bc.u_in - cparams.U0_ft
+    u_sq = sum(abs2, u_tilde)
+    b_sq = HasMHD ? sum(abs2, bc.B_in) : zero(FT)
+    e_mag = HasMHD ? FT(0.5) * cparams.inv_mu0 * b_sq : zero(FT)
+    E_tilde = bc.p_in / (cparams.gamma - one(FT)) + FT(0.5) * bc.rho_in * u_sq + e_mag
+    q_E, R_E_dev = compute_energy_flux_and_tensor(
+        E_tilde, bc.rho_in, u_tilde, bc.p_in, bc.B_in, B0_vec, cparams.inv_mu0, lat.cs2,
+        Val(D), Val(HasMHD), Val(SplitB0),
+    )
+    return SVector{Q, FT}(ntuple(q -> equilibrium_energy(lat, q, E_tilde, q_E, R_E_dev), Val(Q)))
+end
+
+@kernel function _supersonic_split_energy_2d_kernel!(
+        h_src, @Const(B0_arr), bc::SupersonicInflowBoundary{C, FT},
+        lat::VelocitySet{2, Q, FT}, cparams::CompressibleParams{2, C, FT},
+        h::Int, N_ax::Int, axis::Int, side::Int, vc::Val{C},
+    ) where {Q, C, FT}
+    kt = @index(Global, Linear)
+    k0 = side == 1 ? 0 : (h + N_ax)
+    @inbounds for g in 1:h
+        Ig = _make_ci_2d(axis, k0 + g, kt)
+        B0_vec = _read_u_vec(B0_arr, Ig, vc)
+        _write_pop_vec_cell!(h_src, Ig, _supersonic_energy_cell(lat, bc, cparams, B0_vec))
+    end
+end
+
+@kernel function _supersonic_split_energy_3d_kernel!(
+        h_src, @Const(B0_arr), bc::SupersonicInflowBoundary{C, FT},
+        lat::VelocitySet{3, Q, FT}, cparams::CompressibleParams{3, C, FT},
+        h::Int, N_ax::Int, axis::Int, side::Int, vc::Val{C},
+    ) where {Q, C, FT}
+    k1, k2 = @index(Global, NTuple)
+    k0 = side == 1 ? 0 : (h + N_ax)
+    @inbounds for g in 1:h
+        Ig = _make_ci_3d(axis, k0 + g, k1, k2)
+        B0_vec = _read_u_vec(B0_arr, Ig, vc)
+        _write_pop_vec_cell!(h_src, Ig, _supersonic_energy_cell(lat, bc, cparams, B0_vec))
+    end
+end
+
+function _apply_split_supersonic_energy_face!(
+        bc::SupersonicInflowBoundary{C, FT}, h_src, B0_arr,
+        grid::UniformGrid{1, FT}, lat::VelocitySet{1, Q, FT},
+        cparams::CompressibleParams{1, C, FT}, axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
+    ) where {Q, C, FT}
+    h = grid.halo
+    k0 = side == 1 ? 0 : (h + grid.N[1])
+    for g in 1:h
+        Ig = CartesianIndex(k0 + g)
+        B0_vec = _read_u_vec(B0_arr, Ig, vc)
+        _write_pop_vec_cell!(h_src, Ig, _supersonic_energy_cell(lat, bc, cparams, B0_vec))
+    end
+    return nothing
+end
+
+function _apply_split_supersonic_energy_face!(
+        bc::SupersonicInflowBoundary{C, FT}, h_src, B0_arr,
+        grid::UniformGrid{2, FT}, lat::VelocitySet{2, Q, FT},
+        cparams::CompressibleParams{2, C, FT}, axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
+    ) where {Q, C, FT}
+    h = grid.halo
+    N_ax = grid.N[axis]
+    t_ax = axis == 1 ? 2 : 1
+    Nt_tot = grid.N_tot[t_ax]
+    k0 = side == 1 ? 0 : (h + N_ax)
+    if !use_ka && backend isa CPU && h_src isa Array
+        args = (h_src, B0_arr, bc, lat, cparams, h, k0, axis)
+        @_cpu_batch for kt in 1:Nt_tot
+            for g in 1:args[6]
+                Ig = _make_ci_2d(args[8], args[7] + g, kt)
+                B0_vec = _read_u_vec(args[2], Ig, vc)
+                _write_pop_vec_cell!(args[1], Ig, _supersonic_energy_cell(args[4], args[3], args[5], B0_vec))
+            end
+        end
+    else
+        k = _supersonic_split_energy_2d_kernel!(backend)
+        k(h_src, B0_arr, bc, lat, cparams, h, N_ax, axis, side, vc; ndrange = (Nt_tot,))
+    end
+    return nothing
+end
+
+function _apply_split_supersonic_energy_face!(
+        bc::SupersonicInflowBoundary{C, FT}, h_src, B0_arr,
+        grid::UniformGrid{3, FT}, lat::VelocitySet{3, Q, FT},
+        cparams::CompressibleParams{3, C, FT}, axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
+    ) where {Q, C, FT}
+    h = grid.halo
+    N_ax = grid.N[axis]
+    t1, t2 = axis == 1 ? (2, 3) : (axis == 2 ? (1, 3) : (1, 2))
+    N1_tot, N2_tot = grid.N_tot[t1], grid.N_tot[t2]
+    k0 = side == 1 ? 0 : (h + N_ax)
+    if !use_ka && backend isa CPU && h_src isa Array
+        args = (h_src, B0_arr, bc, lat, cparams, h, k0, axis, N1_tot)
+        @_cpu_batch for lin in 1:(N1_tot * N2_tot)
+            k1 = mod1(lin, args[9])
+            k2 = fld1(lin, args[9])
+            for g in 1:args[6]
+                Ig = _make_ci_3d(args[8], args[7] + g, k1, k2)
+                B0_vec = _read_u_vec(args[2], Ig, vc)
+                _write_pop_vec_cell!(args[1], Ig, _supersonic_energy_cell(args[4], args[3], args[5], B0_vec))
+            end
+        end
+    else
+        k = _supersonic_split_energy_3d_kernel!(backend)
+        k(h_src, B0_arr, bc, lat, cparams, h, N_ax, axis, side, vc; ndrange = (N1_tot, N2_tot))
+    end
+    return nothing
+end
+
 function _apply_face_energy_bc!(
         bc::SupersonicInflowBoundary{C, FT}, h_src, rho_arr, u_arr, p_arr, B_arr, B0_arr,
-        grid::UniformGrid{D, FT}, lat::VelocitySet{D, Q, FT}, cparams::CompressibleParams{D, C, FT},
+        grid::UniformGrid{D, FT}, lat::VelocitySet{D, Q, FT},
+        cparams::CompressibleParams{D, C, FT, HasMHD, SplitB0},
         axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
-    ) where {D, Q, C, FT}
-    h_eq = _supersonic_energy_eq(lat, bc, cparams)
-    _fill_const_pop_face!(h_src, h_eq, grid, axis, side, backend, use_ka)
+    ) where {D, Q, C, FT, HasMHD, SplitB0}
+    if HasMHD && SplitB0
+        _apply_split_supersonic_energy_face!(
+            bc, h_src, B0_arr, grid, lat, cparams, axis, side, vc, backend, use_ka,
+        )
+    else
+        h_eq = _supersonic_energy_eq(lat, bc, cparams)
+        _fill_const_pop_face!(h_src, h_eq, grid, axis, side, backend, use_ka)
+    end
     return nothing
 end
 

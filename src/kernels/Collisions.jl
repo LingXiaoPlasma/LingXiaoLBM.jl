@@ -872,13 +872,14 @@ relaxation time `tau_phi`, `∇ρ` diffusive flux compensation, and HRR shock st
 end
 
 """
-    collide_energy(lat, h_loc, E_tot_tilde, rho, u_tilde, p, B_tot,
+    collide_energy(lat, h_loc, E_tot_tilde, rho, u_tilde, p, B_evol, [B0,]
                    grad_u, grad_T, grad_B, F, forcing, inv_mu0, gamma, cp,
                    tau_h_eff, mu_eff, zeta_eff, kappa_eff, eta_eff, sigma_h,
-                   ::Val{HasMHD}) -> SVector{Q, FT}
+                   ::Val{HasMHD}, [::Val{SplitB0}]) -> SVector{Q, FT}
 
 Collide total-energy distribution `h_i` toward conservative Euler-MHD energy equilibrium
-`h_i^{eq}` with off-equilibrium viscous heating, resistive Poynting flux, and body-force work.
+`h_i^{eq}` (or Tanaka perturbation energy `E_1` when `SplitB0 == true`) with off-equilibrium
+viscous heating, resistive Poynting flux, and body-force work.
 """
 @inline function collide_energy(
         lat::VelocitySet{D, Q, FT},
@@ -887,7 +888,8 @@ Collide total-energy distribution `h_i` toward conservative Euler-MHD energy equ
         rho::FT,
         u_tilde::SVector{C, FT},
         p::FT,
-        B_tot::SVector{C, FT},
+        B_evol::SVector{C, FT},
+        B0::SVector{C, FT},
         grad_u::SMatrix{D, C, FT},
         grad_T::SVector{D, FT},
         grad_B::SMatrix{D, C, FT},
@@ -903,11 +905,12 @@ Collide total-energy distribution `h_i` toward conservative Euler-MHD energy equ
         eta_eff::FT,
         sigma_h::FT,
         ::Val{HasMHD},
-    ) where {D, Q, C, FT <: AbstractFloat, HasMHD}
+        ::Val{SplitB0},
+    ) where {D, Q, C, FT <: AbstractFloat, HasMHD, SplitB0}
     cs2 = lat.cs2
     inv_cs2 = lat.inv_cs2
     q_E, R_E_dev = compute_energy_flux_and_tensor(
-        E_tot_tilde, rho, u_tilde, p, B_tot, inv_mu0, cs2, Val(D), Val(HasMHD),
+        E_tot_tilde, rho, u_tilde, p, B_evol, B0, inv_mu0, cs2, Val(D), Val(HasMHD), Val(SplitB0),
     )
     h_eq = SVector{Q, FT}(
         ntuple(i -> equilibrium_energy(lat, i, E_tot_tilde, q_E, R_E_dev), Val(Q)),
@@ -940,7 +943,7 @@ Collide total-energy distribution `h_i` toward conservative Euler-MHD energy equ
                     res_sum = zero(FT)
                     for b in 1:C
                         db_Ba = b <= D ? grad_B[b, α] : zero(FT)
-                        res_sum = @_fma(B_tot[b], db_Ba - grad_B[α, b], res_sum)
+                        res_sum = @_fma(B_evol[b], db_Ba - grad_B[α, b], res_sum)
                     end
                     q_res = eta_eff * inv_mu0 * res_sum
                 end
@@ -1013,6 +1016,38 @@ Collide total-energy distribution `h_i` toward conservative Euler-MHD energy equ
             end,
         )
     end
+end
+
+@inline function collide_energy(
+        lat::VelocitySet{D, Q, FT},
+        h_loc::SVector{Q, FT},
+        E_tot_tilde::FT,
+        rho::FT,
+        u_tilde::SVector{C, FT},
+        p::FT,
+        B_tot::SVector{C, FT},
+        grad_u::SMatrix{D, C, FT},
+        grad_T::SVector{D, FT},
+        grad_B::SMatrix{D, C, FT},
+        F::SVector{C, FT},
+        forcing::AbstractForcing,
+        inv_mu0::FT,
+        gamma::FT,
+        cp::FT,
+        tau_h_eff::FT,
+        mu_eff::FT,
+        zeta_eff::FT,
+        kappa_eff::FT,
+        eta_eff::FT,
+        sigma_h::FT,
+        vmhd::Val{HasMHD},
+    ) where {D, Q, C, FT <: AbstractFloat, HasMHD}
+    return collide_energy(
+        lat, h_loc, E_tot_tilde, rho, u_tilde, p, B_tot, zero(SVector{C, FT}),
+        grad_u, grad_T, grad_B, F, forcing, inv_mu0, gamma, cp,
+        tau_h_eff, mu_eff, zeta_eff, kappa_eff, eta_eff, sigma_h,
+        vmhd, Val(false),
+    )
 end
 
 end # module Collisions

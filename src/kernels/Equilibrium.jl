@@ -431,38 +431,50 @@ Evaluate the compressible 3rd-order Hermite off-diagonal equilibrium contraction
 end
 
 """
-    compute_energy_flux_and_tensor(E_tot_tilde, rho, u_tilde, p, B_tot, inv_mu0,
-                                   ::Val{D}, ::Val{HasMHD}) -> (q_E, R_E_dev)
+    compute_energy_flux_and_tensor(E_tot_tilde, rho, u_tilde, p, B_evol, [B0,] inv_mu0,
+                                   cs2, ::Val{D}, ::Val{HasMHD}, [::Val{SplitB0}]) -> (q_E, R_E_dev)
 
 Compute conservative total-energy flux `q_E^{(0)}` (in-plane `SVector{D, FT}`) and the
 deviatoric second-order energy flux tensor `R_E^{(0)} - cs2 * E_tot * I` (`SMatrix{D, D, FT}`)
-including ideal-gas enthalpy and conservative MHD Poynting flux.
+including ideal-gas enthalpy and conservative MHD Poynting flux. When `SplitB0 == true`,
+uses Tanaka (1994) strictly positive perturbation energy `E_1` splitting around force-free `B_0`.
 """
 @inline function compute_energy_flux_and_tensor(
         E_tot_tilde::FT,
         rho::FT,
         u_tilde::SVector{C, FT},
         p::FT,
-        B_tot::SVector{C, FT},
+        B_evol::SVector{C, FT},
+        B0::SVector{C, FT},
         inv_mu0::FT,
         cs2::FT,
         ::Val{D},
         ::Val{HasMHD},
-    ) where {D, C, FT <: AbstractFloat, HasMHD}
+        ::Val{SplitB0},
+    ) where {D, C, FT <: AbstractFloat, HasMHD, SplitB0}
     e_mag = if HasMHD
         b_sq = zero(FT)
         @inbounds for a in 1:C
-            b_sq = @_fma(B_tot[a], B_tot[a], b_sq)
+            b_sq = @_fma(B_evol[a], B_evol[a], b_sq)
         end
         FT(0.5) * inv_mu0 * b_sq
     else
         zero(FT)
     end
-    H_tot = E_tot_tilde + p + e_mag
+    b0_dot_b1 = if HasMHD && SplitB0
+        s = zero(FT)
+        @inbounds for a in 1:C
+            s = @_fma(B0[a], B_evol[a], s)
+        end
+        s
+    else
+        zero(FT)
+    end
+    H_flux = E_tot_tilde + p + e_mag + (HasMHD && SplitB0 ? inv_mu0 * b0_dot_b1 : zero(FT))
     u_dot_B = if HasMHD
         s = zero(FT)
         @inbounds for a in 1:C
-            s = @_fma(u_tilde[a], B_tot[a], s)
+            s = @_fma(u_tilde[a], B_evol[a], s)
         end
         s
     else
@@ -472,8 +484,13 @@ including ideal-gas enthalpy and conservative MHD Poynting flux.
     q_E = SVector{D, FT}(
         ntuple(Val(D)) do α
             @inbounds begin
-                val = H_tot * u_tilde[α]
-                HasMHD ? (val - inv_mu0 * u_dot_B * B_tot[α]) : val
+                val = H_flux * u_tilde[α]
+                if HasMHD
+                    b_poynt = SplitB0 ? (B_evol[α] + B0[α]) : B_evol[α]
+                    val - inv_mu0 * u_dot_B * b_poynt
+                else
+                    val
+                end
             end
         end,
     )
@@ -486,16 +503,37 @@ including ideal-gas enthalpy and conservative MHD Poynting flux.
             @inbounds begin
                 val = FT(0.5) * (q_E[α] * u_tilde[β] + q_E[β] * u_tilde[α]) + p * u_tilde[α] * u_tilde[β]
                 if α == β
-                    val += p_over_rho * H_tot - cs2 * E_tot_tilde
+                    val += p_over_rho * H_flux - cs2 * E_tot_tilde
                 end
                 if HasMHD
-                    val -= p_over_rho * inv_mu0 * B_tot[α] * B_tot[β]
+                    if SplitB0
+                        bb = @_fma(B0[α], B_evol[β], @_fma(B_evol[α], B0[β], B_evol[α] * B_evol[β]))
+                        val -= p_over_rho * inv_mu0 * bb
+                    else
+                        val -= p_over_rho * inv_mu0 * B_evol[α] * B_evol[β]
+                    end
                 end
                 val
             end
         end,
     )
     return q_E, R_E_dev
+end
+
+@inline function compute_energy_flux_and_tensor(
+        E_tot_tilde::FT,
+        rho::FT,
+        u_tilde::SVector{C, FT},
+        p::FT,
+        B_tot::SVector{C, FT},
+        inv_mu0::FT,
+        cs2::FT,
+        vd::Val{D},
+        vmhd::Val{HasMHD},
+    ) where {D, C, FT <: AbstractFloat, HasMHD}
+    return compute_energy_flux_and_tensor(
+        E_tot_tilde, rho, u_tilde, p, B_tot, zero(SVector{C, FT}), inv_mu0, cs2, vd, vmhd, Val(false),
+    )
 end
 
 """
