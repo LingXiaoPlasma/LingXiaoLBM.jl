@@ -227,6 +227,10 @@ function main()
     init_fields!(sim_sponge; rho = 1.0, u = (0.03, 0.0))
     JET.@test_opt target_modules = (LBM,) _run_step(sim_sponge)
 
+    JET.@test_opt target_modules = (LBM,) compute_total_mass(sim_obs_cmhd)
+    JET.@test_opt target_modules = (LBM,) compute_total_energy(sim_obs_cmhd)
+    JET.@test_opt target_modules = (LBM,) compute_divergence_B(sim_obs_cmhd)
+
     println("All JET.@test_opt checks passed!")
     return length(reports)
 end

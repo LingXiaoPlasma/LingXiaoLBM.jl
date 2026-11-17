@@ -389,4 +389,55 @@ export Simulation,
     reset_timer!,
     print_timer
 
+include("simulation/Diagnostics.jl")
+using .Diagnostics:
+    compute_total_mass,
+    compute_total_momentum,
+    compute_kinetic_energy,
+    compute_magnetic_energy,
+    compute_internal_energy,
+    compute_total_energy,
+    compute_divergence_B,
+    compute_current_density_field,
+    compute_reconnection_rate
+export compute_total_mass,
+    compute_total_momentum,
+    compute_kinetic_energy,
+    compute_magnetic_energy,
+    compute_internal_energy,
+    compute_total_energy,
+    compute_divergence_B,
+    compute_current_density_field,
+    compute_reconnection_rate
+
+include("simulation/IO.jl")
+using .SimulationIO:
+    VTKFieldData,
+    save_checkpoint,
+    load_checkpoint,
+    write_vtk_fields,
+    load_vtk_fields
+export VTKFieldData,
+    save_checkpoint,
+    load_checkpoint,
+    write_vtk_fields,
+    load_vtk_fields
+
+include("simulation/Callbacks.jl")
+using .Callbacks:
+    AbstractCallback,
+    SummaryCallback,
+    ConservationCallback,
+    DivergenceBCallback,
+    ObstacleForceCallback,
+    VTKCallback
+export AbstractCallback,
+    SummaryCallback,
+    ConservationCallback,
+    DivergenceBCallback,
+    ObstacleForceCallback,
+    VTKCallback
+
+include("simulation/PrecompileWorkload.jl")
+
 end # module LBM

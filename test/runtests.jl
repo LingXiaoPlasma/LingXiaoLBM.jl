@@ -75,6 +75,10 @@ using LBM
         include("test_cylinder_wake.jl")
     end
 
+    @testset "Diagnostics, I/O & Callbacks" begin
+        include("test_io_callbacks.jl")
+    end
+
     @testset "Reference Fingerprints" begin
         include("reference_fingerprints.jl")
     end

@@ -1,0 +1,389 @@
+module Diagnostics
+
+using StaticArrays: SVector
+using ..Bouzidi: compute_obstacle_force, compute_obstacle_torque
+using ..Grids: cell_coord, interior_ranges
+using ..SimulationModule: Simulation
+
+export compute_total_mass,
+    compute_total_momentum,
+    compute_kinetic_energy,
+    compute_magnetic_energy,
+    compute_internal_energy,
+    compute_total_energy,
+    compute_divergence_B,
+    compute_current_density_field,
+    compute_reconnection_rate,
+    compute_obstacle_force,
+    compute_obstacle_torque
+
+@inline _as_host(a::Array) = a
+@inline _as_host(a::AbstractArray) = Array(a)
+
+@inline _read_s(arr::Array{FT, 1}, I::CartesianIndex{1}) where {FT} = @inbounds arr[I[1]]
+@inline _read_s(arr::Array{FT, 2}, I::CartesianIndex{2}) where {FT} = @inbounds arr[I[1], I[2]]
+@inline _read_s(arr::Array{FT, 3}, I::CartesianIndex{3}) where {FT} = @inbounds arr[I[1], I[2], I[3]]
+
+@inline _read_vc(arr::Array{FT, 2}, I::CartesianIndex{1}, a::Int) where {FT} = @inbounds arr[I[1], a]
+@inline _read_vc(arr::Array{FT, 3}, I::CartesianIndex{2}, a::Int) where {FT} = @inbounds arr[I[1], I[2], a]
+@inline _read_vc(arr::Array{FT, 4}, I::CartesianIndex{3}, a::Int) where {FT} = @inbounds arr[I[1], I[2], I[3], a]
+
+@inline _shift(I::CartesianIndex{1}, ::Int, s::Int) = CartesianIndex(I[1] + s)
+@inline _shift(I::CartesianIndex{2}, d::Int, s::Int) =
+    d == 1 ? CartesianIndex(I[1] + s, I[2]) : CartesianIndex(I[1], I[2] + s)
+@inline _shift(I::CartesianIndex{3}, d::Int, s::Int) =
+    d == 1 ? CartesianIndex(I[1] + s, I[2], I[3]) :
+    (d == 2 ? CartesianIndex(I[1], I[2] + s, I[3]) : CartesianIndex(I[1], I[2], I[3] + s))
+
+@inline function _solid_host(sim::Simulation)
+    obs = sim.obstacles
+    return obs === nothing ? nothing : _as_host(obs.solid_mask)
+end
+
+@inline function _is_solid_cell(mask::Nothing, ::CartesianIndex)
+    return false
+end
+
+@inline function _is_solid_cell(mask::Array{Bool, D}, I::CartesianIndex{D}) where {D}
+    return @inbounds mask[I]
+end
+
+"""
+    compute_total_mass(sim::Simulation{D, C, FT}) -> FT
+
+Integrate total fluid mass `∫ ρ dV` over all interior fluid cells (`!solid_mask`).
+"""
+function compute_total_mass(sim::Simulation{D, C, FT}) where {D, C, FT}
+    rho = _as_host(sim.state.fields.rho)
+    mask = _solid_host(sim)
+    acc = zero(FT)
+    for I in CartesianIndices(interior_ranges(sim.grid))
+        _is_solid_cell(mask, I) && continue
+        acc += _read_s(rho, I)
+    end
+    return acc * (sim.grid.dx^D)
+end
+
+"""
+    compute_total_momentum(sim::Simulation{D, C, FT}) -> SVector{C, FT}
+
+Integrate total fluid momentum `∫ ρ u dV` over all interior fluid cells.
+"""
+function compute_total_momentum(sim::Simulation{D, C, FT}) where {D, C, FT}
+    rho = _as_host(sim.state.fields.rho)
+    u = _as_host(sim.state.fields.u)
+    mask = _solid_host(sim)
+    acc = zero(SVector{C, FT})
+    for I in CartesianIndices(interior_ranges(sim.grid))
+        _is_solid_cell(mask, I) && continue
+        r = _read_s(rho, I)
+        uv = SVector{C, FT}(ntuple(a -> _read_vc(u, I, a), Val(C)))
+        acc += r * uv
+    end
+    return acc * (sim.grid.dx^D)
+end
+
+"""
+    compute_kinetic_energy(sim::Simulation{D, C, FT}) -> FT
+
+Integrate total kinetic energy `∫ 0.5 ρ |u|² dV` over all interior fluid cells.
+"""
+function compute_kinetic_energy(sim::Simulation{D, C, FT}) where {D, C, FT}
+    rho = _as_host(sim.state.fields.rho)
+    u = _as_host(sim.state.fields.u)
+    mask = _solid_host(sim)
+    acc = zero(FT)
+    for I in CartesianIndices(interior_ranges(sim.grid))
+        _is_solid_cell(mask, I) && continue
+        r = _read_s(rho, I)
+        usq = zero(FT)
+        for a in 1:C
+            ua = _read_vc(u, I, a)
+            usq += ua * ua
+        end
+        acc += FT(0.5) * r * usq
+    end
+    return acc * (sim.grid.dx^D)
+end
+
+"""
+    compute_magnetic_energy(sim::Simulation{D, C, FT, HasMHD, SplitB0}; total_field=true) -> FT
+
+Integrate magnetic energy `∫ |B|² / (2 μ₀) dV` over all interior fluid cells (`0` if `!HasMHD`).
+When `SplitB0 && total_field`, uses total `B = B₀ + B₁`; otherwise uses perturbation `B₁`.
+"""
+function compute_magnetic_energy(
+        sim::Simulation{D, C, FT, HasMHD, SplitB0}; total_field::Bool = true
+    ) where {D, C, FT, HasMHD, SplitB0}
+    HasMHD || return zero(FT)
+    B = _as_host(sim.state.fields.B)
+    B0 = (SplitB0 && total_field) ? _as_host(sim.state.fields.B0) : nothing
+    mask = _solid_host(sim)
+    acc = zero(FT)
+    for I in CartesianIndices(interior_ranges(sim.grid))
+        _is_solid_cell(mask, I) && continue
+        bsq = zero(FT)
+        for a in 1:C
+            ba = _read_vc(B, I, a)
+            if B0 !== nothing
+                ba += _read_vc(B0, I, a)
+            end
+            bsq += ba * ba
+        end
+        acc += FT(0.5) * sim.inv_mu0 * bsq
+    end
+    return acc * (sim.grid.dx^D)
+end
+
+"""
+    compute_internal_energy(sim::Simulation{D, C, FT}) -> FT
+
+Integrate internal thermal energy `∫ p / (γ - 1) dV` over interior fluid cells for compressible
+runs (returns `0` in isothermal mode).
+"""
+function compute_internal_energy(sim::Simulation{D, C, FT}) where {D, C, FT}
+    cparams = sim.comp_params
+    cparams === nothing && return zero(FT)
+    p = _as_host(sim.state.fields.p)
+    mask = _solid_host(sim)
+    inv_gm1 = one(FT) / (cparams.gamma - one(FT))
+    acc = zero(FT)
+    for I in CartesianIndices(interior_ranges(sim.grid))
+        _is_solid_cell(mask, I) && continue
+        acc += _read_s(p, I) * inv_gm1
+    end
+    return acc * (sim.grid.dx^D)
+end
+
+"""
+    compute_total_energy(sim::Simulation{D, C, FT}) -> FT
+
+Integrate total energy over all interior fluid cells (`∫ ρE dV` when compressible, or
+`E_kin + E_mag` in isothermal mode).
+"""
+function compute_total_energy(sim::Simulation{D, C, FT}) where {D, C, FT}
+    if sim.comp_params === nothing
+        return compute_kinetic_energy(sim) + compute_magnetic_energy(sim)
+    end
+    Etot = _as_host(sim.state.fields.E_tot)
+    mask = _solid_host(sim)
+    acc = zero(FT)
+    for I in CartesianIndices(interior_ranges(sim.grid))
+        _is_solid_cell(mask, I) && continue
+        acc += _read_s(Etot, I)
+    end
+    return acc * (sim.grid.dx^D)
+end
+
+"""
+    compute_divergence_B(sim::Simulation{D, C, FT, HasMHD, SplitB0}; total_field=false)
+        -> NamedTuple{(:l2, :linf, :rel_l2), Tuple{FT, FT, FT}}
+
+Compute centered finite-difference `∇ ⋅ B` norms `(l2, linf, rel_l2)` over interior fluid cells
+whose axial neighbors are also fluid. Returns zeros when `!HasMHD`.
+"""
+function compute_divergence_B(
+        sim::Simulation{D, C, FT, HasMHD, SplitB0}; total_field::Bool = false
+    ) where {D, C, FT, HasMHD, SplitB0}
+    if !HasMHD
+        z = zero(FT)
+        return (l2 = z, linf = z, rel_l2 = z)
+    end
+    B = _as_host(sim.state.fields.B)
+    B0 = (SplitB0 && total_field) ? _as_host(sim.state.fields.B0) : nothing
+    mask = _solid_host(sim)
+    inv_2dx = FT(0.5) / sim.grid.dx
+
+    sum_div2 = zero(FT)
+    max_div = zero(FT)
+    n_div = 0
+    sum_b2 = zero(FT)
+    n_b = 0
+
+    for I in CartesianIndices(interior_ranges(sim.grid))
+        _is_solid_cell(mask, I) && continue
+        n_b += 1
+        for a in 1:C
+            ba = _read_vc(B, I, a)
+            if B0 !== nothing
+                ba += _read_vc(B0, I, a)
+            end
+            sum_b2 += ba * ba
+        end
+
+        all_fluid_nbrs = true
+        for d in 1:D
+            if _is_solid_cell(mask, _shift(I, d, -1)) || _is_solid_cell(mask, _shift(I, d, 1))
+                all_fluid_nbrs = false
+                break
+            end
+        end
+        all_fluid_nbrs || continue
+
+        div_b = zero(FT)
+        for d in 1:D
+            Ip = _shift(I, d, 1)
+            Im = _shift(I, d, -1)
+            bp = _read_vc(B, Ip, d)
+            bm = _read_vc(B, Im, d)
+            if B0 !== nothing
+                bp += _read_vc(B0, Ip, d)
+                bm += _read_vc(B0, Im, d)
+            end
+            div_b += (bp - bm) * inv_2dx
+        end
+        ad = abs(div_b)
+        max_div = max(max_div, ad)
+        sum_div2 += div_b * div_b
+        n_div += 1
+    end
+
+    l2 = sqrt(sum_div2 / max(n_div, 1))
+    b_rms = sqrt(sum_b2 / max(n_b, 1))
+    return (l2 = l2, linf = max_div, rel_l2 = l2 / max(b_rms, eps(FT)))
+end
+
+@inline function _b_tot_comp(
+        B::Array{FT}, B0, I::CartesianIndex, c::Int, ::Type{FT}
+    ) where {FT}
+    v = _read_vc(B, I, c)
+    return B0 === nothing ? v : (v + _read_vc(B0, I, c))
+end
+
+@inline function _partial_b(
+        B::Array{FT}, B0, mask, I::CartesianIndex{D}, d::Int, c::Int, C::Int, inv_2dx::FT, inv_dx::FT, ::Type{FT}
+    ) where {D, FT}
+    c <= C || return zero(FT)
+    d <= D || return zero(FT)
+    Ip = _shift(I, d, 1)
+    Im = _shift(I, d, -1)
+    sp = _is_solid_cell(mask, Ip)
+    sm = _is_solid_cell(mask, Im)
+    if !sp && !sm
+        return (_b_tot_comp(B, B0, Ip, c, FT) - _b_tot_comp(B, B0, Im, c, FT)) * inv_2dx
+    elseif !sp && sm
+        return (_b_tot_comp(B, B0, Ip, c, FT) - _b_tot_comp(B, B0, I, c, FT)) * inv_dx
+    elseif sp && !sm
+        return (_b_tot_comp(B, B0, I, c, FT) - _b_tot_comp(B, B0, Im, c, FT)) * inv_dx
+    else
+        return zero(FT)
+    end
+end
+
+"""
+    compute_current_density_field(sim::Simulation{D, C, FT, HasMHD, SplitB0}) -> Array{FT}
+
+Compute the electric current density `J = (∇ × B_tot) / μ₀` at every interior cell via
+centered finite differences (one-sided adjacent to solids; zero inside solids or `!HasMHD`),
+returning an array of shape `(sim.grid.N..., 3)`.
+"""
+function compute_current_density_field(
+        sim::Simulation{D, C, FT, HasMHD, SplitB0}
+    ) where {D, C, FT, HasMHD, SplitB0}
+    J = zeros(FT, sim.grid.N..., 3)
+    HasMHD || return J
+    B = _as_host(sim.state.fields.B)
+    B0 = SplitB0 ? _as_host(sim.state.fields.B0) : nothing
+    mask = _solid_host(sim)
+    h = sim.grid.halo
+    inv_mu0 = sim.inv_mu0
+    inv_dx = one(FT) / sim.grid.dx
+    inv_2dx = FT(0.5) * inv_dx
+    ir = interior_ranges(sim.grid)
+
+    for I in CartesianIndices(ir)
+        _is_solid_cell(mask, I) && continue
+        I_int = CartesianIndex(ntuple(d -> I[d] - h, Val(D)))
+        d2B3 = _partial_b(B, B0, mask, I, 2, 3, C, inv_2dx, inv_dx, FT)
+        d3B2 = _partial_b(B, B0, mask, I, 3, 2, C, inv_2dx, inv_dx, FT)
+        d3B1 = _partial_b(B, B0, mask, I, 3, 1, C, inv_2dx, inv_dx, FT)
+        d1B3 = _partial_b(B, B0, mask, I, 1, 3, C, inv_2dx, inv_dx, FT)
+        d1B2 = _partial_b(B, B0, mask, I, 1, 2, C, inv_2dx, inv_dx, FT)
+        d2B1 = _partial_b(B, B0, mask, I, 2, 1, C, inv_2dx, inv_dx, FT)
+        if D == 1
+            @inbounds begin
+                J[I_int[1], 1] = zero(FT)
+                J[I_int[1], 2] = -inv_mu0 * d1B3
+                J[I_int[1], 3] = inv_mu0 * d1B2
+            end
+        elseif D == 2
+            @inbounds begin
+                J[I_int[1], I_int[2], 1] = inv_mu0 * d2B3
+                J[I_int[1], I_int[2], 2] = -inv_mu0 * d1B3
+                J[I_int[1], I_int[2], 3] = inv_mu0 * (d1B2 - d2B1)
+            end
+        else
+            @inbounds begin
+                J[I_int[1], I_int[2], I_int[3], 1] = inv_mu0 * (d2B3 - d3B2)
+                J[I_int[1], I_int[2], I_int[3], 2] = inv_mu0 * (d3B1 - d1B3)
+                J[I_int[1], I_int[2], I_int[3], 3] = inv_mu0 * (d1B2 - d2B1)
+            end
+        end
+    end
+    return J
+end
+
+"""
+    compute_reconnection_rate(sim::Simulation{D, C, FT, HasMHD}; x_point=nothing)
+        -> NamedTuple{(:reconnected_flux, :Jz_xpoint, :E_rec, :max_Jz), Tuple{FT, FT, FT, FT}}
+
+Diagnose 2D/3D magnetic reconnection metrics: integrated half-plane reconnected flux
+`Φ = 0.5 ∫ |B_y(x, y_x)| dx`, out-of-plane current `J_z` at `x_point` (defaults to domain
+center), resistive reconnection electric field `E_rec = η J_z(X)`, and `max |J_z|`.
+"""
+function compute_reconnection_rate(
+        sim::Simulation{D, C, FT, HasMHD, SplitB0}; x_point = nothing
+    ) where {D, C, FT, HasMHD, SplitB0}
+    (HasMHD && D >= 2 && C >= 2) ||
+        throw(ArgumentError("compute_reconnection_rate requires MHD with dim >= 2 and n_comp >= 2"))
+    grid = sim.grid
+    B = _as_host(sim.state.fields.B)
+    B0 = SplitB0 ? _as_host(sim.state.fields.B0) : nothing
+    J = compute_current_density_field(sim)
+
+    xp = x_point === nothing ? ntuple(d -> FT(0.5) * (grid.bounds[d][1] + grid.bounds[d][2]), Val(D)) :
+        ntuple(d -> FT(x_point[d]), Val(D))
+    idx_x = ntuple(Val(D)) do d
+        best_k = 1
+        best_dist = FT(Inf)
+        for k in 1:grid.N[d]
+            dist = abs(cell_coord(grid, d, k) - xp[d])
+            if dist < best_dist
+                best_dist = dist
+                best_k = k
+            end
+        end
+        best_k
+    end
+
+    h = grid.halo
+    iy_mid_tot = h + idx_x[2]
+    iz_mid_tot = D == 3 ? (h + idx_x[3]) : 1
+
+    flux_acc = zero(FT)
+    @inbounds for ix in 1:grid.N[1]
+        by = D == 2 ? B[h + ix, iy_mid_tot, 2] + (B0 === nothing ? zero(FT) : B0[h + ix, iy_mid_tot, 2]) :
+            B[h + ix, iy_mid_tot, iz_mid_tot, 2] + (B0 === nothing ? zero(FT) : B0[h + ix, iy_mid_tot, iz_mid_tot, 2])
+        flux_acc += abs(by)
+    end
+    reconnected_flux = FT(0.5) * flux_acc * grid.dx
+
+    Jz_x = D == 2 ? @inbounds(J[idx_x[1], idx_x[2], 3]) : @inbounds(J[idx_x[1], idx_x[2], idx_x[3], 3])
+    max_Jz = zero(FT)
+    if D == 2
+        @inbounds for j in 1:grid.N[2], i in 1:grid.N[1]
+            max_Jz = max(max_Jz, abs(J[i, j, 3]))
+        end
+    else
+        @inbounds for k in 1:grid.N[3], j in 1:grid.N[2], i in 1:grid.N[1]
+            max_Jz = max(max_Jz, abs(J[i, j, k, 3]))
+        end
+    end
+
+    eta_lat = sim.magnetic_lattice.cs2 * (sim.tau_g - FT(0.5))
+    eta_phys = eta_lat * (grid.dx^2) / sim.dt
+    E_rec = eta_phys * Jz_x
+    return (reconnected_flux = reconnected_flux, Jz_xpoint = Jz_x, E_rec = E_rec, max_Jz = max_Jz)
+end
+
+end # module Diagnostics

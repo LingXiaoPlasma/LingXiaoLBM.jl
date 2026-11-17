@@ -1,6 +1,6 @@
 module Boundaries
 
-using Adapt: @adapt_structure
+using Adapt: Adapt, @adapt_structure
 using KernelAbstractions: @Const, @index, @kernel, CPU, KernelAbstractions, synchronize
 using StaticArrays: SMatrix, SVector
 using ..CompressibleConfig: CompressibleParams
@@ -397,7 +397,10 @@ struct DomainBoundaries{D, BCs <: Tuple}
     faces::BCs
 end
 
-@adapt_structure DomainBoundaries
+function Adapt.adapt_structure(to, bcs::DomainBoundaries{D}) where {D}
+    faces = Adapt.adapt(to, bcs.faces)
+    return DomainBoundaries{D, typeof(faces)}(faces)
+end
 
 function DomainBoundaries{D}(faces::NTuple{N2, AbstractDomainBC}) where {D, N2}
     N2 == 2 * D || throw(ArgumentError("Expected $(2 * D) face BCs for D=$D, got $N2"))
