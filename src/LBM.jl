@@ -149,8 +149,9 @@ using .TurbulenceLES: AbstractTurbulenceModel, NoTurbulenceModel, SmagorinskyLES
 export AbstractTurbulenceModel, NoTurbulenceModel, SmagorinskyLES, effective_tau
 
 include("kernels/Equilibrium.jl")
-using .Equilibrium: compute_stress_deviator, equilibrium_hydro
-export compute_stress_deviator, equilibrium_hydro
+using .Equilibrium:
+    compute_stress_deviator, equilibrium_hydro, hermite3_equilibrium_term, hermite3_hrr_term
+export compute_stress_deviator, equilibrium_hydro, hermite3_equilibrium_term, hermite3_hrr_term
 
 include("kernels/Collisions.jl")
 using .Collisions:
@@ -181,12 +182,22 @@ include("physics/Boundaries.jl")
 using .Boundaries:
     AbstractDomainBC,
     PeriodicBoundary,
+    BounceBackBoundary,
+    FreeSlipBoundary,
+    RegularizedInflowBoundary,
+    RegularizedOutflowBoundary,
     DomainBoundaries,
+    materialize_bcs,
     apply_population_bcs!,
     apply_velocity_bcs!
 export AbstractDomainBC,
     PeriodicBoundary,
+    BounceBackBoundary,
+    FreeSlipBoundary,
+    RegularizedInflowBoundary,
+    RegularizedOutflowBoundary,
     DomainBoundaries,
+    materialize_bcs,
     apply_population_bcs!,
     apply_velocity_bcs!
 

@@ -29,4 +29,8 @@ using LBM
     @testset "Zero-Allocation Scaling" begin
         include("test_alloc_scaling.jl")
     end
+
+    @testset "Poiseuille, Couette & Domain BCs" begin
+        include("test_poiseuille_couette.jl")
+    end
 end

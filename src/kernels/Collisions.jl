@@ -1,7 +1,7 @@
 module Collisions
 
 using StaticArrays: SMatrix, SVector
-using ..Lattices: VelocitySet, hermite3
+using ..Lattices: VelocitySet
 using ..Forcing:
     AbstractForcing,
     AbstractForcingScheme,
@@ -10,7 +10,7 @@ using ..Forcing:
     has_forcing,
     guo_raw_term
 using ..TurbulenceLES: AbstractTurbulenceModel, NoTurbulenceModel, effective_tau
-using ..Equilibrium: compute_stress_deviator, equilibrium_hydro
+using ..Equilibrium: compute_stress_deviator, equilibrium_hydro, hermite3_hrr_term
 using ..TimerUtils: @_fma
 
 export AbstractCollisionModel,
@@ -452,9 +452,7 @@ end
         ::Val{SplitB0},
     ) where {D, Q, C, FT, HasMHD, SplitB0}
     cs2 = lat.cs2
-    inv_cs2 = lat.inv_cs2
     inv_cs4 = lat.inv_cs4
-    inv_cs6 = inv_cs4 * inv_cs2
 
     pi_dev = compute_stress_deviator(
         rho, u, p, B, B0, inv_mu0, cs2, Val(D), Val(HasMHD), Val(SplitB0)
@@ -503,19 +501,9 @@ end
                 h2_sum = @_fma(a1_raw, h2, h2_sum)
             end
 
-            h3_sum = zero(FT)
-            if D > 1
-                @inbounds for α in 1:D, β in 1:D, γ in 1:D
-                    if !(α == β && β == γ)
-                        a1_rec = u[α] * a1[β, γ] + u[β] * a1[α, γ] + u[γ] * a1[α, β]
-                        h3_sum = @_fma(a1_rec, hermite3(lat, i, α, β, γ), h3_sum)
-                    end
-                end
-            end
+            h3_sum = D > 1 ? hermite3_hrr_term(lat, i, u, a1) : zero(FT)
 
-            @inbounds f_neq_hrr = lat.w[i] * (
-                FT(0.5) * inv_cs4 * h2_sum + (h3_sum * inv_cs6) / FT(6)
-            )
+            @inbounds f_neq_hrr = lat.w[i] * @_fma(FT(0.5) * inv_cs4, h2_sum, h3_sum)
             s_i = has_f ? (fac_guo * guo_raw_term(lat, i, u, F)) : zero(FT)
             @inbounds @_fma(one_minus_omega, f_neq_hrr, f_eq[i] + s_i)
         end,

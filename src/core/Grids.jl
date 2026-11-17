@@ -45,11 +45,15 @@ function UniformGrid(
 
     if bounds !== nothing
         b_ft = ntuple(d -> (FT(bounds[d][1]), FT(bounds[d][2])), D)
-        all(d -> b_ft[d][2] > b_ft[d][1], 1:D) || throw(ArgumentError("Invalid bounds $b_ft"))
+        for d in 1:D
+            b_ft[d][2] > b_ft[d][1] || throw(ArgumentError("Invalid bounds $b_ft"))
+        end
         dx_d = ntuple(d -> (b_ft[d][2] - b_ft[d][1]) / FT(N_int[d]), D)
         dx_val = dx === nothing ? dx_d[1] : FT(dx)
-        all(d -> isapprox(dx_d[d], dx_val; rtol = 1.0e-6), 1:D) ||
-            throw(ArgumentError("UniformGrid requires isotropic dx across axes; got $dx_d"))
+        for d in 1:D
+            isapprox(dx_d[d], dx_val; rtol = 1.0e-6) ||
+                throw(ArgumentError("UniformGrid requires isotropic dx across axes; got $dx_d"))
+        end
         orig = origin === nothing ? ntuple(d -> b_ft[d][1], D) : ntuple(d -> FT(origin[d]), D)
         return UniformGrid{D, FT}(N_int, Int(halo), N_tot, orig, b_ft, dx_val)
     else

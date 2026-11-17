@@ -3,7 +3,7 @@ module SimulationModule
 using KernelAbstractions: CPU, synchronize
 using StaticArrays: SVector
 using TimerOutputs: TimerOutput, reset_timer!, print_timer
-using ..Boundaries: DomainBoundaries, apply_population_bcs!, apply_velocity_bcs!
+using ..Boundaries: DomainBoundaries, apply_population_bcs!, apply_velocity_bcs!, materialize_bcs
 using ..Collisions:
     AbstractCollisionModel, HRRCollision, collision_tau, needs_grad_u
 using ..Distributions:
@@ -122,7 +122,8 @@ function Simulation(
     grid = UniformGrid(N_tup; halo = lat.halo, bounds = bounds, dx = dx, FT = FT)
 
     coll = collision === nothing ? HRRCollision(; tau = 0.8, FT = FT) : collision
-    bcs_resolved = bcs === nothing ? DomainBoundaries(D) : bcs
+    bcs_raw = bcs === nothing ? DomainBoundaries(D) : bcs
+    bcs_resolved = materialize_bcs(bcs_raw, grid, Val(C), backend)
     units_resolved = if units === nothing
         tau_val = collision_tau(coll)
         nu_val = lat.cs2 * (tau_val - FT(0.5))
@@ -233,8 +234,10 @@ function init_fields!(
         copyto!(fields.p, p_host)
     end
     copyto!(f_dst, f_src)
-    apply_population_bcs!(f_src, grid, lat, sim.bcs, sim.backend; use_ka = sim.use_ka_on_cpu)
-    apply_velocity_bcs!(fields.u, grid, sim.bcs, sim.backend; use_ka = sim.use_ka_on_cpu)
+    apply_population_bcs!(
+        f_src, fields.rho, fields.u, grid, lat, sim.bcs, Val(C), sim.backend; use_ka = sim.use_ka_on_cpu
+    )
+    apply_velocity_bcs!(fields.u, grid, sim.bcs, Val(C), sim.backend; use_ka = sim.use_ka_on_cpu)
     return sim
 end
 
@@ -252,7 +255,10 @@ function step!(sim::Simulation{D, C, FT}) where {D, C, FT}
     use_cpu_fast = !sim.use_ka_on_cpu && sim.backend isa CPU && f_src isa Array
 
     @optional_timeit sim.timer "bcs" begin
-        apply_population_bcs!(f_src, grid, lat, sim.bcs, sim.backend; use_ka = sim.use_ka_on_cpu)
+        apply_population_bcs!(
+            f_src, fields.rho, fields.u, grid, lat, sim.bcs, Val(C), sim.backend;
+            use_ka = sim.use_ka_on_cpu,
+        )
     end
 
     if sim.collision isa HRRCollision
@@ -268,7 +274,9 @@ function step!(sim::Simulation{D, C, FT}) where {D, C, FT}
             end
         end
         @optional_timeit sim.timer "hrr_grad_u" begin
-            apply_velocity_bcs!(fields.u, grid, sim.bcs, sim.backend; use_ka = sim.use_ka_on_cpu)
+            apply_velocity_bcs!(
+                fields.u, grid, sim.bcs, Val(C), sim.backend; use_ka = sim.use_ka_on_cpu
+            )
             if use_cpu_fast
                 compute_grad_u_cpu!(sim.work.grad_u, fields.u, grid, Val(C))
             else

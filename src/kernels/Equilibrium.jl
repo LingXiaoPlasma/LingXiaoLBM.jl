@@ -4,7 +4,7 @@ using StaticArrays: SMatrix, SVector
 using ..Lattices: VelocitySet, hermite3
 using ..TimerUtils: @_fma
 
-export compute_stress_deviator, equilibrium_hydro
+export compute_stress_deviator, equilibrium_hydro, hermite3_equilibrium_term, hermite3_hrr_term
 
 """
     compute_stress_deviator(rho, u, p, B, B0, inv_mu0, cs2, ::Val{D}, ::Val{HasMHD}, ::Val{SplitB0}) -> SMatrix{D, D, FT}
@@ -65,6 +65,159 @@ when `SplitB0 == true`).
 end
 
 """
+    hermite3_equilibrium_term(lat::VelocitySet{D, Q, FT}, i::Int, u::SVector{C, FT}) -> FT
+
+Evaluate the 3rd-order Hermite equilibrium contraction (without the weight `w_i` or density
+`rho` prefactor), using the exact `D3Q19` dual Gram projection on `H^{(3)}_{αββ}`.
+"""
+@inline function hermite3_equilibrium_term(
+        lat::VelocitySet{D, Q, FT}, i::Int, u::SVector{C, FT}
+    ) where {D, Q, C, FT <: AbstractFloat}
+    inv_cs6 = lat.inv_cs4 * lat.inv_cs2
+    if D == 1
+        return zero(FT)
+    elseif D == 2
+        @inbounds u1, u2 = u[1], u[2]
+        a122 = u1 * u2 * u2
+        a211 = u2 * u1 * u1
+        return FT(0.5) * inv_cs6 * (
+            @_fma(a122, hermite3(lat, i, 1, 2, 2), a211 * hermite3(lat, i, 2, 1, 1))
+        )
+    else
+        @inbounds u1, u2, u3 = u[1], u[2], u[3]
+        a122 = u1 * u2 * u2
+        a133 = u1 * u3 * u3
+        a211 = u2 * u1 * u1
+        a233 = u2 * u[3] * u[3]
+        a311 = u3 * u1 * u1
+        a322 = u3 * u2 * u2
+        if Q == 19
+            s = @_fma(
+                @_fma(FT(2), a122, a133),
+                hermite3(lat, i, 1, 2, 2),
+                @_fma(
+                    @_fma(FT(2), a133, a122),
+                    hermite3(lat, i, 1, 3, 3),
+                    @_fma(
+                        @_fma(FT(2), a211, a233),
+                        hermite3(lat, i, 2, 1, 1),
+                        @_fma(
+                            @_fma(FT(2), a233, a211),
+                            hermite3(lat, i, 2, 3, 3),
+                            @_fma(
+                                @_fma(FT(2), a311, a322),
+                                hermite3(lat, i, 3, 1, 1),
+                                @_fma(FT(2), a322, a311) * hermite3(lat, i, 3, 2, 2),
+                            ),
+                        ),
+                    ),
+                ),
+            )
+            return (inv_cs6 / FT(3)) * s
+        else
+            s2 = @_fma(
+                a122,
+                hermite3(lat, i, 1, 2, 2),
+                @_fma(
+                    a133,
+                    hermite3(lat, i, 1, 3, 3),
+                    @_fma(
+                        a211,
+                        hermite3(lat, i, 2, 1, 1),
+                        @_fma(
+                            a233,
+                            hermite3(lat, i, 2, 3, 3),
+                            @_fma(a311, hermite3(lat, i, 3, 1, 1), a322 * hermite3(lat, i, 3, 2, 2)),
+                        ),
+                    ),
+                ),
+            )
+            a123 = u1 * u2 * u3
+            return @_fma(inv_cs6, a123 * hermite3(lat, i, 1, 2, 3), FT(0.5) * inv_cs6 * s2)
+        end
+    end
+end
+
+"""
+    hermite3_hrr_term(lat::VelocitySet{D, Q, FT}, i::Int, u::SVector{C, FT},
+                      a1::SMatrix{D, D, FT}) -> FT
+
+Evaluate the recursive 3rd-order Hermite off-equilibrium contraction (without `w_i`) from
+velocity `u` and symmetric 2nd-order off-equilibrium tensor `a1`.
+"""
+@inline function hermite3_hrr_term(
+        lat::VelocitySet{D, Q, FT}, i::Int, u::SVector{C, FT}, a1::SMatrix{D, D, FT}
+    ) where {D, Q, C, FT <: AbstractFloat}
+    inv_cs6 = lat.inv_cs4 * lat.inv_cs2
+    if D == 1
+        return zero(FT)
+    elseif D == 2
+        @inbounds begin
+            u1, u2 = u[1], u[2]
+            a122 = @_fma(FT(2), u2 * a1[1, 2], u1 * a1[2, 2])
+            a211 = @_fma(FT(2), u1 * a1[2, 1], u2 * a1[1, 1])
+        end
+        return FT(0.5) * inv_cs6 * (
+            @_fma(a122, hermite3(lat, i, 1, 2, 2), a211 * hermite3(lat, i, 2, 1, 1))
+        )
+    else
+        @inbounds begin
+            u1, u2, u3 = u[1], u[2], u[3]
+            a122 = @_fma(FT(2), u2 * a1[1, 2], u1 * a1[2, 2])
+            a133 = @_fma(FT(2), u3 * a1[1, 3], u1 * a1[3, 3])
+            a211 = @_fma(FT(2), u1 * a1[2, 1], u2 * a1[1, 1])
+            a233 = @_fma(FT(2), u3 * a1[2, 3], u2 * a1[3, 3])
+            a311 = @_fma(FT(2), u1 * a1[3, 1], u3 * a1[1, 1])
+            a322 = @_fma(FT(2), u2 * a1[3, 2], u3 * a1[2, 2])
+        end
+        if Q == 19
+            s = @_fma(
+                @_fma(FT(2), a122, a133),
+                hermite3(lat, i, 1, 2, 2),
+                @_fma(
+                    @_fma(FT(2), a133, a122),
+                    hermite3(lat, i, 1, 3, 3),
+                    @_fma(
+                        @_fma(FT(2), a211, a233),
+                        hermite3(lat, i, 2, 1, 1),
+                        @_fma(
+                            @_fma(FT(2), a233, a211),
+                            hermite3(lat, i, 2, 3, 3),
+                            @_fma(
+                                @_fma(FT(2), a311, a322),
+                                hermite3(lat, i, 3, 1, 1),
+                                @_fma(FT(2), a322, a311) * hermite3(lat, i, 3, 2, 2),
+                            ),
+                        ),
+                    ),
+                ),
+            )
+            return (inv_cs6 / FT(3)) * s
+        else
+            s2 = @_fma(
+                a122,
+                hermite3(lat, i, 1, 2, 2),
+                @_fma(
+                    a133,
+                    hermite3(lat, i, 1, 3, 3),
+                    @_fma(
+                        a211,
+                        hermite3(lat, i, 2, 1, 1),
+                        @_fma(
+                            a233,
+                            hermite3(lat, i, 2, 3, 3),
+                            @_fma(a311, hermite3(lat, i, 3, 1, 1), a322 * hermite3(lat, i, 3, 2, 2)),
+                        ),
+                    ),
+                ),
+            )
+            @inbounds a123 = @_fma(u1, a1[2, 3], @_fma(u2, a1[1, 3], u3 * a1[1, 2]))
+            return @_fma(inv_cs6, a123 * hermite3(lat, i, 1, 2, 3), FT(0.5) * inv_cs6 * s2)
+        end
+    end
+end
+
+"""
     equilibrium_hydro(lat::VelocitySet{D, Q, FT}, i::Int, rho::FT, u::SVector{C, FT},
                       pi_dev::SMatrix{D, D, FT}, ::Val{ThirdOrder}) -> FT
 
@@ -101,18 +254,7 @@ Evaluate the discrete fluid equilibrium `f_i^{eq}` for velocity index `i`.
     )
 
     if ThirdOrder && D > 1
-        inv_cs6 = inv_cs4 * inv_cs2
-        h3_contraction = zero(FT)
-        @inbounds for α in 1:D, β in 1:D, γ in 1:D
-            if !(α == β && β == γ)
-                h3_contraction = @_fma(
-                    u[α] * u[β] * u[γ],
-                    hermite3(lat, i, α, β, γ),
-                    h3_contraction,
-                )
-            end
-        end
-        val = @_fma((rho / FT(6)) * inv_cs6, h3_contraction, val)
+        val = @_fma(rho, hermite3_equilibrium_term(lat, i, u), val)
     end
 
     @inbounds return lat.w[i] * val
