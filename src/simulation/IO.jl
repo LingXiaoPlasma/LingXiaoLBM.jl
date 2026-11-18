@@ -255,8 +255,12 @@ function load_checkpoint(
     )
 
     grad_u_d = _to_backend_array(backend, data["grad_u_h"])
+    need_fw = cparams !== nothing && cparams.c_filter > zero(FT)
+    filt_w_d = KernelAbstractions.zeros(backend, FT, (need_fw ? grid.N_tot : ntuple(_ -> 0, D))...)
     floor_hits_d = _to_backend_array(backend, data["floor_hits_h"])
-    work = StepWorkspace{D, C, FT, typeof(grad_u_d), typeof(floor_hits_d)}(grad_u_d, floor_hits_d)
+    work = StepWorkspace{D, C, FT, typeof(grad_u_d), typeof(filt_w_d), typeof(floor_hits_d)}(
+        grad_u_d, filt_w_d, floor_hits_d,
+    )
 
     timer = (params["enable_timer"]::Bool) ? TimerOutput() : nothing
 

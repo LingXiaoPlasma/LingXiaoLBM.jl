@@ -13,6 +13,9 @@ using ..Boundaries:
     PeriodicBoundary,
     SupersonicInflowBoundary,
     ThermalWallBoundary,
+    _apply_periodic_mag_sweep!,
+    _apply_periodic_scalar_sweep!,
+    _apply_periodic_sweep!,
     _validate_periodic_pairs,
     apply_compressible_macro_bcs!,
     apply_compressible_population_bcs!,
@@ -59,6 +62,8 @@ using ..LatticeGLM: equilibrium_magnetic_glm
 using ..KernelsCompressible:
     compressible_collide_cpu!,
     compressible_collide_ka!,
+    compressible_filter_cpu!,
+    compressible_filter_ka!,
     compressible_pull_moments_cpu!,
     compressible_pull_moments_ka!,
     compressible_stabilize_cpu!,
@@ -263,6 +268,7 @@ function Simulation(
         c_art_kappa::Real = 0.3,
         c_art_eta::Real = 0.2,
         c_hyper::Union{Nothing, Real} = nothing,
+        c_filter::Union{Nothing, Real} = nothing,
         tau_max::Real = 5.0,
         U0::Union{Nothing, Tuple{Vararg{Integer}}, SVector{<:Any, <:Integer}, AbstractVector{<:Integer}} = nothing,
         units::Union{Nothing, LBMUnits} = nothing,
@@ -450,6 +456,13 @@ function Simulation(
             has_supersonic_inflow = any(f -> f isa SupersonicInflowBoundary, bcs_raw.faces)
             (obs_bundle !== nothing && all(==(0), U0_vec) && has_supersonic_inflow) ? FT(0.25) : zero(FT)
         end
+        c_filter_val = if c_filter !== nothing
+            v = FT(c_filter)
+            v >= zero(FT) || throw(ArgumentError("c_filter must be >= 0, got $v"))
+            v
+        else
+            (use_sensor && !(c_hyper_val > zero(FT))) ? FT(0.13) : zero(FT)
+        end
         CompressibleParams{D, C, FT, mhd, split_b0, use_glm, use_sensor}(
             ;
             gamma = gamma_val,
@@ -474,6 +487,7 @@ function Simulation(
             c_art_kappa = FT(c_art_kappa),
             c_art_eta = FT(c_art_eta),
             c_hyper = c_hyper_val,
+            c_filter = c_filter_val,
             tau_max = FT(tau_max),
             constant_transport = constant_transport,
             cubic_corr = cubic_defect,
@@ -497,7 +511,10 @@ function Simulation(
         shock_sensor = use_sensor,
     )
     need_grad = needs_grad_u(coll) || compressible
-    work = create_step_workspace(backend, grid, Val(C); need_grad_u = need_grad)
+    need_filt = compressible && (cparams.c_filter > zero(FT))
+    work = create_step_workspace(
+        backend, grid, Val(C); need_grad_u = need_grad, need_filt_weight = need_filt,
+    )
     dist_ctx = if part !== nothing
         max_comp = max(
             length(lat.w),
@@ -636,6 +653,93 @@ end
     !isempty(sensor_arr) && exchange_halos!(
         sensor_arr, ex, part, comm, backend; use_ka = use_ka, allow_local_periodic = false, tag_base = 630,
     )
+    return nothing
+end
+
+@inline _nq(::VelocitySet{D, Q}) where {D, Q} = Val(Q)
+@inline _glm_flag(::CompressibleParams{D, C, FT, HasMHD, SplitB0, HasGLM}) where {D, C, FT, HasMHD, SplitB0, HasGLM} =
+    HasGLM
+
+@inline _sync_filter_halos!(::Nothing, backend, use_ka::Bool, f_buf, phi1_buf, phi2_buf, h_buf, g_buf, filt_arr) =
+    nothing
+
+@inline function _sync_filter_halos!(
+        dist::DistributedSimContext{D}, backend, use_ka::Bool,
+        f_buf, phi1_buf, phi2_buf, h_buf, g_buf, filt_arr,
+    ) where {D}
+    ex = dist.exchange
+    part = dist.partition
+    comm = dist.comm
+    exchange_halos!(f_buf, ex, part, comm, backend; use_ka = use_ka, allow_local_periodic = true, tag_base = 710)
+    phi1_buf !== nothing && exchange_halos!(
+        phi1_buf, ex, part, comm, backend; use_ka = use_ka, allow_local_periodic = true, tag_base = 720,
+    )
+    phi2_buf !== nothing && exchange_halos!(
+        phi2_buf, ex, part, comm, backend; use_ka = use_ka, allow_local_periodic = true, tag_base = 730,
+    )
+    exchange_halos!(h_buf, ex, part, comm, backend; use_ka = use_ka, allow_local_periodic = true, tag_base = 740)
+    if D == 1 && g_buf !== nothing
+        exchange_halos!(g_buf, ex, part, comm, backend; use_ka = use_ka, allow_local_periodic = true, tag_base = 750)
+    end
+    exchange_halos!(filt_arr, ex, part, comm, backend; use_ka = use_ka, allow_local_periodic = true, tag_base = 760)
+    return nothing
+end
+
+@inline function _wrap_periodic_filter_halos!(
+        grid::UniformGrid{1, FT}, bcs, backend, use_ka::Bool,
+        f_buf, phi1_buf, phi2_buf, h_buf, g_buf, filt_arr,
+        ::Val{Q}, ::Val{Qt}, ::Val{Qm}, ::Val{C_mag},
+    ) where {FT, Q, Qt, Qm, C_mag}
+    if bcs.faces[1] isa PeriodicBoundary
+        _apply_periodic_sweep!(f_buf, grid, Q, backend, use_ka)
+        phi1_buf !== nothing && _apply_periodic_sweep!(phi1_buf, grid, Qt, backend, use_ka)
+        phi2_buf !== nothing && _apply_periodic_sweep!(phi2_buf, grid, Qt, backend, use_ka)
+        _apply_periodic_sweep!(h_buf, grid, Q, backend, use_ka)
+        g_buf !== nothing && _apply_periodic_mag_sweep!(g_buf, grid, Qm, C_mag, backend, use_ka)
+        _apply_periodic_scalar_sweep!(filt_arr, grid, backend, use_ka)
+        if use_ka || !(backend isa CPU)
+            synchronize(backend)
+        end
+    end
+    return nothing
+end
+
+@inline function _wrap_periodic_filter_halos!(
+        grid::UniformGrid{2, FT}, bcs, backend, use_ka::Bool,
+        f_buf, phi1_buf, phi2_buf, h_buf, g_buf, filt_arr,
+        ::Val{Q}, ::Val{Qt}, ::Val{Qm}, ::Val{C_mag},
+    ) where {FT, Q, Qt, Qm, C_mag}
+    px = bcs.faces[1] isa PeriodicBoundary
+    py = bcs.faces[3] isa PeriodicBoundary
+    if px || py
+        _apply_periodic_sweep!(f_buf, grid, Q, backend, use_ka; per_x = px, per_y = py)
+        phi1_buf !== nothing && _apply_periodic_sweep!(phi1_buf, grid, Qt, backend, use_ka; per_x = px, per_y = py)
+        phi2_buf !== nothing && _apply_periodic_sweep!(phi2_buf, grid, Qt, backend, use_ka; per_x = px, per_y = py)
+        _apply_periodic_sweep!(h_buf, grid, Q, backend, use_ka; per_x = px, per_y = py)
+        _apply_periodic_scalar_sweep!(filt_arr, grid, backend, use_ka; per_x = px, per_y = py)
+        if use_ka || !(backend isa CPU)
+            synchronize(backend)
+        end
+    end
+    return nothing
+end
+
+@inline function _wrap_periodic_filter_halos!(
+        grid::UniformGrid{3, FT}, bcs, backend, use_ka::Bool,
+        f_buf, phi1_buf, phi2_buf, h_buf, g_buf, filt_arr,
+        ::Val{Q}, ::Val{Qt}, ::Val{Qm}, ::Val{C_mag},
+    ) where {FT, Q, Qt, Qm, C_mag}
+    px = bcs.faces[1] isa PeriodicBoundary
+    py = bcs.faces[3] isa PeriodicBoundary
+    pz = bcs.faces[5] isa PeriodicBoundary
+    if px || py || pz
+        _apply_periodic_sweep!(f_buf, grid, Q, backend, use_ka; per_x = px, per_y = py, per_z = pz)
+        _apply_periodic_sweep!(h_buf, grid, Q, backend, use_ka; per_x = px, per_y = py, per_z = pz)
+        _apply_periodic_scalar_sweep!(filt_arr, grid, backend, use_ka; per_x = px, per_y = py, per_z = pz)
+        if use_ka || !(backend isa CPU)
+            synchronize(backend)
+        end
+    end
     return nothing
 end
 
@@ -1145,6 +1249,67 @@ function _step_compressible!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
                     sim.backend, f_dst, f_src, h_dst, h_src, fields.shock_sensor,
                     grid, lat, cparams, solid_mask;
                     ir_bounds_override = stab_bounds,
+                )
+            end
+        elseif cparams.c_filter > zero(FT)
+            g_coll_out = D == 1 ? g_src : g_dst
+            if use_cpu_fast
+                compressible_collide_cpu!(
+                    f_src, f_dst, phi1_src, phi1_dst, phi2_src, phi2_dst, h_src, h_dst, g_coll_out, g_dst,
+                    fields.rho, fields.u, fields.p, fields.T, fields.B, fields.B0,
+                    fields.psi, fields.shock_sensor, sim.work.filt_weight,
+                    grid, lat, lat_t, lat_m, cparams, sim.collision, sim.forcing, sim.les, vc,
+                    solid_mask,
+                )
+            else
+                compressible_collide_ka!(
+                    sim.backend, f_src, f_dst, phi1_src, phi1_dst, phi2_src, phi2_dst, h_src, h_dst, g_coll_out, g_dst,
+                    fields.rho, fields.u, fields.p, fields.T, fields.B, fields.B0,
+                    fields.psi, fields.shock_sensor, sim.work.filt_weight,
+                    grid, lat, lat_t, lat_m, cparams, sim.collision, sim.forcing, sim.les, vc,
+                    solid_mask,
+                )
+            end
+            if sim.dist !== nothing
+                @optional_timeit sim.timer "mpi_halo" begin
+                    _sync_filter_halos!(
+                        sim.dist, sim.backend, sim.use_ka_on_cpu,
+                        f_src, phi1_src, phi2_src, h_src, g_src, sim.work.filt_weight,
+                    )
+                end
+            else
+                c_mag_v = Val(_glm_flag(cparams) ? C + 1 : C)
+                _wrap_periodic_filter_halos!(
+                    grid, sim.bcs, sim.backend, sim.use_ka_on_cpu,
+                    f_src, phi1_src, phi2_src, h_src, g_src, sim.work.filt_weight,
+                    _nq(lat), _nq(lat_t), _nq(lat_m), c_mag_v,
+                )
+            end
+            filt_bounds = if sim.dist !== nothing
+                part = sim.dist.partition
+                ntuple(
+                    d -> part.periodic[d] ? (grid.halo, grid.halo + grid.N[d] + 1) : sim.dist.stabilize_bounds[d],
+                    Val(D),
+                )
+            else
+                ntuple(
+                    d -> (sim.bcs.faces[2 * d - 1] isa PeriodicBoundary) ?
+                        (grid.halo, grid.halo + grid.N[d] + 1) :
+                        (grid.halo + 1, grid.halo + grid.N[d]),
+                    Val(D),
+                )
+            end
+            if use_cpu_fast
+                compressible_filter_cpu!(
+                    f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, h_dst, h_src, g_dst, g_src,
+                    sim.work.filt_weight, grid, lat, lat_t, lat_m, cparams, vc, solid_mask;
+                    ir_bounds_override = filt_bounds,
+                )
+            else
+                compressible_filter_ka!(
+                    sim.backend, f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, h_dst, h_src, g_dst, g_src,
+                    sim.work.filt_weight, grid, lat, lat_t, lat_m, cparams, vc, solid_mask;
+                    ir_bounds_override = filt_bounds,
                 )
             end
         else

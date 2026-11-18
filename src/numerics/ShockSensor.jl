@@ -5,7 +5,7 @@ using ..Collisions: _grad_u_trace
 using ..CompressibleConfig: CompressibleParams
 using ..CubicDefect: _shift_axis_ci
 
-export evaluate_shock_sensor
+export evaluate_shock_sensor, evaluate_filter_weight
 
 @inline _read_s_ci(arr, I::CartesianIndex{1}) = @inbounds arr[I[1]]
 @inline _read_s_ci(arr, I::CartesianIndex{2}) = @inbounds arr[I[1], I[2]]
@@ -156,6 +156,129 @@ background field curvature does not falsely trigger the shock sensor.
     kappa_art = cparams.c_art_kappa * max(s_shock, FT(0.25) * ramp_p) * rho_c * cparams.cp * c_fast
     eta_art = HasMHD ? (cparams.c_art_eta * max(s_shock, ramp_B) * c_fast) : zero(FT)
     return s_shock, s_disc, zeta_art, mu_art, kappa_art, eta_art
+end
+
+@inline function _axis_filter_jumps(
+        rho_arr,
+        u_arr,
+        p_arr,
+        B_arr,
+        solid_mask,
+        rho_c::FT,
+        p_c::FT,
+        B_pert_c::SVector{C, FT},
+        c_fast::FT,
+        I::CartesianIndex{D},
+        d::Int,
+        cparams::CompressibleParams{D, C, FT, HasMHD},
+    ) where {D, C, FT <: AbstractFloat, HasMHD}
+    Ip = _shift_axis_ci(I, d, 1)
+    Im = _shift_axis_ci(I, d, -1)
+    if solid_mask !== nothing && (@inbounds(solid_mask[Ip]) || @inbounds(solid_mask[Im]))
+        return zero(FT), zero(FT)
+    end
+
+    r_p = _read_s_ci(rho_arr, Ip)
+    r_m = _read_s_ci(rho_arr, Im)
+    chi_r = abs(r_p - FT(2) * rho_c + r_m) / (r_p + FT(2) * rho_c + r_m + FT(1.0e-12))
+
+    # Exclude longitudinal B_d so non-solenoidal ∇⋅B waves do not spuriously trigger chi_p.
+    bt_sq_p = zero(FT)
+    bt_sq_c = zero(FT)
+    bt_sq_m = zero(FT)
+    d2u_sq = zero(FT)
+    d2b_sq = zero(FT)
+    nb_p_sq = zero(FT)
+    nb_c_sq = zero(FT)
+    nb_m_sq = zero(FT)
+    @inbounds for c in 1:C
+        uc = _read_vc_ci(u_arr, I, c)
+        up = _read_vc_ci(u_arr, Ip, c)
+        um = _read_vc_ci(u_arr, Im, c)
+        du2 = up - FT(2) * uc + um
+        d2u_sq += du2 * du2
+        if HasMHD
+            bp = _read_vc_ci(B_arr, Ip, c)
+            bc = B_pert_c[c]
+            bm = _read_vc_ci(B_arr, Im, c)
+            if c != d
+                bt_sq_p += bp * bp
+                bt_sq_c += bc * bc
+                bt_sq_m += bm * bm
+                db2 = bp - FT(2) * bc + bm
+                d2b_sq += db2 * db2
+                nb_p_sq += bp * bp
+                nb_c_sq += bc * bc
+                nb_m_sq += bm * bm
+            end
+        end
+    end
+
+    ps_p = _read_s_ci(p_arr, Ip) + FT(0.5) * cparams.inv_mu0 * bt_sq_p
+    ps_c = p_c + FT(0.5) * cparams.inv_mu0 * bt_sq_c
+    ps_m = _read_s_ci(p_arr, Im) + FT(0.5) * cparams.inv_mu0 * bt_sq_m
+    chi_p = abs(ps_p - FT(2) * ps_c + ps_m) / (ps_p + FT(2) * ps_c + ps_m + FT(1.0e-12))
+
+    chi_u = sqrt(d2u_sq) / (FT(4) * c_fast + FT(1.0e-12))
+    chi_b = if HasMHD && C >= 2
+        sqrt(d2b_sq) / (
+            sqrt(nb_p_sq) + FT(2) * sqrt(nb_c_sq) + sqrt(nb_m_sq) +
+            FT(0.1) * sqrt(rho_c / cparams.inv_mu0) * c_fast + FT(1.0e-6)
+        )
+    else
+        zero(FT)
+    end
+    return max(chi_p, chi_u, chi_b), chi_r
+end
+
+"""
+    evaluate_filter_weight(rho_arr, u_arr, p_arr, B_arr, solid_mask, grad_u,
+                           rho_c, p_c, B_pert_c, I, cparams) -> FT
+
+Evaluate the scalar per-cell weight for the conservative 1-hop discontinuity population
+filter (`cparams.c_filter`), combining rotation-invariant second-difference indicators for
+compression/MHD waves (`p + |B_⊥|²/(2μ₀)`, `u`, `B_⊥`) and contact density jumps (`ρ`),
+with compressive Ducros vorticity shielding in `D >= 2`.
+"""
+@inline function evaluate_filter_weight(
+        rho_arr,
+        u_arr,
+        p_arr,
+        B_arr,
+        solid_mask,
+        grad_u::SMatrix{D, C, FT},
+        rho_c::FT,
+        p_c::FT,
+        B_pert_c::SVector{C, FT},
+        I::CartesianIndex{D},
+        cparams::CompressibleParams{D, C, FT, HasMHD},
+    ) where {D, C, FT <: AbstractFloat, HasMHD}
+    cparams.c_filter <= zero(FT) && return zero(FT)
+    b_sq_c = HasMHD ? sum(abs2, B_pert_c) : zero(FT)
+    c_fast = sqrt(cparams.gamma * p_c / rho_c + cparams.inv_mu0 * b_sq_c / rho_c)
+
+    chi_wave = zero(FT)
+    chi_ent = zero(FT)
+    for d in 1:D
+        cw, ce = _axis_filter_jumps(
+            rho_arr, u_arr, p_arr, B_arr, solid_mask,
+            rho_c, p_c, B_pert_c, c_fast, I, d, cparams,
+        )
+        chi_wave = max(chi_wave, cw)
+        chi_ent = max(chi_ent, ce)
+    end
+
+    sw = clamp((chi_wave - FT(0.0025)) / FT(0.045 - 0.0025), zero(FT), one(FT))
+    se = clamp((chi_ent - FT(0.025)) / FT(0.12 - 0.025), zero(FT), one(FT))
+    w = max(sw, FT(0.05 / 0.22) * se)
+    if D >= 2
+        div_u = _grad_u_trace(grad_u)
+        curl_sq = _curl_u_sq(grad_u)
+        theta_ducros = div_u < zero(FT) ?
+            (div_u * div_u) / (div_u * div_u + curl_sq + FT(1.0e-12)) : zero(FT)
+        w *= theta_ducros
+    end
+    return (cparams.c_filter / FT(D)) * w
 end
 
 end # module ShockSensor

@@ -408,8 +408,8 @@ using .CubicDefect: delta_Q_diag, compute_cubic_defect_tensor
 export delta_Q_diag, compute_cubic_defect_tensor
 
 include("numerics/ShockSensor.jl")
-using .ShockSensor: evaluate_shock_sensor
-export evaluate_shock_sensor
+using .ShockSensor: evaluate_shock_sensor, evaluate_filter_weight
+export evaluate_shock_sensor, evaluate_filter_weight
 
 include("kernels/KernelsHydroCPU.jl")
 include("kernels/KernelsHydroKA.jl")

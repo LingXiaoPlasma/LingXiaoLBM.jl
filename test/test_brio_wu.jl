@@ -50,6 +50,8 @@ _bw_mean(v, idx) = sum(view(v, idx)) / length(idx)
 
         @test all(isfinite, rho)
         @test maximum(abs, Bx .- 0.75) < 1.0e-11
+        @test sum(abs, diff(rho)) < 1.4
+        @test sum(abs, diff(By)) < 2.4
 
         # Undisturbed far-left and far-right regions
         i_farL = findall(xi -> 0.05 < xi < 0.15, x)

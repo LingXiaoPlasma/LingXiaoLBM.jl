@@ -1,10 +1,10 @@
 module Diagnostics
 
 using StaticArrays: SVector
-using ..Boundaries: PeriodicBoundary
+using ..Boundaries: InternalRankBoundary, PeriodicBoundary
 using ..Bouzidi: compute_obstacle_force, compute_obstacle_torque
 using ..DistributedDomain: exchange_halos!, global_reduce
-using ..Grids: cell_coord, interior_ranges
+using ..Grids: UniformGrid, cell_coord, interior_ranges
 using ..SimulationModule: Simulation
 
 export compute_total_mass,
@@ -50,21 +50,80 @@ end
     return @inbounds mask[I]
 end
 
-function _wrap_periodic_host_b!(B::Array{FT}, bcs, grid) where {FT}
-    D = length(grid.N)
+function _wrap_periodic_host_b!(B::Array{FT, 2}, bcs, grid::UniformGrid{1, FT}) where {FT}
     h = grid.halo
-    for d in 1:D
-        if bcs.faces[2 * d - 1] isa PeriodicBoundary
-            N_d = grid.N[d]
-            pre = ntuple(_ -> Colon(), d - 1)
-            post = ntuple(_ -> Colon(), D - d)
-            for k in 1:h
-                @views B[pre..., h + 1 - k, post..., :] .= B[pre..., h + N_d + 1 - k, post..., :]
-                @views B[pre..., h + N_d + k, post..., :] .= B[pre..., h + k, post..., :]
-            end
+    N1 = grid.N[1]
+    C = size(B, 2)
+    if bcs.faces[1] isa PeriodicBoundary
+        @inbounds for c in 1:C, k in 1:h
+            B[h + 1 - k, c] = B[h + N1 + 1 - k, c]
+            B[h + N1 + k, c] = B[h + k, c]
         end
     end
     return B
+end
+
+function _wrap_periodic_host_b!(B::Array{FT, 3}, bcs, grid::UniformGrid{2, FT}) where {FT}
+    h = grid.halo
+    N1, N2 = grid.N
+    N1_tot, N2_tot = grid.N_tot
+    C = size(B, 3)
+    if bcs.faces[1] isa PeriodicBoundary
+        @inbounds for c in 1:C, iy in 1:N2_tot, k in 1:h
+            B[h + 1 - k, iy, c] = B[h + N1 + 1 - k, iy, c]
+            B[h + N1 + k, iy, c] = B[h + k, iy, c]
+        end
+    end
+    if bcs.faces[3] isa PeriodicBoundary
+        @inbounds for c in 1:C, k in 1:h, ix in 1:N1_tot
+            B[ix, h + 1 - k, c] = B[ix, h + N2 + 1 - k, c]
+            B[ix, h + N2 + k, c] = B[ix, h + k, c]
+        end
+    end
+    return B
+end
+
+function _wrap_periodic_host_b!(B::Array{FT, 4}, bcs, grid::UniformGrid{3, FT}) where {FT}
+    h = grid.halo
+    N1, N2, N3 = grid.N
+    N1_tot, N2_tot, N3_tot = grid.N_tot
+    C = size(B, 4)
+    if bcs.faces[1] isa PeriodicBoundary
+        @inbounds for c in 1:C, iz in 1:N3_tot, iy in 1:N2_tot, k in 1:h
+            B[h + 1 - k, iy, iz, c] = B[h + N1 + 1 - k, iy, iz, c]
+            B[h + N1 + k, iy, iz, c] = B[h + k, iy, iz, c]
+        end
+    end
+    if bcs.faces[3] isa PeriodicBoundary
+        @inbounds for c in 1:C, iz in 1:N3_tot, k in 1:h, ix in 1:N1_tot
+            B[ix, h + 1 - k, iz, c] = B[ix, h + N2 + 1 - k, iz, c]
+            B[ix, h + N2 + k, iz, c] = B[ix, h + k, iz, c]
+        end
+    end
+    if bcs.faces[5] isa PeriodicBoundary
+        @inbounds for c in 1:C, k in 1:h, iy in 1:N2_tot, ix in 1:N1_tot
+            B[ix, iy, h + 1 - k, c] = B[ix, iy, h + N3 + 1 - k, c]
+            B[ix, iy, h + N3 + k, c] = B[ix, iy, h + k, c]
+        end
+    end
+    return B
+end
+
+function _host_B_with_halos(sim::Simulation)
+    if sim.comp_params === nothing
+        if sim.dist !== nothing
+            exchange_halos!(
+                sim.state.fields.B, sim.dist.exchange, sim.dist.partition, sim.dist.comm, sim.backend;
+                use_ka = sim.use_ka_on_cpu,
+            )
+            return _as_host(sim.state.fields.B)
+        else
+            B = copy(_as_host(sim.state.fields.B))
+            return _wrap_periodic_host_b!(B, sim.bcs, sim.grid)
+        end
+    else
+        return _as_host(sim.state.fields.B)
+    end
 end
 
 """
@@ -226,20 +285,7 @@ function compute_divergence_B(
         z = zero(FT)
         return (l2 = z, linf = z, rel_l2 = z)
     end
-    if sim.comp_params === nothing
-        if sim.dist !== nothing
-            exchange_halos!(
-                sim.state.fields.B, sim.dist.exchange, sim.dist.partition, sim.dist.comm, sim.backend;
-                use_ka = sim.use_ka_on_cpu,
-            )
-            B = _as_host(sim.state.fields.B)
-        else
-            B = copy(_as_host(sim.state.fields.B))
-            _wrap_periodic_host_b!(B, sim.bcs, sim.grid)
-        end
-    else
-        B = _as_host(sim.state.fields.B)
-    end
+    B = _host_B_with_halos(sim)
     B0 = (SplitB0 && total_field) ? _as_host(sim.state.fields.B0) : nothing
     mask = _solid_host(sim)
     inv_2dx = 0.5 / Float64(sim.grid.dx)
@@ -310,14 +356,15 @@ end
 end
 
 @inline function _partial_b(
-        B::Array{FT}, B0, mask, I::CartesianIndex{D}, d::Int, c::Int, C::Int, inv_2dx::FT, inv_dx::FT, ::Type{FT}
+        B::Array{FT}, B0, mask, I::CartesianIndex{D}, d::Int, c::Int, C::Int, inv_2dx::FT, inv_dx::FT, ::Type{FT},
+        open_lo::NTuple{D, Bool}, open_hi::NTuple{D, Bool}, h::Int, N::NTuple{D, Int},
     ) where {D, FT}
     c <= C || return zero(FT)
     d <= D || return zero(FT)
     Ip = _shift(I, d, 1)
     Im = _shift(I, d, -1)
-    sp = _is_solid_cell(mask, Ip)
-    sm = _is_solid_cell(mask, Im)
+    sp = _is_solid_cell(mask, Ip) || (@inbounds(open_hi[d]) && @inbounds(I[d] == h + N[d]))
+    sm = _is_solid_cell(mask, Im) || (@inbounds(open_lo[d]) && @inbounds(I[d] == h + 1))
     if !sp && !sm
         return (_b_tot_comp(B, B0, Ip, c, FT) - _b_tot_comp(B, B0, Im, c, FT)) * inv_2dx
     elseif !sp && sm
@@ -333,18 +380,28 @@ end
     compute_current_density_field(sim::Simulation{D, C, FT, HasMHD, SplitB0}) -> Array{FT}
 
 Compute the electric current density `J = (∇ × B_tot) / μ₀` at every interior cell via
-centered finite differences (one-sided adjacent to solids; zero inside solids or `!HasMHD`),
-returning an array of shape `(sim.grid.N..., 3)`.
+centered finite differences (one-sided adjacent to solids and non-periodic isothermal domain
+faces; zero inside solids or `!HasMHD`), returning an array of shape `(sim.grid.N..., 3)`.
 """
 function compute_current_density_field(
         sim::Simulation{D, C, FT, HasMHD, SplitB0}
     ) where {D, C, FT, HasMHD, SplitB0}
     J = zeros(FT, sim.grid.N..., 3)
     HasMHD || return J
-    B = _as_host(sim.state.fields.B)
+    B = _host_B_with_halos(sim)
     B0 = SplitB0 ? _as_host(sim.state.fields.B0) : nothing
     mask = _solid_host(sim)
     h = sim.grid.halo
+    N = sim.grid.N
+    is_iso = sim.comp_params === nothing
+    open_lo = ntuple(
+        d -> is_iso && !(sim.bcs.faces[2 * d - 1] isa Union{PeriodicBoundary, InternalRankBoundary}),
+        Val(D),
+    )
+    open_hi = ntuple(
+        d -> is_iso && !(sim.bcs.faces[2 * d] isa Union{PeriodicBoundary, InternalRankBoundary}),
+        Val(D),
+    )
     inv_mu0 = sim.inv_mu0
     inv_dx = one(FT) / sim.grid.dx
     inv_2dx = FT(0.5) * inv_dx
@@ -353,12 +410,12 @@ function compute_current_density_field(
     for I in CartesianIndices(ir)
         _is_solid_cell(mask, I) && continue
         I_int = CartesianIndex(ntuple(d -> I[d] - h, Val(D)))
-        d2B3 = _partial_b(B, B0, mask, I, 2, 3, C, inv_2dx, inv_dx, FT)
-        d3B2 = _partial_b(B, B0, mask, I, 3, 2, C, inv_2dx, inv_dx, FT)
-        d3B1 = _partial_b(B, B0, mask, I, 3, 1, C, inv_2dx, inv_dx, FT)
-        d1B3 = _partial_b(B, B0, mask, I, 1, 3, C, inv_2dx, inv_dx, FT)
-        d1B2 = _partial_b(B, B0, mask, I, 1, 2, C, inv_2dx, inv_dx, FT)
-        d2B1 = _partial_b(B, B0, mask, I, 2, 1, C, inv_2dx, inv_dx, FT)
+        d2B3 = _partial_b(B, B0, mask, I, 2, 3, C, inv_2dx, inv_dx, FT, open_lo, open_hi, h, N)
+        d3B2 = _partial_b(B, B0, mask, I, 3, 2, C, inv_2dx, inv_dx, FT, open_lo, open_hi, h, N)
+        d3B1 = _partial_b(B, B0, mask, I, 3, 1, C, inv_2dx, inv_dx, FT, open_lo, open_hi, h, N)
+        d1B3 = _partial_b(B, B0, mask, I, 1, 3, C, inv_2dx, inv_dx, FT, open_lo, open_hi, h, N)
+        d1B2 = _partial_b(B, B0, mask, I, 1, 2, C, inv_2dx, inv_dx, FT, open_lo, open_hi, h, N)
+        d2B1 = _partial_b(B, B0, mask, I, 2, 1, C, inv_2dx, inv_dx, FT, open_lo, open_hi, h, N)
         if D == 1
             @inbounds begin
                 J[I_int[1], 1] = zero(FT)

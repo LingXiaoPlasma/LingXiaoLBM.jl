@@ -26,7 +26,7 @@ When `shock_sensor = true`, `ShockSensor.jl` evaluates a normalized sensor $s(\m
 - Normalized negative velocity dilatation (Ducros-style $\max(-\nabla\cdot\mathbf{u}, 0) / \sqrt{(\nabla\cdot\mathbf{u})^2 + |\nabla\times\mathbf{u}|^2 + \epsilon}$), and
 - Second-difference pressure/density steepness sensor.
 
-Where $s(\mathbf{x}) > 0$, artificial bulk viscosity (`c_art_bulk`), shear viscosity (`c_art_shear`), thermal conductivity (`c_art_kappa`), and magnetic diffusivity (`c_art_eta`) selectively damp post-shock Gibbs oscillations up to `tau_max` while leaving smooth regions crisp. Positivity floors (`rho_floor`, `p_floor`) track any clamped states atomically in `sim.work.floor_hits`.
+Where $s(\mathbf{x}) > 0$, artificial bulk viscosity (`c_art_bulk`), shear viscosity (`c_art_shear`), thermal conductivity (`c_art_kappa`), and magnetic diffusivity (`c_art_eta`) selectively damp post-shock Gibbs oscillations up to `tau_max` while leaving smooth regions crisp. When `c_hyper == 0` (the default for shock tubes), a conservative 1-hop population filter (`c_filter = 0.13` default, weighted by [`evaluate_filter_weight`](@ref)) further damps grid-scale odd-even ($k = \pi$) ripples in `(f, h, phi)` (and 1D `g`) while conserving mass, momentum, total energy, and 1D magnetic flux. Positivity floors (`rho_floor`, `p_floor`) track any clamped states atomically in `sim.work.floor_hits`.
 
 ![1D Sod and Brio-Wu Compressible Shocks](assets/figures/fig_sod_briowu_shocks.png)
 

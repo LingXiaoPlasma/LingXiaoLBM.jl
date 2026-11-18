@@ -190,9 +190,9 @@ end
             run_simulation!(sim; nsteps = 20)
             rs, ul2, es, bl2 = _collect_comp_fingerprint(sim)
             @test sim.work.floor_hits[1] == 0
-            @test isapprox(rs, 27.000009754861303; rtol = 1.0e-13)
-            @test isapprox(ul2, 0.5023131047682765; rtol = 1.0e-13)
-            @test isapprox(es, 1.8333336474941475; rtol = 1.0e-13)
+            @test isapprox(rs, 26.999994239392127; rtol = 1.0e-13)
+            @test isapprox(ul2, 0.38983566986958534; rtol = 1.0e-13)
+            @test isapprox(es, 1.8333333083324026; rtol = 1.0e-13)
             @test bl2 == 0.0
         end
 
@@ -226,10 +226,10 @@ end
             run_simulation!(sim; nsteps = 20)
             rs, ul2, es, bl2 = _collect_comp_fingerprint(sim)
             @test sim.work.floor_hits[1] == 0
-            @test isapprox(rs, 27.000010537787993; rtol = 1.0e-13)
-            @test isapprox(ul2, 0.5753988961340911; rtol = 1.0e-13)
-            @test isapprox(es, 0.9984380632749877; rtol = 1.0e-13)
-            @test isapprox(bl2, 1.0321894715527307; rtol = 1.0e-13)
+            @test isapprox(rs, 26.999992840841262; rtol = 1.0e-13)
+            @test isapprox(ul2, 0.43065944011320395; rtol = 1.0e-13)
+            @test isapprox(es, 0.998437271498416; rtol = 1.0e-13)
+            @test isapprox(bl2, 1.024555648546182; rtol = 1.0e-13)
         end
 
         @testset "2D2C Compressible Orszag-Tang + GLM (use_ka=$use_ka)" begin
@@ -262,10 +262,10 @@ end
             run_simulation!(sim; nsteps = 15)
             rs, ul2, es, bl2 = _collect_comp_fingerprint(sim)
             @test sim.work.floor_hits[1] == 0
-            @test isapprox(rs, 255.99999999999932; rtol = 1.0e-13)
-            @test isapprox(ul2, 1.7647509205697436; rtol = 1.0e-13)
-            @test isapprox(es, 17.132799999999953; rtol = 1.0e-13)
-            @test isapprox(bl2, 0.9688310578442577; rtol = 1.0e-13)
+            @test isapprox(rs, 255.9999999999993; rtol = 1.0e-13)
+            @test isapprox(ul2, 1.7088085750169546; rtol = 1.0e-13)
+            @test isapprox(es, 17.13279999999995; rtol = 1.0e-13)
+            @test isapprox(bl2, 0.9661645128915601; rtol = 1.0e-13)
         end
 
         @testset "2D2C Galilean Ma=2.5 Oblique Shock Channel (use_ka=$use_ka)" begin
@@ -298,9 +298,9 @@ end
             run_simulation!(sim; nsteps = 15)
             rs, ul2, es, bl2 = _collect_comp_fingerprint(sim)
             @test sim.work.floor_hits[1] == 0
-            @test isapprox(rs, 325.10047995186756; rtol = 1.0e-13)
-            @test isapprox(ul2, 16.00220773239808; rtol = 1.0e-13)
-            @test isapprox(es, 232.92085335907237; rtol = 1.0e-13)
+            @test isapprox(rs, 325.1290800359669; rtol = 1.0e-13)
+            @test isapprox(ul2, 16.000287944606512; rtol = 1.0e-13)
+            @test isapprox(es, 232.99645408827882; rtol = 1.0e-13)
             @test bl2 == 0.0
         end
     end

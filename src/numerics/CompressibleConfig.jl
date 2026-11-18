@@ -35,6 +35,7 @@ struct CompressibleParams{D, C, FT <: AbstractFloat, HasMHD, SplitB0, HasGLM, Ha
     c_art_kappa::FT
     c_art_eta::FT
     c_hyper::FT
+    c_filter::FT
     tau_max::FT
     constant_transport::Bool
     cubic_corr::Bool
@@ -66,6 +67,7 @@ function CompressibleParams{D, C, FT, HasMHD, SplitB0, HasGLM, HasSensor}(
         c_art_kappa::FT = FT(0.3),
         c_art_eta::FT = FT(0.2),
         c_hyper::FT = zero(FT),
+        c_filter::FT = zero(FT),
         tau_max::FT = FT(5.0),
         constant_transport::Bool = true,
         cubic_corr::Bool = true,
@@ -99,6 +101,7 @@ function CompressibleParams{D, C, FT, HasMHD, SplitB0, HasGLM, HasSensor}(
         c_art_kappa,
         c_art_eta,
         c_hyper,
+        c_filter,
         tau_max,
         constant_transport,
         cubic_corr,

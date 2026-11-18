@@ -161,6 +161,7 @@ end
         @test l1_rho < 0.02
         @test l1_p < 0.02
         @test l1_u < 0.03
+        @test sum(abs, diff(rho_num)) < 1.65
         # Shock sensor stays off in smooth undisturbed plateaus and activates across the shock
         @test maximum(s_num) > 0.1
         @test maximum(s_num[1:20]) == 0.0

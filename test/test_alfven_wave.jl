@@ -84,6 +84,18 @@ using LBM
             sqrt(sum(abs2, J_ex_y) + sum(abs2, J_ex_z))
         @test rel_j < 0.02
 
+        # Finite-difference compute_current_density_field wraps periodic halos cleanly at ix = 1 & Nx
+        J_fd = compute_current_density_field(sim)
+        By_int = @view sim.state.fields.B[ir[1], 2]
+        Bz_int = @view sim.state.fields.B[ir[1], 3]
+        J_fd_ex_y = [-k_phys * By_int[j] for j in 1:Nx]
+        J_fd_ex_z = [-k_phys * Bz_int[j] for j in 1:Nx]
+        rel_j_fd = sqrt(sum(abs2, @view(J_fd[:, 2]) .- J_fd_ex_y) + sum(abs2, @view(J_fd[:, 3]) .- J_fd_ex_z)) /
+            sqrt(sum(abs2, J_fd_ex_y) + sum(abs2, J_fd_ex_z))
+        @test rel_j_fd < 0.01
+        @test abs(J_fd[1, 3] - J_fd_ex_z[1]) / (k_phys * delta) < 0.01
+        @test abs(J_fd[Nx, 3] - J_fd_ex_z[Nx]) / (k_phys * delta) < 0.01
+
         # Quarter period advance (320 steps -> π/2 phase shift, unambiguous unwrapping)
         run_simulation!(sim; nsteps = 320)
         m2 = mode1_proj(sim)

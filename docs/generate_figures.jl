@@ -241,9 +241,8 @@ function generate_alfven_dispersion()
     By_t2 = copy(vec(sim.state.fields.B[ir[1], 2]))
     Bz_t2 = copy(vec(sim.state.fields.B[ir[1], 3]))
     J_field = compute_current_density_field(sim)
-    k_lat = 2 * pi / Nx
     Jz_num = vec(J_field[:, 3])
-    Jz_ex = [2 * pi * By_t2[j] for j in 1:Nx]
+    Jz_ex = [-k_phys * Bz_t2[j] for j in 1:Nx]
 
     fig = Figure(; size = (1060, 420))
     ax1 = Axis(fig[1, 1]; title = L"1D3C Alfvén Wave $B_1$ Propagation", xlabel = L"x", ylabel = L"B_1 / \delta")
