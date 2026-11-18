@@ -1,6 +1,7 @@
 module Callbacks
 
 using ..Bouzidi: compute_obstacle_force
+using ..DistributedDomain: global_reduce
 using ..Diagnostics:
     compute_divergence_B,
     compute_kinetic_energy,
@@ -39,7 +40,8 @@ function (cb::SummaryCallback)(sim::Simulation)
     sim.step % cb.every == 0 || return nothing
     m = compute_total_mass(sim)
     etot = compute_total_energy(sim)
-    hits = Array(sim.work.floor_hits)[1]
+    hits_loc = Int(Array(sim.work.floor_hits)[1])
+    hits = sim.dist === nothing ? hits_loc : global_reduce(hits_loc, +, sim.dist.comm)
     t_str = round(Float64(sim.t); sigdigits = 6)
     m_str = round(Float64(m); sigdigits = 8)
     e_str = round(Float64(etot); sigdigits = 8)
@@ -65,6 +67,8 @@ end
 
 function (cb::ConservationCallback)(sim::Simulation)
     sim.step % cb.every == 0 || return nothing
+    hits_loc = Int(Array(sim.work.floor_hits)[1])
+    hits = sim.dist === nothing ? hits_loc : global_reduce(hits_loc, +, sim.dist.comm)
     push!(
         cb.history,
         (
@@ -75,7 +79,7 @@ function (cb::ConservationCallback)(sim::Simulation)
             kinetic_energy = Float64(compute_kinetic_energy(sim)),
             magnetic_energy = Float64(compute_magnetic_energy(sim)),
             total_energy = Float64(compute_total_energy(sim)),
-            floor_hits = Int(Array(sim.work.floor_hits)[1]),
+            floor_hits = hits,
         ),
     )
     return nothing

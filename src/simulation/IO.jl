@@ -282,6 +282,7 @@ function load_checkpoint(
         typeof(backend),
         typeof(work),
         typeof(cparams),
+        Nothing,
     }(
         grid,
         lat,
@@ -301,6 +302,7 @@ function load_checkpoint(
         units,
         backend,
         work,
+        nothing,
         use_ka,
         params["parity"]::Bool,
         params["t"]::FT,

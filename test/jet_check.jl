@@ -6,6 +6,7 @@
 # ==============================================================================
 
 using LBM
+using KernelAbstractions: CPU
 using JET
 
 function _build_hydro_sim(dim::Int, coll)
@@ -299,6 +300,29 @@ function main()
     JET.@test_opt target_modules = (LBM,) compute_total_mass(sim_obs_cmhd)
     JET.@test_opt target_modules = (LBM,) compute_total_energy(sim_obs_cmhd)
     JET.@test_opt target_modules = (LBM,) compute_divergence_B(sim_obs_cmhd)
+
+    sim_dist = Simulation(
+        CPU();
+        dim = 2,
+        n_comp = 2,
+        N = (16, 16),
+        bounds = ((0.0, 1.0), (0.0, 1.0)),
+        collision = HRRCollision(; tau = 0.56),
+        mhd = true,
+        tau_g = 0.56,
+        compressible = true,
+        gamma = 5 / 3,
+        glm = true,
+        shock_sensor = true,
+        obstacles = CylinderObstacle((0.5, 0.5), 0.16),
+        comm = SimulatedMPIComm(0, 1),
+        procs = (1, 1),
+    )
+    init_fields!(sim_dist; rho = 1.0, u = (0.05, 0.0), p = 0.25, B = (0.0, 0.05))
+    JET.@test_opt target_modules = (LBM,) _run_step(sim_dist)
+    JET.@test_opt target_modules = (LBM,) compute_total_mass(sim_dist)
+    JET.@test_opt target_modules = (LBM,) compute_divergence_B(sim_dist)
+    JET.@test_opt target_modules = (LBM,) compute_obstacle_force(sim_dist)
 
     println("All JET.@test_opt checks passed!")
     return length(reports)

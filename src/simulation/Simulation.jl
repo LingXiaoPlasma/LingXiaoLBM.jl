@@ -9,9 +9,11 @@ using ..Boundaries:
     DomainBoundaries,
     FreeSlipBoundary,
     InsulatingWallBoundary,
+    InternalRankBoundary,
     PeriodicBoundary,
     SupersonicInflowBoundary,
     ThermalWallBoundary,
+    _validate_periodic_pairs,
     apply_compressible_macro_bcs!,
     apply_compressible_population_bcs!,
     apply_energy_bcs!,
@@ -30,6 +32,13 @@ using ..Bouzidi:
 using ..Collisions:
     AbstractCollisionModel, HRRCollision, collision_tau, needs_grad_u
 using ..CompressibleConfig: CompressibleParams
+using ..DistributedDomain:
+    CartesianPartition,
+    comm_rank,
+    comm_size,
+    create_ghost_exchange,
+    exchange_bool_halos!,
+    exchange_halos!
 using ..Distributions:
     active_dst, active_src, allocate_state_bundle
 using ..Equilibrium:
@@ -45,7 +54,7 @@ using ..FieldSplitting:
     AbstractBackgroundField, NoBackgroundField, evaluate_B0, has_field_splitting, populate_B0!
 using ..Forcing:
     AbstractForcing, AbstractForcingScheme, GuoForcing, NoForcing
-using ..Grids: UniformGrid, cell_coord, interior_ranges
+using ..Grids: UniformGrid, interior_ranges
 using ..LatticeGLM: equilibrium_magnetic_glm
 using ..KernelsCompressible:
     compressible_collide_cpu!,
@@ -77,12 +86,14 @@ using ..KernelsMHDKA:
     hrr_pull_moments_mhd_ka!,
     step_mhd_ka!
 using ..Lattices: D1Q3, D1Q3_mag, D2Q5, D2Q9, D3Q7, D3Q19, VelocitySet
+using ..Obstacles: AbstractObstacle, UnionObstacle
 using ..TimerUtils: @optional_timeit
 using ..TurbulenceLES: AbstractTurbulenceModel, NoTurbulenceModel
 using ..Units: LBMUnits
 using ..Workspace: create_step_workspace
 
-export Simulation,
+export DistributedSimContext,
+    Simulation,
     init_fields!,
     step!,
     run_simulation!,
@@ -91,11 +102,25 @@ export Simulation,
     print_timer
 
 """
+    DistributedSimContext{D, FT, Part, Ex, Comm}
+
+Concretely typed distributed execution context attached to `Simulation.dist` when
+constructed with an MPI or `SimulatedMPIComm` communicator.
+"""
+struct DistributedSimContext{D, FT <: AbstractFloat, Part <: CartesianPartition{D, FT}, Ex, Comm}
+    partition::Part
+    exchange::Ex
+    comm::Comm
+    stabilize_bounds::NTuple{D, Tuple{Int, Int}}
+end
+
+"""
     Simulation{D, C, FT, HasMHD, SplitB0, ...}
 
 High-level LBM simulation state bundling grid, compile-time velocity sets, double-buffered
 SoA state arrays, collision/forcing/turbulence operators, boundary conditions, background
-magnetic field splitting, units, backend, and zero-allocation workspace.
+magnetic field splitting, units, backend, zero-allocation workspace, compressible config,
+and optional distributed context (`dist`).
 """
 mutable struct Simulation{
         D,
@@ -119,6 +144,7 @@ mutable struct Simulation{
         Backend,
         Work,
         CompParams,
+        Dist,
     }
     grid::Grid
     lattice::Lat
@@ -138,6 +164,7 @@ mutable struct Simulation{
     units::UnitsT
     backend::Backend
     work::Work
+    dist::Dist
     use_ka_on_cpu::Bool
     parity::Bool
     t::FT
@@ -178,6 +205,18 @@ function _default_magnetic_lattice(dim::Int, ::Type{FT}) where {FT <: AbstractFl
         return D3Q7(FT)
     else
         throw(ArgumentError("dim must be 1, 2, or 3, got $dim"))
+    end
+end
+
+@inline function _has_obstacles(obstacles)
+    if obstacles === nothing
+        return false
+    elseif obstacles isa UnionObstacle
+        return !isempty(obstacles.obstacles)
+    elseif obstacles isa AbstractObstacle
+        return true
+    else
+        return !isempty(obstacles)
     end
 end
 
@@ -227,6 +266,9 @@ function Simulation(
         tau_max::Real = 5.0,
         U0::Union{Nothing, Tuple{Vararg{Integer}}, SVector{<:Any, <:Integer}, AbstractVector{<:Integer}} = nothing,
         units::Union{Nothing, LBMUnits} = nothing,
+        comm = nothing,
+        procs::Union{Nothing, Tuple{Vararg{Integer}}} = nothing,
+        partition::Union{Nothing, CartesianPartition} = nothing,
         use_ka_on_cpu::Bool = false,
         enable_timer::Bool = false,
         FT::Type{<:AbstractFloat} = Float64,
@@ -248,18 +290,28 @@ function Simulation(
     use_glm = mhd && glm
     use_sensor = compressible && shock_sensor
 
-    halo_req = max(lat.halo, lat_t.halo, lat_m.halo) + (compressible ? maximum(abs, U0_vec) : 0)
-    N_tup = N isa Integer ? ntuple(_ -> Int(N), D) : NTuple{D, Int}(Int.(N))
-    grid = UniformGrid(N_tup; halo = halo_req, bounds = bounds, dx = dx, FT = FT)
-
-    coll = collision === nothing ? HRRCollision(; tau = 0.8, FT = FT) : collision
     bcs_raw = bcs === nothing ? DomainBoundaries(D) : bcs
-    bcs_resolved = materialize_bcs(bcs_raw, grid, Val(C), backend)
+    _validate_periodic_pairs(bcs_raw)
+    global_periodic = ntuple(d -> bcs_raw.faces[2 * d - 1] isa PeriodicBoundary, Val(D))
+
+    is_dist = (comm !== nothing || partition !== nothing)
+    nr = is_dist ? (partition !== nothing ? partition.n_ranks : comm_size(comm)) : 1
+    if is_dist && comm !== nothing && partition !== nothing
+        (partition.n_ranks == comm_size(comm) && partition.rank == comm_rank(comm)) ||
+            throw(ArgumentError("Provided partition (rank=$(partition.rank), n_ranks=$(partition.n_ranks)) does not match comm"))
+    end
+
+    halo_req = max(lat.halo, lat_t.halo, lat_m.halo) + (compressible ? maximum(abs, U0_vec) : 0)
+    if is_dist && nr > 1 && _has_obstacles(obstacles)
+        halo_req = max(halo_req, 2)
+    end
+    N_tup = N isa Integer ? ntuple(_ -> Int(N), D) : NTuple{D, Int}(Int.(N))
+
     if compressible
         for d in 1:D
             if U0_vec[d] != 0
-                f_lo = bcs_resolved.faces[2 * d - 1]
-                f_hi = bcs_resolved.faces[2 * d]
+                f_lo = bcs_raw.faces[2 * d - 1]
+                f_hi = bcs_raw.faces[2 * d]
                 wall_u = Union{
                     BounceBackBoundary,
                     ConductingWallBoundary,
@@ -276,6 +328,54 @@ function Simulation(
                 end
             end
         end
+    end
+
+    part = if is_dist
+        if partition !== nothing
+            partition isa CartesianPartition{D, FT} ||
+                throw(ArgumentError("Provided partition type $(typeof(partition)) incompatible with dim=$D, FT=$FT"))
+            partition.local_grid.halo >= halo_req ||
+                throw(ArgumentError("Provided partition halo $(partition.local_grid.halo) < required halo $halo_req"))
+            partition
+        else
+            procs_or_nr = if procs === nothing
+                nr
+            else
+                length(procs) == D || throw(ArgumentError("procs must have length D=$D, got $(length(procs))"))
+                prod(Int.(procs)) == nr ||
+                    throw(ArgumentError("prod(procs)=$(prod(procs)) must equal comm_size=$nr"))
+                NTuple{D, Int}(Int.(procs))
+            end
+            CartesianPartition(
+                comm_rank(comm),
+                procs_or_nr,
+                N_tup;
+                halo = halo_req,
+                bounds = bounds,
+                dx = dx,
+                periodic = global_periodic,
+                FT = FT,
+            )
+        end
+    else
+        nothing
+    end
+
+    grid = part !== nothing ? part.local_grid : UniformGrid(N_tup; halo = halo_req, bounds = bounds, dx = dx, FT = FT)
+
+    coll = collision === nothing ? HRRCollision(; tau = 0.8, FT = FT) : collision
+    bcs_resolved = if part !== nothing
+        rank_faces_bcs = ntuple(2 * D) do f
+            d = (f + 1) ÷ 2
+            if global_periodic[d] || (part.procs[d] > 1 && part.neighbors[f] >= 0)
+                InternalRankBoundary()
+            else
+                bcs_raw.faces[f]
+            end
+        end
+        materialize_bcs(DomainBoundaries{D}(rank_faces_bcs), grid, Val(C), backend)
+    else
+        materialize_bcs(bcs_raw, grid, Val(C), backend)
     end
 
     tau_f_val = FT(collision_tau(coll))
@@ -303,10 +403,23 @@ function Simulation(
         units
     end
 
-    periodic_axes = ntuple(d -> bcs_resolved.faces[2 * d - 1] isa PeriodicBoundary, Val(D))
+    rank_faces_6 = if part !== nothing
+        ntuple(Val(6)) do f
+            d = (f + 1) ÷ 2
+            d <= D && part.procs[d] > 1 && part.neighbors[f] >= 0
+        end
+    else
+        ntuple(_ -> false, Val(6))
+    end
+    mask_sync_fn = (part !== nothing && comm !== nothing) ? (m -> exchange_bool_halos!(m, part, comm)) : nothing
     obs_bundle = build_obstacle_bundle(
-        obstacles, grid, lat, lat_t, lat_m, Val(C), mhd, field_splitting, periodic_axes, backend;
+        obstacles, grid, lat, lat_t, lat_m, Val(C), mhd, field_splitting, global_periodic, backend;
         mode = obstacle_mode,
+        rank_faces = rank_faces_6,
+        global_N = part !== nothing ? part.global_N : grid.N,
+        global_origin = part !== nothing ? part.global_origin : grid.origin,
+        index_offset = part !== nothing ? part.index_offset : ntuple(_ -> 0, Val(D)),
+        mask_sync_fn = mask_sync_fn,
     )
     if obs_bundle !== nothing && any(!=(0), U0_vec)
         throw(ArgumentError("Internal obstacles require U0 == 0; nonzero Galilean shift U0=$U0_vec is incompatible with fixed geometry."))
@@ -334,7 +447,7 @@ function Simulation(
             v >= zero(FT) || throw(ArgumentError("c_hyper must be >= 0, got $v"))
             v
         else
-            has_supersonic_inflow = any(f -> f isa SupersonicInflowBoundary, bcs_resolved.faces)
+            has_supersonic_inflow = any(f -> f isa SupersonicInflowBoundary, bcs_raw.faces)
             (obs_bundle !== nothing && all(==(0), U0_vec) && has_supersonic_inflow) ? FT(0.25) : zero(FT)
         end
         CompressibleParams{D, C, FT, mhd, split_b0, use_glm, use_sensor}(
@@ -385,6 +498,26 @@ function Simulation(
     )
     need_grad = needs_grad_u(coll) || compressible
     work = create_step_workspace(backend, grid, Val(C); need_grad_u = need_grad)
+    dist_ctx = if part !== nothing
+        max_comp = max(
+            length(lat.w),
+            C > D ? length(lat_t.w) : 1,
+            mhd ? length(lat_m.w) * (use_glm ? C + 1 : C) : 1,
+            C,
+        )
+        ex = create_ghost_exchange(grid, backend; max_comp = max_comp)
+        h_grid = grid.halo
+        stab_bounds = ntuple(Val(D)) do d
+            lo_d = first(part.global_ranges[d]) > 1 ? h_grid : (h_grid + 1)
+            hi_d = last(part.global_ranges[d]) < part.global_N[d] ? (h_grid + grid.N[d] + 1) : (h_grid + grid.N[d])
+            (lo_d, hi_d)
+        end
+        DistributedSimContext{D, FT, typeof(part), typeof(ex), typeof(comm)}(
+            part, ex, comm, stab_bounds,
+        )
+    else
+        nothing
+    end
     timer = enable_timer ? TimerOutput() : nothing
 
     return Simulation{
@@ -409,6 +542,7 @@ function Simulation(
         typeof(backend),
         typeof(work),
         typeof(cparams),
+        typeof(dist_ctx),
     }(
         grid,
         lat,
@@ -428,6 +562,7 @@ function Simulation(
         units_resolved,
         backend,
         work,
+        dist_ctx,
         use_ka_on_cpu,
         false,
         zero(FT),
@@ -436,6 +571,72 @@ function Simulation(
         timer,
         metadata,
     )
+end
+
+@inline _sync_pop_halos!(::Nothing, backend, use_ka::Bool, f_src, phi1_src, phi2_src, h_src, g_src) = nothing
+
+@inline function _sync_pop_halos!(
+        dist::DistributedSimContext, backend, use_ka::Bool, f_src, phi1_src, phi2_src, h_src, g_src
+    )
+    ex = dist.exchange
+    part = dist.partition
+    comm = dist.comm
+    f_src !== nothing && exchange_halos!(f_src, ex, part, comm, backend; use_ka = use_ka, tag_base = 410)
+    phi1_src !== nothing && exchange_halos!(phi1_src, ex, part, comm, backend; use_ka = use_ka, tag_base = 420)
+    phi2_src !== nothing && exchange_halos!(phi2_src, ex, part, comm, backend; use_ka = use_ka, tag_base = 430)
+    h_src !== nothing && exchange_halos!(h_src, ex, part, comm, backend; use_ka = use_ka, tag_base = 440)
+    g_src !== nothing && exchange_halos!(g_src, ex, part, comm, backend; use_ka = use_ka, tag_base = 450)
+    return nothing
+end
+
+@inline _sync_macro_halos!(::Nothing, backend, use_ka::Bool, rho, u, p, T, E_tot, B, psi, ::Val, ::Val) = nothing
+
+@inline function _sync_macro_halos!(
+        dist::DistributedSimContext, backend, use_ka::Bool,
+        rho, u, p, T, E_tot, B, psi, ::Val{IsComp}, ::Val{HasMHD}
+    ) where {IsComp, HasMHD}
+    ex = dist.exchange
+    part = dist.partition
+    comm = dist.comm
+    exchange_halos!(u, ex, part, comm, backend; use_ka = use_ka, tag_base = 510)
+    if IsComp
+        exchange_halos!(rho, ex, part, comm, backend; use_ka = use_ka, tag_base = 520)
+        exchange_halos!(p, ex, part, comm, backend; use_ka = use_ka, tag_base = 530)
+        exchange_halos!(T, ex, part, comm, backend; use_ka = use_ka, tag_base = 540)
+        !isempty(E_tot) && exchange_halos!(E_tot, ex, part, comm, backend; use_ka = use_ka, tag_base = 550)
+        HasMHD && !isempty(B) && exchange_halos!(B, ex, part, comm, backend; use_ka = use_ka, tag_base = 560)
+        !isempty(psi) && exchange_halos!(psi, ex, part, comm, backend; use_ka = use_ka, tag_base = 570)
+    else
+        !isempty(rho) && exchange_halos!(rho, ex, part, comm, backend; use_ka = use_ka, tag_base = 520)
+        !isempty(p) && exchange_halos!(p, ex, part, comm, backend; use_ka = use_ka, tag_base = 530)
+        HasMHD && !isempty(B) && exchange_halos!(B, ex, part, comm, backend; use_ka = use_ka, tag_base = 560)
+    end
+    return nothing
+end
+
+@inline _sync_vel_only_halos!(::Nothing, backend, use_ka::Bool, u) = nothing
+
+@inline function _sync_vel_only_halos!(
+        dist::DistributedSimContext, backend, use_ka::Bool, u
+    )
+    exchange_halos!(u, dist.exchange, dist.partition, dist.comm, backend; use_ka = use_ka, tag_base = 580)
+    return nothing
+end
+
+@inline _sync_stabilize_halos!(::Nothing, backend, use_ka::Bool, f_buf, h_buf, sensor_arr) = nothing
+
+@inline function _sync_stabilize_halos!(
+        dist::DistributedSimContext, backend, use_ka::Bool, f_buf, h_buf, sensor_arr
+    )
+    ex = dist.exchange
+    part = dist.partition
+    comm = dist.comm
+    exchange_halos!(f_buf, ex, part, comm, backend; use_ka = use_ka, allow_local_periodic = false, tag_base = 610)
+    exchange_halos!(h_buf, ex, part, comm, backend; use_ka = use_ka, allow_local_periodic = false, tag_base = 620)
+    !isempty(sensor_arr) && exchange_halos!(
+        sensor_arr, ex, part, comm, backend; use_ka = use_ka, allow_local_periodic = false, tag_base = 630,
+    )
+    return nothing
 end
 
 @inline function _coerce_vec(val, x::SVector{D, FT}, ::Val{C}, ::Type{FT}) where {D, C, FT}
@@ -480,7 +681,18 @@ function init_fields!(
     Qm = length(lat_m.w)
 
     if HasMHD && SplitB0
-        populate_B0!(fields.B0, grid, sim.field_splitting, Val(C))
+        if sim.dist === nothing
+            populate_B0!(fields.B0, grid, sim.field_splitting, Val(C))
+        else
+            populate_B0!(
+                fields.B0,
+                grid,
+                sim.field_splitting,
+                Val(C);
+                global_origin = sim.dist.partition.global_origin,
+                index_offset = sim.dist.partition.index_offset,
+            )
+        end
     end
     fill!(sim.work.floor_hits, 0)
 
@@ -513,10 +725,14 @@ function init_fields!(
     h_w = grid.halo
     inv_mu0 = sim.inv_mu0
     obs = sim.obstacles
+    g_orig = sim.dist === nothing ? grid.origin : sim.dist.partition.global_origin
+    idx_off = sim.dist === nothing ? ntuple(_ -> 0, Val(D)) : sim.dist.partition.index_offset
     solid_mask_host = obs === nothing ? nothing : (obs.solid_mask isa Array ? obs.solid_mask : Array(obs.solid_mask))
     for I in CartesianIndices(interior_ranges(grid))
         is_sol = solid_mask_host !== nothing && @inbounds(solid_mask_host[I])
-        x = SVector{D, FT}(ntuple(d -> cell_coord(grid, d, I[d] - h_w), Val(D)))
+        x = SVector{D, FT}(
+            ntuple(d -> g_orig[d] + (FT(idx_off[d] + I[d] - h_w) - FT(0.5)) * grid.dx, Val(D)),
+        )
         rho_val = is_sol ? one(FT) : (rho isa Function ? FT(rho(x)) : FT(rho))
         u_val = is_sol ? zero(SVector{C, FT}) : _coerce_vec(u, x, Val(C), FT)
         B_val = (HasMHD && !is_sol) ? _coerce_vec(B, x, Val(C), FT) : zero(SVector{C, FT})
@@ -671,6 +887,15 @@ function init_fields!(
     phi2_src !== nothing && copyto!(phi2_dst, phi2_src)
     g_src !== nothing && copyto!(g_dst, g_src)
 
+    if sim.dist !== nothing
+        _sync_pop_halos!(sim.dist, sim.backend, sim.use_ka_on_cpu, f_src, phi1_src, phi2_src, h_src, g_src)
+        _sync_macro_halos!(
+            sim.dist, sim.backend, sim.use_ka_on_cpu,
+            fields.rho, fields.u, fields.p, fields.T, fields.E_tot, fields.B, fields.psi,
+            Val(is_comp), Val(HasMHD),
+        )
+    end
+
     if is_comp
         apply_compressible_population_bcs!(
             f_src, fields.rho, fields.u, fields.p, grid, lat, sim.bcs, cparams, Val(C), sim.backend;
@@ -785,6 +1010,11 @@ function _step_compressible!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
     g_src = HasMHD ? active_src(sim.state.g, sim.parity) : nothing
 
     @optional_timeit sim.timer "comp_bcs" begin
+        if sim.dist !== nothing
+            @optional_timeit sim.timer "mpi_halo" begin
+                _sync_pop_halos!(sim.dist, sim.backend, sim.use_ka_on_cpu, f_src, phi1_src, phi2_src, h_src, g_src)
+            end
+        end
         apply_compressible_population_bcs!(
             f_src, fields.rho, fields.u, fields.p, grid, lat, sim.bcs, cparams, vc, sim.backend;
             use_ka = sim.use_ka_on_cpu,
@@ -856,6 +1086,15 @@ function _step_compressible!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
     end
 
     @optional_timeit sim.timer "comp_macro_bcs" begin
+        if sim.dist !== nothing
+            @optional_timeit sim.timer "mpi_halo" begin
+                _sync_macro_halos!(
+                    sim.dist, sim.backend, sim.use_ka_on_cpu,
+                    fields.rho, fields.u, fields.p, fields.T, fields.E_tot, fields.B, fields.psi,
+                    Val(true), vmhd,
+                )
+            end
+        end
         apply_compressible_macro_bcs!(
             fields.rho, fields.u, fields.p, fields.T, fields.B, fields.psi,
             grid, sim.bcs, cparams, vc, sim.backend; use_ka = sim.use_ka_on_cpu,
@@ -869,6 +1108,7 @@ function _step_compressible!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
     end
 
     @optional_timeit sim.timer "comp_collide" begin
+        stab_bounds = sim.dist === nothing ? nothing : sim.dist.stabilize_bounds
         if cparams.c_hyper > zero(FT)
             if use_cpu_fast
                 compressible_collide_cpu!(
@@ -878,9 +1118,15 @@ function _step_compressible!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
                     grid, lat, lat_t, lat_m, cparams, sim.collision, sim.forcing, sim.les, vc,
                     solid_mask,
                 )
+                if sim.dist !== nothing
+                    @optional_timeit sim.timer "mpi_halo" begin
+                        _sync_stabilize_halos!(sim.dist, sim.backend, sim.use_ka_on_cpu, f_src, h_src, fields.shock_sensor)
+                    end
+                end
                 compressible_stabilize_cpu!(
                     f_dst, f_src, h_dst, h_src, fields.shock_sensor,
-                    grid, lat, cparams, solid_mask,
+                    grid, lat, cparams, solid_mask;
+                    ir_bounds_override = stab_bounds,
                 )
             else
                 compressible_collide_ka!(
@@ -890,9 +1136,15 @@ function _step_compressible!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
                     grid, lat, lat_t, lat_m, cparams, sim.collision, sim.forcing, sim.les, vc,
                     solid_mask,
                 )
+                if sim.dist !== nothing
+                    @optional_timeit sim.timer "mpi_halo" begin
+                        _sync_stabilize_halos!(sim.dist, sim.backend, sim.use_ka_on_cpu, f_src, h_src, fields.shock_sensor)
+                    end
+                end
                 compressible_stabilize_ka!(
                     sim.backend, f_dst, f_src, h_dst, h_src, fields.shock_sensor,
-                    grid, lat, cparams, solid_mask,
+                    grid, lat, cparams, solid_mask;
+                    ir_bounds_override = stab_bounds,
                 )
             end
         else
@@ -946,6 +1198,11 @@ function step!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, C, FT, HasM
     vc = Val(C)
 
     @optional_timeit sim.timer "bcs" begin
+        if sim.dist !== nothing
+            @optional_timeit sim.timer "mpi_halo" begin
+                _sync_pop_halos!(sim.dist, sim.backend, sim.use_ka_on_cpu, f_src, nothing, nothing, nothing, nothing)
+            end
+        end
         apply_population_bcs!(
             f_src, fields.rho, fields.u, grid, lat, sim.bcs, vc, sim.backend;
             use_ka = sim.use_ka_on_cpu,
@@ -973,6 +1230,19 @@ function step!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, C, FT, HasM
                 end
             end
             @optional_timeit sim.timer "hrr_grad_u" begin
+                if sim.dist !== nothing
+                    @optional_timeit sim.timer "mpi_halo" begin
+                        if obs !== nothing
+                            _sync_macro_halos!(
+                                sim.dist, sim.backend, sim.use_ka_on_cpu,
+                                fields.rho, fields.u, fields.p, fields.T, fields.E_tot, fields.B, fields.psi,
+                                Val(false), Val(false),
+                            )
+                        else
+                            _sync_vel_only_halos!(sim.dist, sim.backend, sim.use_ka_on_cpu, fields.u)
+                        end
+                    end
+                end
                 apply_velocity_bcs!(
                     fields.u, grid, sim.bcs, vc, sim.backend; use_ka = sim.use_ka_on_cpu
                 )
@@ -1044,6 +1314,11 @@ function step!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, C, FT, HasM
         g_src = HasMHD ? active_src(sim.state.g, sim.parity) : nothing
 
         @optional_timeit sim.timer "mhd_bcs" begin
+            if sim.dist !== nothing
+                @optional_timeit sim.timer "mpi_halo" begin
+                    _sync_pop_halos!(sim.dist, sim.backend, sim.use_ka_on_cpu, nothing, phi1_src, phi2_src, nothing, g_src)
+                end
+            end
             if C - D >= 1 && phi1_src !== nothing
                 apply_transverse_bcs!(
                     phi1_src, fields.rho, fields.u, fields.B, fields.B0, inv_mu0, grid, lat_t,
@@ -1097,6 +1372,19 @@ function step!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, C, FT, HasM
                 end
             end
             @optional_timeit sim.timer "hrr_grad_u" begin
+                if sim.dist !== nothing
+                    @optional_timeit sim.timer "mpi_halo" begin
+                        if obs !== nothing
+                            _sync_macro_halos!(
+                                sim.dist, sim.backend, sim.use_ka_on_cpu,
+                                fields.rho, fields.u, fields.p, fields.T, fields.E_tot, fields.B, fields.psi,
+                                Val(false), vmhd,
+                            )
+                        else
+                            _sync_vel_only_halos!(sim.dist, sim.backend, sim.use_ka_on_cpu, fields.u)
+                        end
+                    end
+                end
                 apply_velocity_bcs!(
                     fields.u, grid, sim.bcs, vc, sim.backend; use_ka = sim.use_ka_on_cpu
                 )

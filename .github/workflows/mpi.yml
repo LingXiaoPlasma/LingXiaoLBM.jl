@@ -1,0 +1,72 @@
+name: MPI Distributed CI
+
+on:
+  push:
+    branches:
+      - main
+    tags: ['*']
+    paths:
+      - 'src/**'
+      - 'ext/**'
+      - 'test/**'
+      - 'Project.toml'
+      - '.github/workflows/mpi.yml'
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'ext/**'
+      - 'test/**'
+      - 'Project.toml'
+      - '.github/workflows/mpi.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mpi-test:
+    name: Distributed MPI (${{ matrix.mpi }}) - Julia ${{ matrix.version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        version:
+          - '1'
+        mpi:
+          - 'openmpi'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install OpenMPI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y openmpi-bin libopenmpi-dev
+
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: ${{ matrix.version }}
+          arch: x64
+
+      - uses: julia-actions/cache@v2
+
+      - name: Configure MPI.jl with System OpenMPI
+        run: |
+          julia --project -e 'using Pkg; Pkg.instantiate(); Pkg.add(["MPIPreferences", "MPI"]); using MPIPreferences; MPIPreferences.use_system_binary()'
+          julia --project -e 'using MPI; MPI.versioninfo()'
+
+      - name: Run In-Process SimulatedMPIComm & Plimpton Tests (1 rank)
+        run: |
+          julia --project test/test_mpi_distributed.jl
+
+      - name: Run Multi-Process MPI Parity Tests (1 rank)
+        run: |
+          mpirun --oversubscribe -n 1 julia --project test/test_mpi_distributed.jl
+
+      - name: Run Multi-Process MPI Parity Tests (2 ranks)
+        run: |
+          mpirun --oversubscribe -n 2 julia --project test/test_mpi_distributed.jl
+
+      - name: Run Multi-Process MPI Parity Tests (4 ranks)
+        run: |
+          mpirun --oversubscribe -n 4 julia --project test/test_mpi_distributed.jl

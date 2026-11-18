@@ -20,6 +20,7 @@ using ..TimerUtils: @_cpu_batch, @_fma
 
 export AbstractDomainBC,
     PeriodicBoundary,
+    InternalRankBoundary,
     BounceBackBoundary,
     ThermalWallBoundary,
     FreeSlipBoundary,
@@ -48,6 +49,15 @@ abstract type AbstractDomainBC end
 Periodic boundary condition on a matching pair of opposite domain faces.
 """
 struct PeriodicBoundary <: AbstractDomainBC end
+
+"""
+    InternalRankBoundary()
+
+Marker boundary condition for an internal MPI subdomain interface (or a periodic face
+managed by `DistributedDomain.exchange_halos!`), skipping physical face BC writes so
+Plimpton-exchanged ghost halos are preserved intact.
+"""
+struct InternalRankBoundary <: AbstractDomainBC end
 
 """
     BounceBackBoundary(u_wall = zero)
@@ -580,7 +590,10 @@ function _materialize_face(
     return RegularizedInflowBoundary{typeof(prof_dev)}(prof_dev)
 end
 
-_materialize_face(bc::Union{PeriodicBoundary, FreeSlipBoundary}, ::UniformGrid, ::Int, ::Int, ::Val, ::Any) = bc
+_materialize_face(
+    bc::Union{PeriodicBoundary, FreeSlipBoundary, InternalRankBoundary},
+    ::UniformGrid, ::Int, ::Int, ::Val, ::Any,
+) = bc
 
 """
     materialize_bcs(bcs::DomainBoundaries{D}, grid::UniformGrid{D, FT}, vc::Val{C}, backend)
@@ -1157,6 +1170,12 @@ function _apply_face_pop_bc!(
     ) where {C}
     return nothing
 end
+@inline function _apply_face_pop_bc!(
+        ::InternalRankBoundary, pop_src, rho_arr, u_arr, grid, lat,
+        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
+    ) where {C}
+    return nothing
+end
 
 @kernel function _bb_face_1d_kernel!(
         pop_src, @Const(rho_arr), lat::VelocitySet{1, Q, FT}, u_wall::SVector{C, FT},
@@ -1685,6 +1704,7 @@ const NonPeriodicDomainBC = Union{
 function _apply_face_vel_bc!(::PeriodicBoundary, u, grid, axis, side, vc, backend, use_ka)
     return nothing
 end
+@inline _apply_face_vel_bc!(::InternalRankBoundary, u, grid, axis, side, vc, backend, use_ka) = nothing
 
 @kernel function _vel_face_1d_kernel!(u, vspec, k_g::Int, k_b::Int, k_2::Int, vc::Val{C}) where {C}
     idx = @index(Global, Linear)
@@ -1992,6 +2012,12 @@ end
 
 function _apply_face_phi_bc!(
         ::PeriodicBoundary, phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_t,
+        axis::Int, side::Int, a_comp::Int, vc, vmhd, vsplit, backend, use_ka::Bool
+    )
+    return nothing
+end
+@inline function _apply_face_phi_bc!(
+        ::InternalRankBoundary, phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_t,
         axis::Int, side::Int, a_comp::Int, vc, vmhd, vsplit, backend, use_ka::Bool
     )
     return nothing
@@ -2638,6 +2664,12 @@ function _apply_face_mag_bc!(
     )
     return nothing
 end
+@inline function _apply_face_mag_bc!(
+        ::InternalRankBoundary, g_src, grid, lat_m, axis::Int, side::Int, vc, backend, use_ka::Bool;
+        kwargs...,
+    )
+    return nothing
+end
 
 @kernel function _mag_face_1d_kernel!(
         g_src, lat_m::VelocitySet{1, Qm, FT}, refl::SVector{Qm, Int}, mspec, k_b::Int, inward_sign::Int, vc::Val{C}
@@ -3272,6 +3304,12 @@ function _apply_face_energy_bc!(
     )
     return nothing
 end
+@inline function _apply_face_energy_bc!(
+        ::InternalRankBoundary, h_src, rho_arr, u_arr, p_arr, B_arr, B0_arr,
+        grid, lat, cparams, axis::Int, side::Int, vc, backend, use_ka::Bool
+    )
+    return nothing
+end
 
 @kernel function _energy_face_1d_kernel!(
         h_src, @Const(rho_arr), @Const(u_arr), @Const(p_arr), @Const(B_arr), @Const(B0_arr),
@@ -3690,6 +3728,12 @@ function _apply_face_comp_macro_bc!(
     )
     return nothing
 end
+@inline function _apply_face_comp_macro_bc!(
+        ::InternalRankBoundary, rho_arr, u_arr, p_arr, T_arr, B_arr,
+        grid, cparams, axis, side, vc, backend, use_ka
+    )
+    return nothing
+end
 
 @kernel function _comp_macro_1d_kernel!(
         rho_arr, u_arr, p_arr, T_arr, B_arr, bc, cparams::CompressibleParams{1, C, FT},
@@ -3815,6 +3859,9 @@ end
 end
 
 function _apply_face_psi_bc!(::PeriodicBoundary, psi_arr, grid, axis::Int, side::Int, backend, use_ka::Bool)
+    return nothing
+end
+@inline function _apply_face_psi_bc!(::InternalRankBoundary, psi_arr, grid, axis::Int, side::Int, backend, use_ka::Bool)
     return nothing
 end
 
@@ -4118,6 +4165,13 @@ end
     if idx == 1
         _cell_compressible_bounce_back!(pop_src, rho_arr, p_arr, CartesianIndex(k_b), lat, bc, cparams, 1, inward_sign)
     end
+end
+
+@inline function _apply_face_comp_pop_bc!(
+        ::InternalRankBoundary, pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams,
+        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
+    ) where {C}
+    return nothing
 end
 
 function _apply_face_comp_pop_bc!(

@@ -1107,10 +1107,11 @@ function compressible_stabilize_cpu!(
         grid::UniformGrid{1, FT},
         lat::VelocitySet{1, Q, FT},
         cparams::CompressibleParams{1, C, FT},
-        solid_mask = nothing,
+        solid_mask = nothing;
+        ir_bounds_override::Union{Nothing, NTuple{1, Tuple{Int, Int}}} = nothing,
     ) where {Q, C, FT}
     xr = interior_range(grid, 1)
-    ir_b = ((first(xr), last(xr)),)
+    ir_b = ir_bounds_override === nothing ? ((first(xr), last(xr)),) : ir_bounds_override
     bufs = (f_dst, f_src, h_dst, h_src, sensor_arr, solid_mask)
     cfg = (ir_b, Val(Q), cparams)
     @_cpu_batch for ix in xr
@@ -1131,11 +1132,12 @@ function compressible_stabilize_cpu!(
         grid::UniformGrid{2, FT},
         lat::VelocitySet{2, Q, FT},
         cparams::CompressibleParams{2, C, FT},
-        solid_mask = nothing,
+        solid_mask = nothing;
+        ir_bounds_override::Union{Nothing, NTuple{2, Tuple{Int, Int}}} = nothing,
     ) where {Q, C, FT}
     xr = interior_range(grid, 1)
     yr = interior_range(grid, 2)
-    ir_b = ((first(xr), last(xr)), (first(yr), last(yr)))
+    ir_b = ir_bounds_override === nothing ? ((first(xr), last(xr)), (first(yr), last(yr))) : ir_bounds_override
     bufs = (f_dst, f_src, h_dst, h_src, sensor_arr, solid_mask)
     cfg = (ir_b, Val(Q), cparams)
     @_cpu_batch for iy in yr
@@ -1158,12 +1160,15 @@ function compressible_stabilize_cpu!(
         grid::UniformGrid{3, FT},
         lat::VelocitySet{3, Q, FT},
         cparams::CompressibleParams{3, C, FT},
-        solid_mask = nothing,
+        solid_mask = nothing;
+        ir_bounds_override::Union{Nothing, NTuple{3, Tuple{Int, Int}}} = nothing,
     ) where {Q, C, FT}
     xr = interior_range(grid, 1)
     yr = interior_range(grid, 2)
     zr = interior_range(grid, 3)
-    ir_b = ((first(xr), last(xr)), (first(yr), last(yr)), (first(zr), last(zr)))
+    ir_b = ir_bounds_override === nothing ?
+        ((first(xr), last(xr)), (first(yr), last(yr)), (first(zr), last(zr))) :
+        ir_bounds_override
     Ny = grid.N[2]
     nyz = Ny * grid.N[3]
     h = grid.halo
@@ -1401,9 +1406,12 @@ function compressible_stabilize_ka!(
         grid::UniformGrid{D, FT},
         lat::VelocitySet{D, Q, FT},
         cparams::CompressibleParams{D, C, FT},
-        solid_mask = nothing,
+        solid_mask = nothing;
+        ir_bounds_override::Union{Nothing, NTuple{D, Tuple{Int, Int}}} = nothing,
     ) where {D, Q, C, FT}
-    ir_b = ntuple(d -> (first(interior_range(grid, d)), last(interior_range(grid, d))), Val(D))
+    ir_b = ir_bounds_override === nothing ?
+        ntuple(d -> (first(interior_range(grid, d)), last(interior_range(grid, d))), Val(D)) :
+        ir_bounds_override
     k = _compressible_stabilize_kernel!(backend)
     k(f_dst, f_src, h_dst, h_src, sensor_arr, grid.halo, ir_b, Val(Q), cparams, solid_mask; ndrange = grid.N)
     synchronize(backend)

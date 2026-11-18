@@ -1,7 +1,7 @@
 module FieldSplitting
 
 using StaticArrays: SVector
-using ..Grids: UniformGrid, cell_coord
+using ..Grids: UniformGrid
 
 export AbstractBackgroundField,
     NoBackgroundField,
@@ -183,7 +183,7 @@ end
 Populate `B0_arr` across the full grid (including ghost halos) with analytical `evaluate_B0`.
 """
 function populate_B0!(
-        ::AbstractArray, ::UniformGrid, ::NoBackgroundField, ::Val
+        ::AbstractArray, ::UniformGrid, ::NoBackgroundField, ::Val; kwargs...
     )
     return nothing
 end
@@ -192,13 +192,20 @@ function populate_B0!(
         B0_arr::AbstractArray{FT},
         grid::UniformGrid{D, FT},
         bg::AbstractBackgroundField,
-        vc::Val{C},
+        vc::Val{C};
+        global_origin::NTuple{D, FT} = grid.origin,
+        index_offset::NTuple{D, Int} = ntuple(_ -> 0, Val(D)),
     ) where {D, C, FT}
     is_host = B0_arr isa Array
     b0_host = is_host ? B0_arr : zeros(FT, size(B0_arr)...)
     h = grid.halo
     for I in CartesianIndices(grid.N_tot)
-        x = SVector{D, FT}(ntuple(d -> cell_coord(grid, d, I[d] - h), Val(D)))
+        x = SVector{D, FT}(
+            ntuple(
+                d -> global_origin[d] + (FT(index_offset[d] + I[d] - h) - FT(0.5)) * grid.dx,
+                Val(D),
+            ),
+        )
         _write_b0_cell!(b0_host, I, evaluate_B0(bg, x, vc))
     end
     if !is_host

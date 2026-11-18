@@ -123,6 +123,49 @@ include("core/Workspace.jl")
 using .Workspace: StepWorkspace, create_step_workspace
 export StepWorkspace, create_step_workspace
 
+include("parallel/DistributedDomain.jl")
+using .DistributedDomain:
+    CartesianPartition,
+    GhostExchange,
+    SimulatedCluster,
+    SimulatedMPIComm,
+    SimulatedMPIRequest,
+    compute_process_dims,
+    create_ghost_exchange,
+    make_simulated_comms,
+    run_simulated_ranks,
+    comm_rank,
+    comm_size,
+    mpi_barrier,
+    global_reduce,
+    pack_halo_axis!,
+    unpack_halo_axis!,
+    exchange_halos!,
+    exchange_bool_halos!,
+    mpi_exchange_axis_begin!,
+    mpi_exchange_axis_end!,
+    mpi_waitall!
+export CartesianPartition,
+    GhostExchange,
+    SimulatedCluster,
+    SimulatedMPIComm,
+    SimulatedMPIRequest,
+    compute_process_dims,
+    create_ghost_exchange,
+    make_simulated_comms,
+    run_simulated_ranks,
+    comm_rank,
+    comm_size,
+    mpi_barrier,
+    global_reduce,
+    pack_halo_axis!,
+    unpack_halo_axis!,
+    exchange_halos!,
+    exchange_bool_halos!,
+    mpi_exchange_axis_begin!,
+    mpi_exchange_axis_end!,
+    mpi_waitall!
+
 include("numerics/Forcing.jl")
 using .Forcing:
     AbstractForcing,
@@ -257,6 +300,7 @@ include("physics/Boundaries.jl")
 using .Boundaries:
     AbstractDomainBC,
     PeriodicBoundary,
+    InternalRankBoundary,
     BounceBackBoundary,
     ThermalWallBoundary,
     FreeSlipBoundary,
@@ -278,6 +322,7 @@ using .Boundaries:
     apply_compressible_macro_bcs!
 export AbstractDomainBC,
     PeriodicBoundary,
+    InternalRankBoundary,
     BounceBackBoundary,
     ThermalWallBoundary,
     FreeSlipBoundary,
@@ -374,6 +419,7 @@ include("kernels/KernelsCompressible.jl")
 
 include("simulation/Simulation.jl")
 using .SimulationModule:
+    DistributedSimContext,
     Simulation,
     init_fields!,
     step!,
@@ -381,7 +427,8 @@ using .SimulationModule:
     total_magnetic_field,
     reset_timer!,
     print_timer
-export Simulation,
+export DistributedSimContext,
+    Simulation,
     init_fields!,
     step!,
     run_simulation!,

@@ -1,7 +1,9 @@
 module Diagnostics
 
 using StaticArrays: SVector
+using ..Boundaries: PeriodicBoundary
 using ..Bouzidi: compute_obstacle_force, compute_obstacle_torque
+using ..DistributedDomain: exchange_halos!, global_reduce
 using ..Grids: cell_coord, interior_ranges
 using ..SimulationModule: Simulation
 
@@ -53,15 +55,35 @@ end
 
 Integrate total fluid mass `∫ ρ dV` over all interior fluid cells (`!solid_mask`).
 """
+function _wrap_periodic_host_b!(B::Array{FT}, bcs, grid) where {FT}
+    D = length(grid.N)
+    h = grid.halo
+    for d in 1:D
+        if bcs.faces[2 * d - 1] isa PeriodicBoundary
+            N_d = grid.N[d]
+            pre = ntuple(_ -> Colon(), d - 1)
+            post = ntuple(_ -> Colon(), D - d)
+            for k in 1:h
+                @views B[pre..., h + 1 - k, post..., :] .= B[pre..., h + N_d + 1 - k, post..., :]
+                @views B[pre..., h + N_d + k, post..., :] .= B[pre..., h + k, post..., :]
+            end
+        end
+    end
+    return B
+end
+
 function compute_total_mass(sim::Simulation{D, C, FT}) where {D, C, FT}
     rho = _as_host(sim.state.fields.rho)
     mask = _solid_host(sim)
-    acc = zero(FT)
+    acc = 0.0
     for I in CartesianIndices(interior_ranges(sim.grid))
         _is_solid_cell(mask, I) && continue
-        acc += _read_s(rho, I)
+        acc += Float64(_read_s(rho, I))
     end
-    return acc * (sim.grid.dx^D)
+    if sim.dist !== nothing
+        acc = global_reduce(acc, +, sim.dist.comm)
+    end
+    return FT(acc * (Float64(sim.grid.dx)^D))
 end
 
 """
@@ -73,14 +95,17 @@ function compute_total_momentum(sim::Simulation{D, C, FT}) where {D, C, FT}
     rho = _as_host(sim.state.fields.rho)
     u = _as_host(sim.state.fields.u)
     mask = _solid_host(sim)
-    acc = zero(SVector{C, FT})
+    acc = zero(SVector{C, Float64})
     for I in CartesianIndices(interior_ranges(sim.grid))
         _is_solid_cell(mask, I) && continue
-        r = _read_s(rho, I)
-        uv = SVector{C, FT}(ntuple(a -> _read_vc(u, I, a), Val(C)))
+        r = Float64(_read_s(rho, I))
+        uv = SVector{C, Float64}(ntuple(a -> Float64(_read_vc(u, I, a)), Val(C)))
         acc += r * uv
     end
-    return acc * (sim.grid.dx^D)
+    if sim.dist !== nothing
+        acc = global_reduce(acc, +, sim.dist.comm)
+    end
+    return SVector{C, FT}(acc * (Float64(sim.grid.dx)^D))
 end
 
 """
@@ -92,18 +117,21 @@ function compute_kinetic_energy(sim::Simulation{D, C, FT}) where {D, C, FT}
     rho = _as_host(sim.state.fields.rho)
     u = _as_host(sim.state.fields.u)
     mask = _solid_host(sim)
-    acc = zero(FT)
+    acc = 0.0
     for I in CartesianIndices(interior_ranges(sim.grid))
         _is_solid_cell(mask, I) && continue
-        r = _read_s(rho, I)
-        usq = zero(FT)
+        r = Float64(_read_s(rho, I))
+        usq = 0.0
         for a in 1:C
-            ua = _read_vc(u, I, a)
+            ua = Float64(_read_vc(u, I, a))
             usq += ua * ua
         end
-        acc += FT(0.5) * r * usq
+        acc += 0.5 * r * usq
     end
-    return acc * (sim.grid.dx^D)
+    if sim.dist !== nothing
+        acc = global_reduce(acc, +, sim.dist.comm)
+    end
+    return FT(acc * (Float64(sim.grid.dx)^D))
 end
 
 """
@@ -119,20 +147,23 @@ function compute_magnetic_energy(
     B = _as_host(sim.state.fields.B)
     B0 = (SplitB0 && total_field) ? _as_host(sim.state.fields.B0) : nothing
     mask = _solid_host(sim)
-    acc = zero(FT)
+    acc = 0.0
     for I in CartesianIndices(interior_ranges(sim.grid))
         _is_solid_cell(mask, I) && continue
-        bsq = zero(FT)
+        bsq = 0.0
         for a in 1:C
-            ba = _read_vc(B, I, a)
+            ba = Float64(_read_vc(B, I, a))
             if B0 !== nothing
-                ba += _read_vc(B0, I, a)
+                ba += Float64(_read_vc(B0, I, a))
             end
             bsq += ba * ba
         end
-        acc += FT(0.5) * sim.inv_mu0 * bsq
+        acc += 0.5 * Float64(sim.inv_mu0) * bsq
     end
-    return acc * (sim.grid.dx^D)
+    if sim.dist !== nothing
+        acc = global_reduce(acc, +, sim.dist.comm)
+    end
+    return FT(acc * (Float64(sim.grid.dx)^D))
 end
 
 """
@@ -146,13 +177,16 @@ function compute_internal_energy(sim::Simulation{D, C, FT}) where {D, C, FT}
     cparams === nothing && return zero(FT)
     p = _as_host(sim.state.fields.p)
     mask = _solid_host(sim)
-    inv_gm1 = one(FT) / (cparams.gamma - one(FT))
-    acc = zero(FT)
+    inv_gm1 = 1.0 / Float64(cparams.gamma - one(FT))
+    acc = 0.0
     for I in CartesianIndices(interior_ranges(sim.grid))
         _is_solid_cell(mask, I) && continue
-        acc += _read_s(p, I) * inv_gm1
+        acc += Float64(_read_s(p, I)) * inv_gm1
     end
-    return acc * (sim.grid.dx^D)
+    if sim.dist !== nothing
+        acc = global_reduce(acc, +, sim.dist.comm)
+    end
+    return FT(acc * (Float64(sim.grid.dx)^D))
 end
 
 """
@@ -167,12 +201,15 @@ function compute_total_energy(sim::Simulation{D, C, FT}) where {D, C, FT}
     end
     Etot = _as_host(sim.state.fields.E_tot)
     mask = _solid_host(sim)
-    acc = zero(FT)
+    acc = 0.0
     for I in CartesianIndices(interior_ranges(sim.grid))
         _is_solid_cell(mask, I) && continue
-        acc += _read_s(Etot, I)
+        acc += Float64(_read_s(Etot, I))
     end
-    return acc * (sim.grid.dx^D)
+    if sim.dist !== nothing
+        acc = global_reduce(acc, +, sim.dist.comm)
+    end
+    return FT(acc * (Float64(sim.grid.dx)^D))
 end
 
 """
@@ -189,24 +226,37 @@ function compute_divergence_B(
         z = zero(FT)
         return (l2 = z, linf = z, rel_l2 = z)
     end
-    B = _as_host(sim.state.fields.B)
+    if sim.comp_params === nothing
+        if sim.dist !== nothing
+            exchange_halos!(
+                sim.state.fields.B, sim.dist.exchange, sim.dist.partition, sim.dist.comm, sim.backend;
+                use_ka = sim.use_ka_on_cpu,
+            )
+            B = _as_host(sim.state.fields.B)
+        else
+            B = copy(_as_host(sim.state.fields.B))
+            _wrap_periodic_host_b!(B, sim.bcs, sim.grid)
+        end
+    else
+        B = _as_host(sim.state.fields.B)
+    end
     B0 = (SplitB0 && total_field) ? _as_host(sim.state.fields.B0) : nothing
     mask = _solid_host(sim)
-    inv_2dx = FT(0.5) / sim.grid.dx
+    inv_2dx = 0.5 / Float64(sim.grid.dx)
 
-    sum_div2 = zero(FT)
-    max_div = zero(FT)
+    sum_div2 = 0.0
+    max_div = 0.0
     n_div = 0
-    sum_b2 = zero(FT)
+    sum_b2 = 0.0
     n_b = 0
 
     for I in CartesianIndices(interior_ranges(sim.grid))
         _is_solid_cell(mask, I) && continue
         n_b += 1
         for a in 1:C
-            ba = _read_vc(B, I, a)
+            ba = Float64(_read_vc(B, I, a))
             if B0 !== nothing
-                ba += _read_vc(B0, I, a)
+                ba += Float64(_read_vc(B0, I, a))
             end
             sum_b2 += ba * ba
         end
@@ -220,15 +270,15 @@ function compute_divergence_B(
         end
         all_fluid_nbrs || continue
 
-        div_b = zero(FT)
+        div_b = 0.0
         for d in 1:D
             Ip = _shift(I, d, 1)
             Im = _shift(I, d, -1)
-            bp = _read_vc(B, Ip, d)
-            bm = _read_vc(B, Im, d)
+            bp = Float64(_read_vc(B, Ip, d))
+            bm = Float64(_read_vc(B, Im, d))
             if B0 !== nothing
-                bp += _read_vc(B0, Ip, d)
-                bm += _read_vc(B0, Im, d)
+                bp += Float64(_read_vc(B0, Ip, d))
+                bm += Float64(_read_vc(B0, Im, d))
             end
             div_b += (bp - bm) * inv_2dx
         end
@@ -238,9 +288,18 @@ function compute_divergence_B(
         n_div += 1
     end
 
+    if sim.dist !== nothing
+        comm = sim.dist.comm
+        sum_div2 = global_reduce(sum_div2, +, comm)
+        n_div = global_reduce(n_div, +, comm)
+        max_div = global_reduce(max_div, max, comm)
+        sum_b2 = global_reduce(sum_b2, +, comm)
+        n_b = global_reduce(n_b, +, comm)
+    end
+
     l2 = sqrt(sum_div2 / max(n_div, 1))
     b_rms = sqrt(sum_b2 / max(n_b, 1))
-    return (l2 = l2, linf = max_div, rel_l2 = l2 / max(b_rms, eps(FT)))
+    return (l2 = FT(l2), linf = FT(max_div), rel_l2 = FT(l2 / max(b_rms, Float64(eps(FT)))))
 end
 
 @inline function _b_tot_comp(

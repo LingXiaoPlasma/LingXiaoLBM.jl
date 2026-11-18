@@ -1,0 +1,73 @@
+module LBMMPIExt
+
+using MPI: MPI
+using StaticArrays: SVector
+using LBM.DistributedDomain: CartesianPartition, GhostExchange
+import LBM.DistributedDomain:
+    comm_rank,
+    comm_size,
+    global_reduce,
+    mpi_barrier,
+    mpi_exchange_axis_begin!,
+    mpi_exchange_axis_end!,
+    mpi_waitall!
+
+comm_rank(comm::MPI.Comm) = Int(MPI.Comm_rank(comm))
+comm_size(comm::MPI.Comm) = Int(MPI.Comm_size(comm))
+mpi_barrier(comm::MPI.Comm) = (MPI.Barrier(comm); nothing)
+
+global_reduce(value::Real, op, comm::MPI.Comm) = MPI.Allreduce(value, op, comm)
+
+function global_reduce(value::SVector{C, FT}, op, comm::MPI.Comm) where {C, FT <: Real}
+    buf = Vector{FT}(undef, C)
+    @inbounds for c in 1:C
+        buf[c] = value[c]
+    end
+    MPI.Allreduce!(buf, op, comm)
+    return SVector{C, FT}(ntuple(c -> @inbounds(buf[c]), Val(C)))
+end
+
+function mpi_exchange_axis_begin!(
+        ex::GhostExchange{D, FT},
+        d::Int,
+        n_elem::Int,
+        partition::CartesianPartition{D},
+        comm::MPI.Comm;
+        tag_base::Int = 400,
+    ) where {D, FT}
+    requests = MPI.Request[]
+    lo_peer = partition.neighbors[2 * d - 1]
+    hi_peer = partition.neighbors[2 * d]
+    f_lo = 2 * d - 1
+    f_hi = 2 * d
+    dt = MPI.Datatype(FT)
+    n_c = Cint(n_elem)
+
+    if lo_peer >= 0
+        rbuf = MPI.Buffer(ex.recv_lo[d], n_c, dt)
+        sbuf = MPI.Buffer(ex.send_lo[d], n_c, dt)
+        push!(requests, MPI.Irecv!(rbuf, lo_peer, tag_base + f_hi, comm))
+        push!(requests, MPI.Isend(sbuf, lo_peer, tag_base + f_lo, comm))
+    end
+    if hi_peer >= 0
+        rbuf = MPI.Buffer(ex.recv_hi[d], n_c, dt)
+        sbuf = MPI.Buffer(ex.send_hi[d], n_c, dt)
+        push!(requests, MPI.Irecv!(rbuf, hi_peer, tag_base + f_lo, comm))
+        push!(requests, MPI.Isend(sbuf, hi_peer, tag_base + f_hi, comm))
+    end
+    return requests
+end
+
+function mpi_waitall!(requests::Vector{MPI.Request})
+    isempty(requests) || MPI.Waitall(requests)
+    return nothing
+end
+
+function mpi_exchange_axis_end!(
+        ::GhostExchange, ::Int, ::Int, ::MPI.Comm, requests::Vector{MPI.Request}
+    )
+    mpi_waitall!(requests)
+    return nothing
+end
+
+end # module LBMMPIExt

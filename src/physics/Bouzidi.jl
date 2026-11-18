@@ -4,10 +4,11 @@ using Adapt: Adapt
 using KernelAbstractions: KernelAbstractions, @Const, @index, @kernel, synchronize
 using StaticArrays: SVector
 using ..CompressibleConfig: CompressibleParams
+using ..DistributedDomain: exchange_halos!, global_reduce
 using ..Distributions: StateBundle
 using ..Equilibrium: compute_energy_flux_and_tensor, equilibrium_energy
 using ..FieldSplitting: AbstractBackgroundField, evaluate_B0, has_field_splitting
-using ..Grids: UniformGrid, cell_coord, interior_ranges
+using ..Grids: UniformGrid, interior_ranges
 using ..Lattices: VelocitySet
 using ..Obstacles:
     AbstractObstacle,
@@ -254,17 +255,31 @@ function _bisect_cut_fraction(
     return clamp(FT(0.5) * (a + b), FT(1.0e-9), one(FT))
 end
 
-@inline function _cell_phys_coord(grid::UniformGrid{D, FT}, I::CartesianIndex{D}) where {D, FT}
+@inline function _cell_phys_coord(
+        grid::UniformGrid{D, FT},
+        I::CartesianIndex{D},
+        global_origin::NTuple{D, FT} = grid.origin,
+        index_offset::NTuple{D, Int} = ntuple(_ -> 0, Val(D)),
+    ) where {D, FT}
     h = grid.halo
-    return SVector{D, FT}(ntuple(d -> cell_coord(grid, d, I[d] - h), Val(D)))
+    return SVector{D, FT}(
+        ntuple(
+            d -> global_origin[d] + (FT(index_offset[d] + I[d] - h) - FT(0.5)) * grid.dx,
+            Val(D),
+        ),
+    )
 end
 
 @inline function _wrap_or_check_coord(
-        coord::Int, N_d::Int, h::Int, is_periodic::Bool
+        coord::Int, N_d::Int, h::Int, is_periodic::Bool, rf_lo::Bool = false, rf_hi::Bool = false
     )
     if coord >= h + 1 && coord <= h + N_d
         return (true, coord)
-    elseif is_periodic
+    elseif rf_lo && coord >= 1 && coord <= h
+        return (true, coord)
+    elseif rf_hi && coord >= h + N_d + 1 && coord <= 2 * h + N_d
+        return (true, coord)
+    elseif is_periodic && !rf_lo && !rf_hi
         return (true, h + mod1(coord - h, N_d))
     else
         return (false, 0)
@@ -277,11 +292,19 @@ end
         mult::Int,
         grid::UniformGrid{D},
         periodic_axes::NTuple{D, Bool},
+        rank_faces::NTuple{6, Bool} = ntuple(_ -> false, Val(6)),
     ) where {D}
     h = grid.halo
     ok_all = true
     coords = ntuple(Val(D)) do d
-        ok, c = _wrap_or_check_coord(I[d] + mult * step_vec[d], grid.N[d], h, periodic_axes[d])
+        ok, c = _wrap_or_check_coord(
+            I[d] + mult * step_vec[d],
+            grid.N[d],
+            h,
+            periodic_axes[d],
+            rank_faces[2 * d - 1],
+            rank_faces[2 * d],
+        )
         ok_all = ok_all & ok
         c
     end
@@ -390,6 +413,9 @@ function build_boundary_links(
         field_splitting::AbstractBackgroundField,
         backend;
         periodic_axes::NTuple{D, Bool} = ntuple(_ -> false, Val(D)),
+        rank_faces::NTuple{6, Bool} = ntuple(_ -> false, Val(6)),
+        global_origin::NTuple{D, FT} = grid.origin,
+        index_offset::NTuple{D, Int} = ntuple(_ -> 0, Val(D)),
     ) where {D, Q, C, FT}
     lin_idx = LinearIndices(grid.N_tot)
     n_spatial = length(lin_idx)
@@ -413,7 +439,7 @@ function build_boundary_links(
 
     for I_f in CartesianIndices(interior_ranges(grid))
         @inbounds solid_mask_host[I_f] && continue
-        xf = _cell_phys_coord(grid, I_f)
+        xf = _cell_phys_coord(grid, I_f, global_origin, index_offset)
         sf = lin_idx[I_f]
 
         for i in 1:Q
@@ -423,7 +449,7 @@ function build_boundary_links(
             ok_s || continue
             @inbounds solid_mask_host[I_s] || continue
 
-            xs = _cell_phys_coord(grid, I_s)
+            xs = _cell_phys_coord(grid, I_s, global_origin, index_offset)
             ss = lin_idx[I_s]
 
             obs_id, _ = _closest_obs_member(obs_tup, xs)
@@ -450,9 +476,9 @@ function build_boundary_links(
             th_code = th_sym === :isothermal ? THERMAL_ISOTHERMAL : THERMAL_ADIABATIC
             mg_code, B_w = _eval_link_wall_B(obs, xw, field_splitting, vc)
 
-            ok1, I_up1 = _shifted_fluid_ci(I_f, -c_vec, 1, grid, periodic_axes)
+            ok1, I_up1 = _shifted_fluid_ci(I_f, -c_vec, 1, grid, periodic_axes, rank_faces)
             valid1 = ok1 && @inbounds(!solid_mask_host[I_up1])
-            ok2, I_up2 = valid1 ? _shifted_fluid_ci(I_f, -c_vec, 2, grid, periodic_axes) : (false, I_f)
+            ok2, I_up2 = valid1 ? _shifted_fluid_ci(I_f, -c_vec, 2, grid, periodic_axes, rank_faces) : (false, I_f)
             valid2 = valid1 && ok2 && @inbounds(!solid_mask_host[I_up2])
 
             up_code = valid2 ? 2 : (valid1 ? 1 : 0)
@@ -528,26 +554,87 @@ function _build_solid_boundary_map(
         field_splitting::AbstractBackgroundField,
         backend;
         periodic_axes::NTuple{D, Bool} = ntuple(_ -> false, Val(D)),
+        rank_faces::NTuple{6, Bool} = ntuple(_ -> false, Val(6)),
+        global_N::NTuple{D, Int} = grid.N,
+        global_origin::NTuple{D, FT} = grid.origin,
+        index_offset::NTuple{D, Int} = ntuple(_ -> 0, Val(D)),
     ) where {D, Q, C, FT}
     lin_idx = LinearIndices(grid.N_tot)
     n_spatial = length(lin_idx)
 
     # Track unique solid cells adjacent to at least one interior fluid cell via shortest lattice link
-    best_fluid_for_solid = Dict{Int, Tuple{CartesianIndex{D}, CartesianIndex{D}, Int, FT}}()
-    for I_f in CartesianIndices(interior_ranges(grid))
-        @inbounds solid_mask_host[I_f] && continue
-        xf = _cell_phys_coord(grid, I_f)
-        for i in 1:Q
-            c_vec = SVector{D, Int}(ntuple(d -> @inbounds(lat.c[d, i]), Val(D)))
-            c_sq = sum(abs2, c_vec)
-            c_sq == 0 && continue
-            ok_s, I_s = _shifted_solid_ci(I_f, c_vec, grid, periodic_axes)
-            ok_s || continue
-            @inbounds solid_mask_host[I_s] || continue
-            ss = lin_idx[I_s]
-            dist_metric = FT(c_sq)
-            if !haskey(best_fluid_for_solid, ss) || dist_metric < best_fluid_for_solid[ss][4]
-                best_fluid_for_solid[ss] = (I_s, I_f, i, dist_metric)
+    best_fluid_for_solid = Dict{Int, Tuple{CartesianIndex{D}, CartesianIndex{D}, Int, Tuple{Int, Int, Int}}}()
+    if !any(rank_faces)
+        for I_f in CartesianIndices(interior_ranges(grid))
+            @inbounds solid_mask_host[I_f] && continue
+            flin = lin_idx[I_f]
+            for i in 1:Q
+                c_vec = SVector{D, Int}(ntuple(d -> @inbounds(lat.c[d, i]), Val(D)))
+                c_sq = sum(abs2, c_vec)
+                c_sq == 0 && continue
+                ok_s, I_s = _shifted_solid_ci(I_f, c_vec, grid, periodic_axes)
+                ok_s || continue
+                @inbounds solid_mask_host[I_s] || continue
+                ss = lin_idx[I_s]
+                score = (c_sq, flin, i)
+                if !haskey(best_fluid_for_solid, ss) || score < best_fluid_for_solid[ss][4]
+                    best_fluid_for_solid[ss] = (I_s, I_f, i, score)
+                end
+            end
+        end
+    else
+        h = grid.halo
+        g_lin_idx = LinearIndices(global_N)
+        s_ranges = ntuple(Val(D)) do d
+            rf_lo = rank_faces[2 * d - 1]
+            rf_hi = rank_faces[2 * d]
+            self_per = periodic_axes[d] && !rf_lo && !rf_hi
+            lo = (rf_lo || self_per) ? h : (h + 1)
+            hi = (rf_hi || self_per) ? (h + grid.N[d] + 1) : (h + grid.N[d])
+            lo:hi
+        end
+        f_cand_ranges = ntuple(Val(D)) do d
+            rf_lo = rank_faces[2 * d - 1]
+            rf_hi = rank_faces[2 * d]
+            lo = rf_lo ? max(1, h - 1) : (h + 1)
+            hi = rf_hi ? min(grid.N_tot[d], h + grid.N[d] + 2) : (h + grid.N[d])
+            lo:hi
+        end
+        for I_f in CartesianIndices(f_cand_ranges)
+            @inbounds solid_mask_host[I_f] && continue
+            valid_f = true
+            kg = ntuple(Val(D)) do d
+                raw = index_offset[d] + I_f[d] - h
+                if !periodic_axes[d] && (raw < 1 || raw > global_N[d])
+                    valid_f = false
+                    1
+                elseif periodic_axes[d]
+                    mod1(raw, global_N[d])
+                else
+                    raw
+                end
+            end
+            valid_f || continue
+            flin = g_lin_idx[CartesianIndex{D}(kg)]
+            for i in 1:Q
+                c_vec = SVector{D, Int}(ntuple(d -> @inbounds(lat.c[d, i]), Val(D)))
+                c_sq = sum(abs2, c_vec)
+                c_sq == 0 && continue
+                I_s = I_f + CartesianIndex{D}(Tuple(c_vec))
+                in_s = true
+                @inbounds for d in 1:D
+                    if I_s[d] < first(s_ranges[d]) || I_s[d] > last(s_ranges[d])
+                        in_s = false
+                        break
+                    end
+                end
+                in_s || continue
+                @inbounds solid_mask_host[I_s] || continue
+                ss = lin_idx[I_s]
+                score = (c_sq, flin, i)
+                if !haskey(best_fluid_for_solid, ss) || score < best_fluid_for_solid[ss][4]
+                    best_fluid_for_solid[ss] = (I_s, I_f, i, score)
+                end
             end
         end
     end
@@ -564,8 +651,8 @@ function _build_solid_boundary_map(
 
     for (idx, ss) in enumerate(solid_cells)
         I_s, I_f, _i, _dm = best_fluid_for_solid[ss]
-        xf = _cell_phys_coord(grid, I_f)
-        xs = _cell_phys_coord(grid, I_s)
+        xf = _cell_phys_coord(grid, I_f, global_origin, index_offset)
+        xs = _cell_phys_coord(grid, I_s, global_origin, index_offset)
         obs_id, _ = _closest_obs_member(obs_tup, xs)
         obs = obs_tup[obs_id]
         q_val = _bisect_cut_fraction(obs, xf, xs)
@@ -605,7 +692,7 @@ end
 
 """
     build_obstacle_bundle(obstacles, grid, lat, lat_t, lat_m, vc, mhd, field_splitting,
-                          periodic_axes, backend; mode=:bouzidi_linear) -> Union{Nothing, ObstacleBundle}
+                          periodic_axes, backend; mode=:bouzidi_linear, ...) -> Union{Nothing, ObstacleBundle}
 
 Construct the complete `ObstacleBundle` for `Simulation` (`nothing` when `obstacles` is empty).
 """
@@ -621,6 +708,11 @@ function build_obstacle_bundle(
         periodic_axes::NTuple{D, Bool},
         backend;
         mode::Symbol = :bouzidi_linear,
+        rank_faces::NTuple{6, Bool} = ntuple(_ -> false, Val(6)),
+        global_N::NTuple{D, Int} = grid.N,
+        global_origin::NTuple{D, FT} = grid.origin,
+        index_offset::NTuple{D, Int} = ntuple(_ -> 0, Val(D)),
+        mask_sync_fn = nothing,
     ) where {D, Q, Qt, Qm, C, FT}
     obs_tup = _normalize_obstacles(obstacles)
     isempty(obs_tup) && return nothing
@@ -628,23 +720,27 @@ function build_obstacle_bundle(
 
     solid_mask_host = zeros(Bool, grid.N_tot...)
     for I in CartesianIndices(grid.N_tot)
-        x = _cell_phys_coord(grid, I)
+        x = _cell_phys_coord(grid, I, global_origin, index_offset)
         _, d_min = _closest_obs_member(obs_tup, x)
         @inbounds solid_mask_host[I] = d_min <= zero(FT)
     end
 
-    # Synchronize ghost layers along periodic axes so periodic seam overlaps remain consistent
-    h = grid.halo
-    for d in 1:D
-        if periodic_axes[d]
-            N_d = grid.N[d]
-            pre_colons = ntuple(_ -> Colon(), d - 1)
-            post_colons = ntuple(_ -> Colon(), D - d)
-            for k in 1:h
-                @views solid_mask_host[pre_colons..., h + 1 - k, post_colons...] .=
-                    solid_mask_host[pre_colons..., h + N_d + 1 - k, post_colons...]
-                @views solid_mask_host[pre_colons..., h + N_d + k, post_colons...] .=
-                    solid_mask_host[pre_colons..., h + k, post_colons...]
+    # Synchronize ghost layers along periodic axes (or across MPI ranks)
+    if mask_sync_fn !== nothing
+        mask_sync_fn(solid_mask_host)
+    else
+        h = grid.halo
+        for d in 1:D
+            if periodic_axes[d] && !rank_faces[2 * d - 1] && !rank_faces[2 * d]
+                N_d = grid.N[d]
+                pre_colons = ntuple(_ -> Colon(), d - 1)
+                post_colons = ntuple(_ -> Colon(), D - d)
+                for k in 1:h
+                    @views solid_mask_host[pre_colons..., h + 1 - k, post_colons...] .=
+                        solid_mask_host[pre_colons..., h + N_d + 1 - k, post_colons...]
+                    @views solid_mask_host[pre_colons..., h + N_d + k, post_colons...] .=
+                        solid_mask_host[pre_colons..., h + k, post_colons...]
+                end
             end
         end
     end
@@ -652,11 +748,17 @@ function build_obstacle_bundle(
     links_f = build_boundary_links(
         obs_tup, solid_mask_host, grid, lat, vc, field_splitting, backend;
         periodic_axes = periodic_axes,
+        rank_faces = rank_faces,
+        global_origin = global_origin,
+        index_offset = index_offset,
     )
     links_t = if C > D
         build_boundary_links(
             obs_tup, solid_mask_host, grid, lat_t, vc, field_splitting, backend;
             periodic_axes = periodic_axes,
+            rank_faces = rank_faces,
+            global_origin = global_origin,
+            index_offset = index_offset,
         )
     else
         nothing
@@ -665,6 +767,9 @@ function build_obstacle_bundle(
         build_boundary_links(
             obs_tup, solid_mask_host, grid, lat_m, vc, field_splitting, backend;
             periodic_axes = periodic_axes,
+            rank_faces = rank_faces,
+            global_origin = global_origin,
+            index_offset = index_offset,
         )
     else
         nothing
@@ -672,6 +777,10 @@ function build_obstacle_bundle(
     solid_bmap = _build_solid_boundary_map(
         obs_tup, solid_mask_host, grid, lat, vc, field_splitting, backend;
         periodic_axes = periodic_axes,
+        rank_faces = rank_faces,
+        global_N = global_N,
+        global_origin = global_origin,
+        index_offset = index_offset,
     )
     solid_mask = _alloc_device_arr(backend, solid_mask_host)
 
@@ -1507,6 +1616,25 @@ end
 
 @inline _zero_force_from_state(::StateBundle{D, C, FT}) where {D, C, FT} = zero(SVector{C, FT})
 
+function _sync_force_halos!(sim)
+    dist = sim.dist
+    dist === nothing && return nothing
+    f_src = sim.parity ? sim.state.f.b : sim.state.f.a
+    exchange_halos!(
+        f_src, dist.exchange, dist.partition, dist.comm, sim.backend; use_ka = sim.use_ka_on_cpu,
+    )
+    phi = sim.state.phi
+    if phi !== nothing
+        for p in phi
+            p_src = sim.parity ? p.b : p.a
+            exchange_halos!(
+                p_src, dist.exchange, dist.partition, dist.comm, sim.backend; use_ka = sim.use_ka_on_cpu,
+            )
+        end
+    end
+    return nothing
+end
+
 function _compute_obstacle_force_bundle(
         sim,
         obs::ObstacleBundle{D, C, FT},
@@ -1514,6 +1642,7 @@ function _compute_obstacle_force_bundle(
         include_maxwell::Bool,
         scale::Symbol,
     ) where {D, C, FT}
+    _sync_force_halos!(sim)
     f_h, phi_tup, rho_h, B_h, B0_h = _extract_active_host_arrays(sim)
     links = obs.links_f
     lat = sim.lattice
@@ -1564,6 +1693,9 @@ function _compute_obstacle_force_bundle(
         end
     end
 
+    if sim.dist !== nothing
+        F_tot = SVector{C, FT}(global_reduce(SVector{C, Float64}(F_tot), +, sim.dist.comm))
+    end
     return F_tot * _force_scale_factor(sim, scale, Val(D), FT)
 end
 
@@ -1638,7 +1770,8 @@ function _compute_obstacle_torque_bundle(
         scale::Symbol,
     ) where {D, C, FT}
     D >= 2 || throw(ArgumentError("Torque is undefined for 1D geometry"))
-    bnds = sim.grid.bounds
+    _sync_force_halos!(sim)
+    bnds = sim.dist === nothing ? sim.grid.bounds : sim.dist.partition.global_bounds
     fallback = SVector{D, FT}(ntuple(d -> FT(0.5) * (bnds[d][1] + bnds[d][2]), Val(D)))
     c_vec = if center !== nothing
         SVector{D, FT}(ntuple(d -> FT(center[d]), Val(D)))
@@ -1672,6 +1805,9 @@ function _compute_obstacle_torque_bundle(
                 tau_z += rx * Fl[2] - ry * Fl[1]
             end
         end
+        if sim.dist !== nothing
+            tau_z = FT(global_reduce(Float64(tau_z), +, sim.dist.comm))
+        end
         return tau_z * force_scale
     else
         tau = zero(SVector{3, FT})
@@ -1689,6 +1825,9 @@ function _compute_obstacle_torque_bundle(
                 fz = C >= 3 ? Fl[3] : zero(FT)
                 tau += SVector{3, FT}(ry * fz - rz * fy, rz * fx - rx * fz, rx * fy - ry * fx)
             end
+        end
+        if sim.dist !== nothing
+            tau = SVector{3, FT}(global_reduce(SVector{3, Float64}(tau), +, sim.dist.comm))
         end
         return tau * force_scale
     end

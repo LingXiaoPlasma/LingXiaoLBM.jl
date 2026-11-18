@@ -91,6 +91,10 @@ using LBM
         include("test_gpu_backend.jl")
     end
 
+    @testset "Distributed MPI & Plimpton Halo Sweep" begin
+        include("test_mpi_distributed.jl")
+    end
+
     @testset "Reference Fingerprints" begin
         include("reference_fingerprints.jl")
     end
