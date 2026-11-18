@@ -251,8 +251,27 @@ Returns `value` unchanged when `comm === nothing` or single-rank.
 @inline global_reduce(value, ::Any, ::Nothing) = value
 @inline global_reduce(value, comm) = global_reduce(value, +, comm)
 
+"""
+    mpi_exchange_axis_begin!(ex, buf, n_comp::Int, axis::Int, comm)
+
+Initiate asynchronous halo exchange along spatial `axis` for buffer `buf` with `n_comp`
+vector/population components, returning an opaque waitable request handle. Executed inside
+the Plimpton coordinate-sweep step via `LBMMPIExt` or `SimulatedMPIComm`.
+"""
 function mpi_exchange_axis_begin! end
+
+"""
+    mpi_exchange_axis_end!(ex, buf, n_comp::Int, axis::Int, comm, reqs)
+
+Wait on `reqs` and unpack received ghost slices along spatial `axis` into buffer `buf`.
+"""
 function mpi_exchange_axis_end! end
+
+"""
+    mpi_waitall!(reqs, comm)
+
+Wait until all communication handles in `reqs` complete on communicator `comm`.
+"""
 function mpi_waitall! end
 
 """
@@ -403,6 +422,12 @@ function global_reduce(value::T, op, comm::SimulatedMPIComm) where {T}
     return _bytes_to_val(T, take!(cl.reduce_out[comm.rank + 1]))
 end
 
+"""
+    SimulatedMPIRequest{FT}
+
+Waitable communication handle returned by non-blocking [`SimulatedMPIComm`](@ref)
+halo exchanges in `mpi_exchange_axis_begin!`.
+"""
 struct SimulatedMPIRequest{FT}
     recv_chan::Channel{Vector{UInt8}}
     dest_vec::Vector{FT}

@@ -12,6 +12,12 @@ export AbstractBackgroundField,
     evaluate_B0,
     populate_B0!
 
+"""
+    AbstractBackgroundField
+
+Abstract supertype for static analytic background magnetic fields `B₀(x)` used in magnetic
+field splitting (`B = B₀ + B₁`).
+"""
 abstract type AbstractBackgroundField end
 
 """
@@ -106,9 +112,20 @@ function DipoleField(
     )
 end
 
+"""
+    has_field_splitting(bg::AbstractBackgroundField) -> Bool
+
+Return `true` when magnetic field splitting (`B = B₀ + B₁`) is active (`!(bg isa NoBackgroundField)`).
+"""
 @inline has_field_splitting(::NoBackgroundField) = false
 @inline has_field_splitting(::AbstractBackgroundField) = true
 
+"""
+    evaluate_B0(bg::AbstractBackgroundField, x::SVector{D, FT}, ::Val{C}) -> SVector{C, FT}
+
+Evaluate the static analytic background magnetic field `B₀(x)` at spatial coordinate `x` as
+an `SVector{C, FT}`.
+"""
 @inline function evaluate_B0(
         ::NoBackgroundField, ::SVector{D, FT}, ::Val{C}
     ) where {D, C, FT <: AbstractFloat}

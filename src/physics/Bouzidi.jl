@@ -950,6 +950,12 @@ end
     _link_pop_bc!(f_src, rho_arr, links, lat, mode_code, l)
 end
 
+"""
+    apply_obstacle_pop_bcs!(f_src, rho_arr, lat, obs::ObstacleBundle, backend; use_ka=false)
+
+Enforce no-slip wall bounce-back or linear/quadratic Bouzidi curved-wall interpolation on
+the primary distribution `f_src` across all solid-fluid links in `obs.links_f`.
+"""
 function apply_obstacle_pop_bcs!(
         f_src,
         rho_arr,
@@ -1029,6 +1035,12 @@ end
     _link_transverse_bc!(phi_src, rho_arr, links, lat_t, a_comp, use_curved, l)
 end
 
+"""
+    apply_obstacle_transverse_bcs!(phi_src, rho_arr, lat_t, obs::ObstacleBundle, a_comp, backend; use_ka=false)
+
+Enforce no-slip transverse velocity anti-bounce-back (and Bouzidi curved-wall interpolation)
+on auxiliary transverse distribution `phi_{a_comp}` across `obs.links_t`.
+"""
 function apply_obstacle_transverse_bcs!(
         phi_src,
         rho_arr,
@@ -1165,6 +1177,12 @@ end
     _link_energy_bc!(h_src, p_arr, B_arr, B0_arr, links, lat, cparams, use_curved, mode_code, l)
 end
 
+"""
+    apply_obstacle_energy_bcs!(h_src, p_arr, B_arr, B0_arr, lat, cparams, obs::ObstacleBundle, backend; use_ka=false)
+
+Enforce adiabatic (Neumann) or isothermal (anti-bounce-back / Bouzidi curved-wall)
+thermal boundary conditions on the total-energy population `h_src` across `obs.links_f`.
+"""
 function apply_obstacle_energy_bcs!(
         h_src,
         p_arr,
@@ -1300,6 +1318,12 @@ end
     _link_magnetic_bc!(g_src, links, lat_m, use_curved, vc, l)
 end
 
+"""
+    apply_obstacle_magnetic_bcs!(g_src, lat_m, obs::ObstacleBundle, vc, backend; use_ka=false)
+
+Enforce insulating, prescribed-`B`, conducting, or Neumann surface magnetic boundary
+conditions on Dellar vector buffer `g_src` across `obs.links_m`.
+"""
 function apply_obstacle_magnetic_bcs!(
         g_src,
         lat_m::VelocitySet{D, Qm, FT},
@@ -1429,6 +1453,14 @@ end
     _cell_obstacle_macro_bc!(rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, psi_arr, smap, vc, vmhd, vcomp, idx)
 end
 
+"""
+    apply_obstacle_macro_bcs!(rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, psi_arr,
+                              obs::ObstacleBundle, vc, vmhd, vcomp, backend; use_ka=false)
+
+Populate solid boundary cells adjacent to fluid cells (`obs.solid_bmap`) with interior
+velocity/temperature/magnetic boundary values so Pass-2 finite-difference stencils (`∇u`,
+`∇T`, shock sensor, and div-B diagnostics) see consistent surface data.
+"""
 function apply_obstacle_macro_bcs!(
         rho_arr,
         u_arr,

@@ -1,0 +1,42 @@
+# Documenter & VitePress build outputs
+build/
+build
+site/
+site
+dist/
+dist
+1/
+1
+dev/
+dev
+stable/
+stable
+.documenter/
+.documenter
+.temp/
+.temp
+.cache/
+.cache
+versions.js
+siteinfo.js
+Manifest.toml
+
+# VitePress cache & dist
+.vitepress/cache/
+.vitepress/cache
+.vitepress/dist/
+.vitepress/dist
+.vitepress/temp/
+.vitepress/temp
+src/.vitepress/cache/
+src/.vitepress/cache
+src/.vitepress/dist/
+src/.vitepress/dist
+src/.vitepress/temp/
+src/.vitepress/temp
+
+# Node / npm
+node_modules/
+package-lock.json
+package.json
+.npm/

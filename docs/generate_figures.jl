@@ -1,0 +1,809 @@
+using CairoMakie
+using KernelAbstractions: CPU
+using LBM
+using Printf
+
+include(joinpath(@__DIR__, "figure_manifest.jl"))
+
+CairoMakie.activate!(; type = "png")
+mkpath(FIGURES_DIR)
+
+set_theme!(
+    Theme(;
+        fontsize = 13,
+        Axis = (; xgridvisible = true, ygridvisible = true, spinewidth = 1.0),
+    ),
+)
+
+function _save_fig(fig, name::AbstractString)
+    path = joinpath(FIGURES_DIR, name * ".png")
+    save(path, fig; px_per_unit = 2)
+    println("  saved ", relpath(path, REPO_ROOT))
+    return path
+end
+
+# ------------------------------------------------------------------------------
+# 1. Poiseuille & Hartmann Channel Flow
+# ------------------------------------------------------------------------------
+function generate_poiseuille_hartmann()
+    # Poiseuille 2D1C
+    Ny_p = 48
+    G_p = 1.0e-5
+    tau_p = 0.8
+    lat_p = D2Q9()
+    nu_p = lat_p.cs2 * (tau_p - 0.5)
+    bcs_p = DomainBoundaries(
+        2;
+        faces = (
+            PeriodicBoundary(),
+            PeriodicBoundary(),
+            BounceBackBoundary((0.0, 0.0)),
+            BounceBackBoundary((0.0, 0.0)),
+        ),
+    )
+    sim_p = Simulation(
+        CPU();
+        dim = 2,
+        N = (4, Ny_p),
+        lattice = lat_p,
+        collision = TRTCollision(; tau = tau_p, magic = 3 / 16),
+        forcing = ConstantBodyForce((G_p, 0.0)),
+        forcing_scheme = GuoForcing(),
+        bcs = bcs_p,
+    )
+    init_fields!(sim_p; rho = 1.0, u = (0.0, 0.0))
+    run_simulation!(sim_p; nsteps = 12000)
+    ir_p = interior_ranges(sim_p.grid)
+    u_num_p = vec(sim_p.state.fields.u[sim_p.grid.halo + 1, ir_p[2], 1])
+    y_norm_p = [(j - 0.5) / Ny_p for j in 1:Ny_p]
+    u_ex_p = [G_p / (2 * nu_p) * y * (Ny_p - y) for y in (j - 0.5 for j in 1:Ny_p)]
+    u_scale_p = maximum(u_ex_p)
+
+    # Hartmann 1D2C (Ha = 1, 5, 15, insulating & conducting)
+    Ny_h = 80
+    L_half = Ny_h / 2
+    tau_m = 1.4
+    mu0 = 1.0
+    rho0 = 1.0
+    G_h = 1.0e-6
+    lat_h = D1Q3()
+    lat_mh = D1Q3_mag()
+    nu_h = lat_h.cs2 * (tau_m - 0.5)
+    eta_h = lat_mh.cs2 * (tau_m - 0.5)
+    s_coord = [(j - 0.5 - L_half) / L_half for j in 1:Ny_h]
+
+    fig = Figure(; size = (980, 400))
+    ax1 = Axis(
+        fig[1, 1];
+        title = "2D Poiseuille & 1D2C Insulating Hartmann",
+        xlabel = "Normalized channel position s = y/L",
+        ylabel = "Normalized u_x / u_max",
+    )
+    ax2 = Axis(
+        fig[1, 2];
+        title = "1D2C Conducting Wall Hartmann (Induced B_y)",
+        xlabel = "Normalized channel position s = y/L",
+        ylabel = "Normalized B_y / (G L √(μ₀ / ρην))",
+    )
+
+    lines!(
+        ax1,
+        2 .* y_norm_p .- 1,
+        u_ex_p ./ u_scale_p;
+        color = :black,
+        linestyle = :dash,
+        linewidth = 2,
+        label = "Poiseuille exact (Ha=0)",
+    )
+    scatter!(
+        ax1,
+        (2 .* y_norm_p .- 1)[1:3:end],
+        (u_num_p ./ u_scale_p)[1:3:end];
+        color = :black,
+        markersize = 7,
+        label = "Poiseuille LBM",
+    )
+
+    colors = (:royalblue, :darkorange, :crimson)
+    for (idx, Ha) in enumerate((1.0, 5.0, 12.0))
+        B0 = Ha * sqrt(mu0 * rho0 * nu_h * eta_h) / L_half
+        bg = UniformBackgroundField((B0, 0.0))
+        forcing = ConstantBodyForce((0.0, G_h))
+
+        # Insulating
+        w_ins = InsulatingWallBoundary((0.0, 0.0); u_wall = (0.0, 0.0))
+        sim_i = Simulation(
+            CPU();
+            dim = 1,
+            n_comp = 2,
+            N = Ny_h,
+            lattice = lat_h,
+            magnetic_lattice = lat_mh,
+            collision = TRTCollision(; tau = tau_m, magic = 3 / 16),
+            forcing = forcing,
+            forcing_scheme = GuoForcing(),
+            bcs = DomainBoundaries(1; faces = (w_ins, w_ins)),
+            mhd = true,
+            field_splitting = bg,
+            tau_g = tau_m,
+            mu0 = mu0,
+        )
+        init_fields!(sim_i; rho = rho0, u = 0.0, B = 0.0)
+        run_simulation!(sim_i; nsteps = 30000)
+        ir_i = interior_ranges(sim_i.grid)
+        u_i = vec(sim_i.state.fields.u[ir_i[1], 2])
+        u_ex_i = [(G_h * L_half^2 / (rho0 * nu_h * Ha * tanh(Ha))) * (1.0 - cosh(Ha * s) / cosh(Ha)) for s in s_coord]
+        u0_ref = u_ex_i[Ny_h ÷ 2]
+        lines!(ax1, s_coord, u_ex_i ./ u0_ref; color = colors[idx], linewidth = 2, label = "Ha=$(Int(Ha)) exact")
+        scatter!(ax1, s_coord[1:4:end], (u_i ./ u0_ref)[1:4:end]; color = colors[idx], markersize = 6)
+
+        # Conducting induced B
+        w_cond = ConductingWallBoundary((0.0, 0.0); Bn_wall = 0.0)
+        sim_c = Simulation(
+            CPU();
+            dim = 1,
+            n_comp = 2,
+            N = Ny_h,
+            lattice = lat_h,
+            magnetic_lattice = lat_mh,
+            collision = TRTCollision(; tau = tau_m, magic = 3 / 16),
+            forcing = forcing,
+            forcing_scheme = GuoForcing(),
+            bcs = DomainBoundaries(1; faces = (w_cond, w_cond)),
+            mhd = true,
+            field_splitting = bg,
+            tau_g = tau_m,
+            mu0 = mu0,
+        )
+        init_fields!(sim_c; rho = rho0, u = 0.0, B = 0.0)
+        run_simulation!(sim_c; nsteps = 30000)
+        B_c = vec(sim_c.state.fields.B[ir_i[1], 2])
+        b_scale = mu0 * G_h * L_half / B0
+        B_ex_c = [b_scale * (sinh(Ha * s) / (Ha * cosh(Ha)) - s) for s in s_coord]
+        b_norm = b_scale
+        lines!(ax2, s_coord, B_ex_c ./ b_norm; color = colors[idx], linewidth = 2, label = "Ha=$(Int(Ha)) exact")
+        scatter!(ax2, s_coord[1:4:end], (B_c ./ b_norm)[1:4:end]; color = colors[idx], markersize = 6)
+    end
+
+    axislegend(ax1; position = :cb, labelsize = 10, nbanks = 2)
+    axislegend(ax2; position = :rt, labelsize = 10)
+    _save_fig(fig, "fig_poiseuille_hartmann")
+    GC.gc()
+    return nothing
+end
+
+# ------------------------------------------------------------------------------
+# 2. 1D3C Circularly Polarized Alfven Wave
+# ------------------------------------------------------------------------------
+function generate_alfven_dispersion()
+    Nx = 64
+    B0 = 0.05
+    delta = 1.0e-4
+    tau_val = 0.56
+    lat = D1Q3()
+    lat_m = D1Q3_mag()
+    k_phys = 2 * pi
+
+    sim = Simulation(
+        CPU();
+        dim = 1,
+        n_comp = 3,
+        N = Nx,
+        bounds = ((0.0, 1.0),),
+        lattice = lat,
+        magnetic_lattice = lat_m,
+        collision = BGKCollision(; tau = tau_val),
+        mhd = true,
+        field_splitting = UniformBackgroundField((B0, 0.0, 0.0)),
+        tau_g = tau_val,
+        mu0 = 1.0,
+    )
+    init_fields!(
+        sim;
+        rho = 1.0,
+        u = x -> (0.0, -delta * cos(k_phys * x[1]), -delta * sin(k_phys * x[1])),
+        B = x -> (0.0, delta * cos(k_phys * x[1]), delta * sin(k_phys * x[1])),
+    )
+
+    run_simulation!(sim; nsteps = 160)
+    ir = interior_ranges(sim.grid)
+    x = [cell_coord(sim.grid, 1, ix) for ix in 1:Nx]
+    By_t1 = copy(vec(sim.state.fields.B[ir[1], 2]))
+    Bz_t1 = copy(vec(sim.state.fields.B[ir[1], 3]))
+
+    run_simulation!(sim; nsteps = 320)
+    By_t2 = copy(vec(sim.state.fields.B[ir[1], 2]))
+    Bz_t2 = copy(vec(sim.state.fields.B[ir[1], 3]))
+    J_field = compute_current_density_field(sim)
+    k_lat = 2 * pi / Nx
+    Jz_num = vec(J_field[:, 3])
+    Jz_ex = [2 * pi * By_t2[j] for j in 1:Nx]
+
+    fig = Figure(; size = (960, 380))
+    ax1 = Axis(fig[1, 1]; title = "1D3C Alfvén Wave B₁ Propagation", xlabel = "x", ylabel = "B₁ / δ")
+    lines!(ax1, x, By_t1 ./ delta; color = :royalblue, linewidth = 2, label = "By (t₁)")
+    lines!(ax1, x, Bz_t1 ./ delta; color = :royalblue, linestyle = :dash, linewidth = 2, label = "Bz (t₁)")
+    lines!(ax1, x, By_t2 ./ delta; color = :crimson, linewidth = 2, label = "By (t₂ = t₁ + T/4)")
+    lines!(ax1, x, Bz_t2 ./ delta; color = :crimson, linestyle = :dash, linewidth = 2, label = "Bz (t₂ = t₁ + T/4)")
+    axislegend(ax1; position = :rt, labelsize = 10, nbanks = 2)
+
+    ax2 = Axis(fig[1, 2]; title = "Out-of-Plane Current Jz = ∂x By", xlabel = "x", ylabel = "Jz")
+    lines!(ax2, x, Jz_ex; color = :black, linewidth = 2, label = "Analytic ∂x By")
+    scatter!(ax2, x[1:2:end], Jz_num[1:2:end]; color = :darkorange, markersize = 7, label = "LBM diagnosed Jz")
+    axislegend(ax2; position = :rt, labelsize = 10)
+
+    _save_fig(fig, "fig_alfven_dispersion")
+    GC.gc()
+    return nothing
+end
+
+# ------------------------------------------------------------------------------
+# 3. 1D Compressible Shocks: Sod & Brio-Wu
+# ------------------------------------------------------------------------------
+function _sod_pressure_f(p::Float64, rho_k::Float64, p_k::Float64, a_k::Float64, gamma::Float64)
+    if p > p_k
+        A = 2.0 / ((gamma + 1.0) * rho_k)
+        B = (gamma - 1.0) / (gamma + 1.0) * p_k
+        q = sqrt(A / (p + B))
+        return (p - p_k) * q, q * (1.0 - 0.5 * (p - p_k) / (p + B))
+    else
+        pr = p / p_k
+        f = (2.0 * a_k / (gamma - 1.0)) * (pr^((gamma - 1.0) / (2.0 * gamma)) - 1.0)
+        df = (1.0 / (rho_k * a_k)) * pr^(-(gamma + 1.0) / (2.0 * gamma))
+        return f, df
+    end
+end
+
+function _exact_sod(x::AbstractVector{Float64}, t::Float64; gamma = 1.4)
+    rhoL, uL, pL = 1.0, 0.0, 1.0
+    rhoR, uR, pR = 0.125, 0.0, 0.1
+    aL, aR = sqrt(gamma * pL / rhoL), sqrt(gamma * pR / rhoR)
+    p_star = 0.5 * (pL + pR)
+    for _ in 1:40
+        fL, dfL = _sod_pressure_f(p_star, rhoL, pL, aL, gamma)
+        fR, dfR = _sod_pressure_f(p_star, rhoR, pR, aR, gamma)
+        p_next = max(1.0e-12, p_star - (fL + fR) / (dfL + dfR))
+        abs(p_next - p_star) < 1.0e-12 && (p_star = p_next; break)
+        p_star = p_next
+    end
+    fL, _ = _sod_pressure_f(p_star, rhoL, pL, aL, gamma)
+    fR, _ = _sod_pressure_f(p_star, rhoR, pR, aR, gamma)
+    u_star = 0.5 * (fR - fL)
+    gp1, gm1, grat = gamma + 1.0, gamma - 1.0, (gamma - 1.0) / (gamma + 1.0)
+    rho_ex, u_ex, p_ex = similar(x), similar(x), similar(x)
+    for (i, xi_pos) in enumerate(x)
+        xi = (xi_pos - 0.5) / t
+        if xi <= u_star
+            SHL = -aL
+            STL = u_star - aL * (p_star / pL)^(gm1 / (2.0 * gamma))
+            if xi <= SHL
+                rho_ex[i], u_ex[i], p_ex[i] = rhoL, uL, pL
+            elseif xi >= STL
+                rho_ex[i], u_ex[i], p_ex[i] = rhoL * (p_star / pL)^(1.0 / gamma), u_star, p_star
+            else
+                u_ex[i] = (2.0 / gp1) * (aL + xi)
+                a = (2.0 / gp1) * (aL - 0.5 * gm1 * xi)
+                rho_ex[i] = rhoL * (a / aL)^(2.0 / gm1)
+                p_ex[i] = pL * (a / aL)^(2.0 * gamma / gm1)
+            end
+        else
+            SR = aR * sqrt((gp1 / (2.0 * gamma)) * (p_star / pR) + gm1 / (2.0 * gamma))
+            if xi >= SR
+                rho_ex[i], u_ex[i], p_ex[i] = rhoR, uR, pR
+            else
+                rho_ex[i] = rhoR * ((p_star / pR + grat) / (grat * p_star / pR + 1.0))
+                u_ex[i] = u_star
+                p_ex[i] = p_star
+            end
+        end
+    end
+    return rho_ex, u_ex, p_ex
+end
+
+function generate_sod_briowu_shocks()
+    bcs = DomainBoundaries(1; faces = (ExtrapolationOutflowBoundary(), ExtrapolationOutflowBoundary()))
+
+    # Sod
+    Nx_s = 240
+    Su_s = 2.5
+    t_s = 0.2
+    sim_s = Simulation(
+        CPU();
+        dim = 1,
+        N = Nx_s,
+        bounds = ((0.0, 1.0),),
+        collision = HRRCollision(; tau = 0.503, sigma = 0.98),
+        bcs = bcs,
+        compressible = true,
+        gamma = 1.4,
+        cubic_defect = true,
+        shock_sensor = true,
+    )
+    init_fields!(sim_s; rho = x -> x[1] < 0.5 ? 1.0 : 0.125, u = 0.0, p = x -> (x[1] < 0.5 ? 1.0 : 0.1) / Su_s^2)
+    run_simulation!(sim_s; nsteps = round(Int, Nx_s * Su_s * t_s))
+    ir_s = interior_ranges(sim_s.grid)
+    x_s = [cell_coord(sim_s.grid, 1, ix) for ix in 1:Nx_s]
+    rho_s = vec(sim_s.state.fields.rho[ir_s...])
+    u_s = vec(sim_s.state.fields.u[ir_s..., 1]) .* Su_s
+    s_s = vec(sim_s.state.fields.shock_sensor[ir_s...])
+    rho_ex, u_ex, _ = _exact_sod(x_s, t_s)
+
+    # Brio-Wu
+    Nx_bw = 400
+    Su_bw = 8.0
+    t_bw = 0.1
+    sim_bw = Simulation(
+        CPU();
+        dim = 1,
+        n_comp = 2,
+        N = Nx_bw,
+        bounds = ((0.0, 1.0),),
+        collision = HRRCollision(; tau = 0.515, sigma = 0.98),
+        bcs = bcs,
+        mhd = true,
+        tau_g = 0.515,
+        compressible = true,
+        gamma = 2.0,
+        cubic_defect = true,
+        shock_sensor = true,
+    )
+    init_fields!(
+        sim_bw;
+        rho = x -> x[1] < 0.5 ? 1.0 : 0.125,
+        u = (0.0, 0.0),
+        p = x -> (x[1] < 0.5 ? 1.0 : 0.1) / Su_bw^2,
+        B = x -> (0.75 / Su_bw, (x[1] < 0.5 ? 1.0 : -1.0) / Su_bw),
+    )
+    run_simulation!(sim_bw; nsteps = round(Int, Nx_bw * Su_bw * t_bw))
+    ir_bw = interior_ranges(sim_bw.grid)
+    x_bw = [cell_coord(sim_bw.grid, 1, ix) for ix in 1:Nx_bw]
+    rho_bw = vec(sim_bw.state.fields.rho[ir_bw...])
+    By_bw = vec(sim_bw.state.fields.B[ir_bw..., 2]) .* Su_bw
+
+    fig = Figure(; size = (980, 620))
+    ax1 = Axis(fig[1, 1]; title = "Sod Shock Tube (t = 0.2): Density ρ", xlabel = "x", ylabel = "ρ")
+    lines!(ax1, x_s, rho_ex; color = :black, linestyle = :dash, linewidth = 2, label = "Exact Riemann")
+    lines!(ax1, x_s, rho_s; color = :royalblue, linewidth = 2, label = "LBM (Nx=240)")
+    axislegend(ax1; position = :rt, labelsize = 10)
+
+    ax2 = Axis(fig[1, 2]; title = "Sod Shock Tube: Velocity & Shock Sensor", xlabel = "x", ylabel = "u_x / s")
+    lines!(ax2, x_s, u_ex; color = :black, linestyle = :dash, linewidth = 2, label = "Exact u_x")
+    lines!(ax2, x_s, u_s; color = :teal, linewidth = 2, label = "LBM u_x")
+    lines!(ax2, x_s, s_s; color = :crimson, linewidth = 1.5, label = "Shock sensor")
+    axislegend(ax2; position = :lt, labelsize = 10)
+
+    ax3 = Axis(fig[2, 1]; title = "Brio-Wu MHD Shock Tube (t = 0.1): Density ρ", xlabel = "x", ylabel = "ρ")
+    lines!(ax3, x_bw, rho_bw; color = :royalblue, linewidth = 2, label = "LBM (Nx=400, γ=2)")
+    axislegend(ax3; position = :rt, labelsize = 10)
+
+    ax4 = Axis(fig[2, 2]; title = "Brio-Wu MHD Shock Tube: Transverse Magnetic By", xlabel = "x", ylabel = "By")
+    lines!(ax4, x_bw, By_bw; color = :darkorange, linewidth = 2, label = "LBM By (5-wave fan/compound/shocks)")
+    axislegend(ax4; position = :rt, labelsize = 10)
+
+    _save_fig(fig, "fig_sod_briowu_shocks")
+    GC.gc()
+    return nothing
+end
+
+# ------------------------------------------------------------------------------
+# 4. 2D2C Compressible Orszag-Tang MHD Vortex + GLM
+# ------------------------------------------------------------------------------
+function generate_orszag_tang_2d()
+    Nx, Ny = 96, 96
+    gamma = 5 / 3
+    a0 = 0.25
+    p0 = a0 * a0 / gamma
+    u0 = 0.6 * a0
+    B0 = 0.6 * u0
+    nsteps = round(Int, 0.45 / (u0 / Nx))
+
+    sim = Simulation(
+        CPU();
+        dim = 2,
+        n_comp = 2,
+        N = (Nx, Ny),
+        bounds = ((0.0, 1.0), (0.0, 1.0)),
+        collision = HRRCollision(; tau = 0.515, sigma = 0.98),
+        mhd = true,
+        tau_g = 0.515,
+        compressible = true,
+        gamma = gamma,
+        cubic_defect = true,
+        shock_sensor = true,
+        glm = true,
+        glm_alpha = 0.08,
+    )
+    init_fields!(
+        sim;
+        rho = 1.0,
+        u = x -> (-u0 * sin(2 * pi * x[2]), u0 * sin(2 * pi * x[1])),
+        p = p0,
+        B = x -> (-B0 * sin(2 * pi * x[2]), B0 * sin(4 * pi * x[1])),
+    )
+    run_simulation!(sim; nsteps = nsteps)
+
+    ir = interior_ranges(sim.grid)
+    x = [cell_coord(sim.grid, 1, ix) for ix in 1:Nx]
+    y = [cell_coord(sim.grid, 2, iy) for iy in 1:Ny]
+    rho = Array(sim.state.fields.rho[ir...])
+    Jz = Array(compute_current_density_field(sim)[:, :, 3])
+
+    fig = Figure(; size = (960, 400))
+    ax1 = Axis(fig[1, 1]; title = "Orszag-Tang (96², GLM): Density ρ", xlabel = "x", ylabel = "y", aspect = DataAspect())
+    hm1 = heatmap!(ax1, x, y, rho; colormap = :viridis)
+    Colorbar(fig[1, 1][1, 2], hm1)
+
+    ax2 = Axis(fig[1, 2]; title = "Out-of-Plane Current Density Jz", xlabel = "x", ylabel = "y", aspect = DataAspect())
+    j_lim = max(abs(minimum(Jz)), abs(maximum(Jz)))
+    hm2 = heatmap!(ax2, x, y, Jz; colormap = :RdBu, colorrange = (-j_lim, j_lim))
+    Colorbar(fig[1, 2][1, 2], hm2)
+
+    _save_fig(fig, "fig_orszag_tang_2d")
+    GC.gc()
+    return nothing
+end
+
+# ------------------------------------------------------------------------------
+# 5. 2D Cylinder Wake (Curved Bouzidi)
+# ------------------------------------------------------------------------------
+function generate_cylinder_wake()
+    H = 0.41
+    L = 2.2
+    R = 0.05
+    xc, yc = 0.2, 0.2
+    N = (220, 41)
+    dx = L / N[1]
+    D_c_lat = 2.0 * R / dx
+    U_mean = 0.025
+    U_max = 1.5 * U_mean
+    nu_lat = U_mean * D_c_lat / 20.0
+    tau = 0.5 + 3.0 * nu_lat
+
+    bcs = DomainBoundaries(
+        2;
+        faces = (
+            RegularizedInflowBoundary(x -> (4.0 * U_max * x[2] * (H - x[2]) / (H * H), 0.0)),
+            ExtrapolationOutflowBoundary(; sponge_width = 16, sigma_sponge = 0.15),
+            BounceBackBoundary((0.0, 0.0)),
+            BounceBackBoundary((0.0, 0.0)),
+        ),
+    )
+    obs = CylinderObstacle((xc, yc), R)
+    sim = Simulation(
+        CPU();
+        dim = 2,
+        N = N,
+        bounds = ((0.0, L), (0.0, H)),
+        collision = TRTCollision(; tau = tau, magic = 3 / 16),
+        bcs = bcs,
+        obstacles = obs,
+    )
+    init_fields!(sim; rho = 1.0, u = (U_mean, 0.0))
+    run_simulation!(sim; nsteps = 1800)
+
+    ir = interior_ranges(sim.grid)
+    x = [cell_coord(sim.grid, 1, ix) for ix in 1:N[1]]
+    y = [cell_coord(sim.grid, 2, iy) for iy in 1:N[2]]
+    ux = Array(sim.state.fields.u[ir..., 1])
+    uy = Array(sim.state.fields.u[ir..., 2])
+    speed = sqrt.(ux .^ 2 .+ uy .^ 2) ./ U_max
+    mask = Array(sim.obstacles.solid_mask[ir...])
+    speed_plot = [mask[i, j] ? NaN : speed[i, j] for i in 1:N[1], j in 1:N[2]]
+
+    fig = Figure(; size = (980, 420))
+    ax1 = Axis(fig[1, 1]; title = "2D Channel Cylinder Flow (Re = 20, Curved Bouzidi): |u| / U_max", xlabel = "x", ylabel = "y")
+    hm = heatmap!(ax1, x, y, speed_plot; colormap = :plasma)
+    theta = range(0, 2 * pi; length = 120)
+    lines!(ax1, xc .+ R .* cos.(theta), yc .+ R .* sin.(theta); color = :white, linewidth = 2)
+    Colorbar(fig[1, 1][1, 2], hm)
+
+    j_mid = cld(N[2], 2)
+    ax2 = Axis(fig[2, 1]; title = "Centerline Streamwise Velocity Recovery (y ≈ 0.205)", xlabel = "x", ylabel = "u_x / U_max")
+    lines!(ax2, x, [mask[i, j_mid] ? NaN : ux[i, j_mid] / U_max for i in 1:N[1]]; color = :royalblue, linewidth = 2)
+    hlines!(ax2, [0.0]; color = :black, linestyle = :dash, linewidth = 1)
+    rowsize!(fig.layout, 1, Relative(0.55))
+
+    _save_fig(fig, "fig_cylinder_wake")
+    GC.gc()
+    return nothing
+end
+
+# ------------------------------------------------------------------------------
+# 6. 2D2C Resistive Harris Current Sheet Reconnection
+# ------------------------------------------------------------------------------
+function generate_harris_reconnection()
+    Lx, Ly = 12.8, 6.4
+    lam = 0.5
+    B0 = 0.13
+    T0 = 0.65
+    rho_inf = 0.6
+    R_gas = 1.0 / 3.0
+    gamma = 5.0 / 3.0
+    psi0 = 0.06 * B0 * lam
+    kx, ky = 2.0 * pi / Lx, pi / Ly
+    N = (96, 48)
+    w_y = ConductingWallBoundary((0.0, 0.0); Bn_wall = 0.0)
+    bcs = DomainBoundaries(2; faces = (PeriodicBoundary(), PeriodicBoundary(), w_y, w_y))
+
+    sim = Simulation(
+        CPU();
+        dim = 2,
+        n_comp = 2,
+        N = N,
+        bounds = ((-Lx / 2, Lx / 2), (-Ly / 2, Ly / 2)),
+        collision = HRRCollision(; tau = 0.54, sigma = 0.95),
+        bcs = bcs,
+        mhd = true,
+        tau_g = 0.518,
+        compressible = true,
+        gamma = gamma,
+        R_gas = R_gas,
+        cubic_defect = true,
+        shock_sensor = false,
+        glm = true,
+    )
+    rho_fn = x -> rho_inf + (B0 * B0 / (2.0 * R_gas * T0)) * sech(x[2] / lam)^2
+    p_fn = x -> rho_fn(x) * R_gas * T0
+    B_fn = x -> (
+        B0 * tanh(x[2] / lam) - psi0 * ky * cos(kx * x[1]) * sin(ky * x[2]),
+        psi0 * kx * sin(kx * x[1]) * cos(ky * x[2]),
+    )
+    init_fields!(sim; rho = rho_fn, u = (0.0, 0.0), p = p_fn, B = B_fn)
+
+    ts = Float64[0.0]
+    fluxes = Float64[Float64(compute_reconnection_rate(sim; x_point = (0.0, 0.0)).reconnected_flux)]
+    for _ in 1:6
+        run_simulation!(sim; nsteps = 100)
+        push!(ts, Float64(sim.t))
+        push!(fluxes, Float64(compute_reconnection_rate(sim; x_point = (0.0, 0.0)).reconnected_flux))
+    end
+
+    x = [cell_coord(sim.grid, 1, ix) for ix in 1:N[1]]
+    y = [cell_coord(sim.grid, 2, iy) for iy in 1:N[2]]
+    Jz = Array(compute_current_density_field(sim)[:, :, 3])
+
+    fig = Figure(; size = (980, 380))
+    ax1 = Axis(fig[1, 1]; title = "Harris Sheet Reconnection (96×48): Current Jz", xlabel = "x", ylabel = "y", aspect = DataAspect())
+    j_lim = max(abs(minimum(Jz)), abs(maximum(Jz)))
+    hm = heatmap!(ax1, x, y, Jz; colormap = :RdBu, colorrange = (-j_lim, j_lim))
+    Colorbar(fig[1, 1][1, 2], hm)
+
+    ax2 = Axis(fig[1, 2]; title = "Reconnected Magnetic Flux Φ(t)", xlabel = "Time (lattice steps)", ylabel = "Φ")
+    lines!(ax2, ts, fluxes; color = :royalblue, linewidth = 2)
+    scatter!(ax2, ts, fluxes; color = :royalblue, markersize = 7)
+
+    _save_fig(fig, "fig_harris_reconnection")
+    GC.gc()
+    return nothing
+end
+
+# ------------------------------------------------------------------------------
+# 7. Supersonic MHD Bow Shock Past Magnetized Dipole Cylinder
+# ------------------------------------------------------------------------------
+function generate_magnetized_bow_shock()
+    N = (96, 72)
+    bounds = ((-4.0, 4.0), (-3.0, 3.0))
+    gamma = 5 / 3
+    a_inf = 0.18
+    M_inf = 1.55
+    u_inf = M_inf * a_inf
+    p_inf = a_inf^2 / gamma
+    b_imf = 0.015
+    R_obs = 0.25
+    c_obs = (-0.6, 0.0)
+    dx = (bounds[1][2] - bounds[1][1]) / N[1]
+    D_lat = 2.0 * R_obs / dx
+    mu_lat = u_inf * D_lat / 100.0
+    tau_g = 0.5 + 3.0 * mu_lat
+
+    b_surf = 0.25
+    dip = LineDipole2D((0.0, -b_surf * R_obs^2), c_obs; r_min = 0.08)
+    obs = CylinderObstacle(c_obs, R_obs; thermal_bc = :adiabatic, magnetic_bc = :insulating)
+    bcs = DomainBoundaries(
+        2;
+        faces = (
+            SupersonicInflowBoundary(1.0, (u_inf, 0.0), p_inf; B_in = (0.0, b_imf), dim = 2, n_comp = 2),
+            ExtrapolationOutflowBoundary(),
+            ExtrapolationOutflowBoundary(),
+            ExtrapolationOutflowBoundary(),
+        ),
+    )
+    sim = Simulation(
+        CPU();
+        dim = 2,
+        n_comp = 2,
+        N = N,
+        bounds = bounds,
+        collision = HRRCollision(; tau = 0.56, sigma = 0.98),
+        bcs = bcs,
+        mhd = true,
+        tau_g = tau_g,
+        compressible = true,
+        gamma = gamma,
+        constant_transport = true,
+        mu_visc = mu_lat,
+        tau_max = 3.0,
+        glm = true,
+        glm_alpha = 0.15,
+        shock_sensor = true,
+        cubic_defect = true,
+        field_splitting = dip,
+        obstacles = obs,
+    )
+    init_fields!(
+        sim;
+        rho = 1.0,
+        u = x -> begin
+            r2 = (x[1] - c_obs[1])^2 + (x[2] - c_obs[2])^2
+            s = clamp(1.0 - R_obs^2 / max(r2, R_obs^2), 0.0, 1.0)
+            return (u_inf * s, 0.0)
+        end,
+        p = p_inf,
+        B = (0.0, b_imf),
+    )
+    run_simulation!(sim; nsteps = 500)
+
+    ir = interior_ranges(sim.grid)
+    x = [cell_coord(sim.grid, 1, ix) for ix in 1:N[1]]
+    y = [cell_coord(sim.grid, 2, iy) for iy in 1:N[2]]
+    mask = Array(sim.obstacles.solid_mask[ir...])
+    rho = [mask[i, j] ? NaN : Float64(sim.state.fields.rho[ir[1][i], ir[2][j]]) for i in 1:N[1], j in 1:N[2]]
+    Btot = Array(total_magnetic_field(sim))
+    Bmag = [
+        mask[i, j] ? NaN : hypot(Float64(Btot[ir[1][i], ir[2][j], 1]), Float64(Btot[ir[1][i], ir[2][j], 2])) for
+            i in 1:N[1], j in 1:N[2]
+    ]
+    Bmag_clamped = clamp.(Bmag, 0.0, 0.15)
+
+    fig = Figure(; size = (980, 400))
+    theta = range(0, 2 * pi; length = 120)
+    ax1 = Axis(fig[1, 1]; title = "Magnetized Cylinder Bow Shock (M∞=1.55): ρ", xlabel = "x", ylabel = "y", aspect = DataAspect())
+    hm1 = heatmap!(ax1, x, y, rho; colormap = :inferno)
+    lines!(ax1, c_obs[1] .+ R_obs .* cos.(theta), c_obs[2] .+ R_obs .* sin.(theta); color = :cyan, linewidth = 1.8)
+    Colorbar(fig[1, 1][1, 2], hm1)
+
+    ax2 = Axis(fig[1, 2]; title = "Total Magnetic Field |B₀ + B₁| (clamped 0.15)", xlabel = "x", ylabel = "y", aspect = DataAspect())
+    hm2 = heatmap!(ax2, x, y, Bmag_clamped; colormap = :viridis)
+    lines!(ax2, c_obs[1] .+ R_obs .* cos.(theta), c_obs[2] .+ R_obs .* sin.(theta); color = :white, linewidth = 1.8)
+    Colorbar(fig[1, 2][1, 2], hm2)
+
+    _save_fig(fig, "fig_magnetized_bow_shock")
+    GC.gc()
+    return nothing
+end
+
+# ------------------------------------------------------------------------------
+# 8. Measured M19 Hardware Throughput & MS-MPI Scaling Summary
+# ------------------------------------------------------------------------------
+function generate_mpi_performance_summary()
+    # Exact M19 measurements from benchmark/cpu_kernels.jl, gpu_kernels.jl, mpi_scaling.jl
+    fig = Figure(; size = (980, 400))
+
+    labels = ["Iso Hydro\n(D3Q19)", "Iso MHD\n(+D3Q7×3)", "Comp MHD+GLM\n(D3Q27×2+Q7×4)"]
+    cpu_1t = [3.76, 2.08, 0.41]
+    cpu_4t = [14.77, 10.2, 1.57]
+    gpu_fp64 = [25.08, 16.98, 5.91]
+    gpu_fp32 = [58.45, 34.83, 10.83]
+
+    ax1 = Axis(
+        fig[1, 1];
+        title = "3D3C Measured Throughput (CPU vs RTX 5070)",
+        xticks = (1:3, labels),
+        ylabel = "MLUPS",
+        yscale = log10,
+    )
+    xs = collect(1:3)
+    w = 0.18
+    barplot!(ax1, xs .- 1.5w, cpu_1t; width = w, color = :slategray, label = "CPU 1T FP64")
+    barplot!(ax1, xs .- 0.5w, cpu_4t; width = w, color = :royalblue, label = "CPU 4T FP64")
+    barplot!(ax1, xs .+ 0.5w, gpu_fp64; width = w, color = :darkorange, label = "GPU FP64")
+    barplot!(ax1, xs .+ 1.5w, gpu_fp32; width = w, color = :crimson, label = "GPU FP32")
+    axislegend(ax1; position = :rt, labelsize = 9, nbanks = 2)
+
+    ranks = [1, 2, 4]
+    strong_2d = [100.0, 102.4, 93.6]
+    strong_3d = [100.0, 94.0, 86.5]
+    weak_2d = [100.0, 89.8, 89.8]
+    weak_3d = [100.0, 93.2, 89.8]
+    ax2 = Axis(
+        fig[1, 2];
+        title = "MS-MPI Parallel Efficiency (CompMHD+GLM)",
+        xlabel = "MPI Ranks (n)",
+        ylabel = "Parallel Efficiency (%)",
+        xticks = ranks,
+        limits = (nothing, (75, 110)),
+    )
+    lines!(ax2, ranks, strong_2d; color = :royalblue, linewidth = 2, label = "Strong 2D2C (256²)")
+    scatter!(ax2, ranks, strong_2d; color = :royalblue, markersize = 7)
+    lines!(ax2, ranks, strong_3d; color = :darkorange, linewidth = 2, label = "Strong 3D3C (48×32²)")
+    scatter!(ax2, ranks, strong_3d; color = :darkorange, markersize = 7)
+    lines!(ax2, ranks, weak_2d; color = :teal, linestyle = :dash, linewidth = 2, label = "Weak 2D2C (128²/rank)")
+    scatter!(ax2, ranks, weak_2d; color = :teal, markersize = 7)
+    lines!(ax2, ranks, weak_3d; color = :crimson, linestyle = :dash, linewidth = 2, label = "Weak 3D3C (24³/rank)")
+    scatter!(ax2, ranks, weak_3d; color = :crimson, markersize = 7)
+    axislegend(ax2; position = :lb, labelsize = 9)
+
+    _save_fig(fig, "fig_mpi_performance_summary")
+    GC.gc()
+    return nothing
+end
+
+function main()
+    println("Generating documentation figures into ", relpath(FIGURES_DIR, REPO_ROOT), " ...")
+    figures = Dict{String, Any}()
+
+    generate_poiseuille_hartmann()
+    record_figure!(
+        figures,
+        "fig_poiseuille_hartmann",
+        ["docs/generate_figures.jl", "examples/poiseuille_hartmann_channel.jl"],
+        "generate_poiseuille_hartmann()",
+    )
+
+    generate_alfven_dispersion()
+    record_figure!(
+        figures,
+        "fig_alfven_dispersion",
+        ["docs/generate_figures.jl", "examples/alfven_wave_1d3c.jl"],
+        "generate_alfven_dispersion()",
+    )
+
+    generate_sod_briowu_shocks()
+    record_figure!(
+        figures,
+        "fig_sod_briowu_shocks",
+        ["docs/generate_figures.jl", "examples/sod_and_briowu_shocks.jl"],
+        "generate_sod_briowu_shocks()",
+    )
+
+    generate_orszag_tang_2d()
+    record_figure!(
+        figures,
+        "fig_orszag_tang_2d",
+        ["docs/generate_figures.jl", "examples/orszag_tang_2d_glm.jl"],
+        "generate_orszag_tang_2d()",
+    )
+
+    generate_cylinder_wake()
+    record_figure!(
+        figures,
+        "fig_cylinder_wake",
+        ["docs/generate_figures.jl", "examples/cylinder_wake_bouzidi.jl"],
+        "generate_cylinder_wake()",
+    )
+
+    generate_harris_reconnection()
+    record_figure!(
+        figures,
+        "fig_harris_reconnection",
+        ["docs/generate_figures.jl", "examples/harris_reconnection_2d.jl"],
+        "generate_harris_reconnection()",
+    )
+
+    generate_magnetized_bow_shock()
+    record_figure!(
+        figures,
+        "fig_magnetized_bow_shock",
+        ["docs/generate_figures.jl", "examples/magnetized_obstacle_bow_shock.jl"],
+        "generate_magnetized_bow_shock()",
+    )
+
+    generate_mpi_performance_summary()
+    record_figure!(
+        figures,
+        "fig_mpi_performance_summary",
+        [
+            "docs/generate_figures.jl",
+            "benchmark/cpu_kernels.jl",
+            "benchmark/gpu_kernels.jl",
+            "benchmark/mpi_scaling.jl",
+        ],
+        "generate_mpi_performance_summary()",
+    )
+
+    write_manifest!(figures; generated_by = "docs/generate_figures.jl")
+    println("Done generating all 8 documentation figures.")
+    return nothing
+end
+
+main()

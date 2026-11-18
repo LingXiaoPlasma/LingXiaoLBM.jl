@@ -41,6 +41,15 @@ export AbstractDomainBC,
     apply_velocity_bcs!,
     apply_compressible_macro_bcs!
 
+"""
+    AbstractDomainBC
+
+Abstract supertype for domain-face boundary conditions (`PeriodicBoundary`,
+`BounceBackBoundary`, `FreeSlipBoundary`, `RegularizedInflowBoundary`,
+`RegularizedOutflowBoundary`, `SupersonicInflowBoundary`, `ExtrapolationOutflowBoundary`,
+`InsulatingWallBoundary`, `ConductingWallBoundary`, `ThermalWallBoundary`,
+`InternalRankBoundary`).
+"""
 abstract type AbstractDomainBC end
 
 """
@@ -285,6 +294,11 @@ struct InsulatingWallBoundary{C, FT <: AbstractFloat} <: AbstractDomainBC
     B_wall::SVector{C, FT}
 end
 
+"""
+    PrescribedBWallBoundary
+
+Alias for [`InsulatingWallBoundary`](@ref) prescribing Dirichlet wall magnetic field `B_wall`.
+"""
 const PrescribedBWallBoundary = InsulatingWallBoundary
 
 function InsulatingWallBoundary(
@@ -1487,13 +1501,6 @@ function _apply_face_pop_bc!(
     return nothing
 end
 
-"""
-    apply_population_bcs!(pop_src, rho_arr, u_arr, grid, lat, bcs, vc, backend; use_ka=false)
-
-Fill ghost halos of post-collision population array `pop_src` for periodic, wall, and open
-domain faces (running periodic sweeps first, then bounce-back/free-slip walls, then
-regularized open faces).
-"""
 @inline _apply_wall_only!(
     bc::Union{WallBounceDomainBC, FreeSlipBoundary}, pop_src, rho_arr, u_arr, grid, lat, ax, side, vc, backend, use_ka
 ) = _apply_face_pop_bc!(bc, pop_src, rho_arr, u_arr, grid, lat, ax, side, vc, backend, use_ka)
@@ -1510,6 +1517,13 @@ regularized open faces).
 ) = _apply_face_pop_bc!(bc, pop_src, rho_arr, u_arr, grid, lat, ax, side, vc, backend, use_ka)
 @inline _apply_open_only!(::AbstractDomainBC, pop_src, rho_arr, u_arr, grid, lat, ax, side, vc, backend, use_ka) = nothing
 
+"""
+    apply_population_bcs!(pop_src, rho_arr, u_arr, grid, lat, bcs, vc, backend; use_ka=false)
+
+Fill ghost halos of post-collision population array `pop_src` for periodic, wall, and open
+domain faces (running periodic sweeps first, then bounce-back/free-slip walls, then
+regularized open faces).
+"""
 function apply_population_bcs!(
         pop_src::AbstractArray{FT},
         rho_arr::AbstractArray{FT},
@@ -3829,13 +3843,6 @@ function _apply_face_comp_macro_bc!(
     return nothing
 end
 
-"""
-    apply_compressible_macro_bcs!(rho_arr, u_arr, p_arr, T_arr, B_arr, grid, bcs,
-                                  cparams, vc, backend; use_ka=false)
-
-Synchronize 1-cell ghost halos of macroscopic arrays `(rho, u, p, T, B)` for Pass-2
-compressible centered finite differences (`∇u`, `∇T`, `∇ρ`, `Φ_cubic`, shock sensor).
-"""
 @kernel function _psi_face_2d_kernel!(psi_arr, val_or_copy, is_inflow::Bool, h::Int, N_ax::Int, axis::Int, side::Int)
     kt = @index(Global, Linear)
     k_b = side == 1 ? (h + 1) : (h + N_ax)
@@ -3953,6 +3960,13 @@ function _apply_face_psi_bc!(
     return nothing
 end
 
+"""
+    apply_compressible_macro_bcs!(rho_arr, u_arr, p_arr, T_arr, B_arr, psi_arr, grid, bcs,
+                                  cparams, vc, backend; use_ka=false)
+
+Synchronize 1-cell ghost halos of macroscopic arrays `(rho, u, p, T, B, psi)` for Pass-2
+compressible centered finite differences (`∇u`, `∇T`, `∇ρ`, `Φ_cubic`, shock sensor).
+"""
 function apply_compressible_macro_bcs!(
         rho_arr::AbstractArray{FT},
         u_arr::AbstractArray{FT},

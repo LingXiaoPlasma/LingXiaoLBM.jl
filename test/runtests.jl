@@ -98,4 +98,8 @@ using LBM
     @testset "Reference Fingerprints" begin
         include("reference_fingerprints.jl")
     end
+
+    @testset "Documentation Integrity" begin
+        include("test_docs.jl")
+    end
 end

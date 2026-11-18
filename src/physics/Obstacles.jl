@@ -18,6 +18,13 @@ export AbstractObstacle,
     obstacle_temperature,
     obstacle_magnetic_bc
 
+"""
+    AbstractObstacle{D, FT<:AbstractFloat}
+
+Abstract supertype for immersed solid geometries in `D` dimensions (`CylinderObstacle`,
+`SphereObstacle`, `BoxObstacle`, `EllipsoidObstacle`, `MaskObstacle`,
+`CustomSDFObstacle`, `UnionObstacle`).
+"""
 abstract type AbstractObstacle{D, FT <: AbstractFloat} end
 
 @inline function _obs_to_svec3(::Nothing, ::Type{FT}) where {FT <: AbstractFloat}
@@ -71,19 +78,47 @@ end
 @inline _to_svec_coord(::AbstractObstacle{D, FT}, x::Union{NTuple{D, Real}, AbstractVector{<:Real}}) where {D, FT} =
     SVector{D, FT}(ntuple(d -> FT(@inbounds(x[d])), Val(D)))
 
+"""
+    signed_distance(obs::AbstractObstacle{D, FT}, x) -> FT
+
+Evaluate the signed distance function `ϕ(x)` of obstacle `obs` (`ϕ <= 0` inside or on the
+solid surface, `ϕ > 0` in the fluid domain).
+"""
 @inline signed_distance(obs::AbstractObstacle{D, FT}, x::Union{NTuple{D, Real}, AbstractVector{<:Real}}) where {D, FT} =
     signed_distance(obs, _to_svec_coord(obs, x))
 
+"""
+    obstacle_normal(obs::AbstractObstacle{D, FT}, x) -> SVector{D, FT}
+
+Return the outward unit surface normal vector of obstacle `obs` at coordinate `x`.
+"""
 @inline obstacle_normal(obs::AbstractObstacle{D, FT}, x::Union{NTuple{D, Real}, AbstractVector{<:Real}}) where {D, FT} =
     obstacle_normal(obs, _to_svec_coord(obs, x))
 
+"""
+    obstacle_velocity(obs::AbstractObstacle{D, FT}, x, ::Val{C}) -> SVector{C, FT}
+
+Evaluate the prescribed surface velocity `u_wall(x)` (including rigid rotation `ω × r` when
+applicable) at boundary point `x`.
+"""
 @inline obstacle_velocity(
     obs::AbstractObstacle{D, FT}, x::Union{NTuple{D, Real}, AbstractVector{<:Real}}, vc::Val{C}
 ) where {D, C, FT} = obstacle_velocity(obs, _to_svec_coord(obs, x), vc)
 
+"""
+    obstacle_temperature(obs::AbstractObstacle{D, FT}, x) -> Tuple{Symbol, FT}
+
+Return `(thermal_bc, T_wall)` (`:adiabatic` or `:isothermal`) for obstacle `obs` at point `x`.
+"""
 @inline obstacle_temperature(obs::AbstractObstacle{D, FT}, x::Union{NTuple{D, Real}, AbstractVector{<:Real}}) where {D, FT} =
     obstacle_temperature(obs, _to_svec_coord(obs, x))
 
+"""
+    obstacle_magnetic_bc(obs::AbstractObstacle{D, FT}, x, ::Val{C}) -> Tuple{Symbol, SVector{C, FT}}
+
+Return `(magnetic_bc, B_wall)` (`:insulating`, `:prescribed_B`, `:conducting`, or `:neumann`)
+for obstacle `obs` at point `x`.
+"""
 @inline obstacle_magnetic_bc(
     obs::AbstractObstacle{D, FT}, x::Union{NTuple{D, Real}, AbstractVector{<:Real}}, vc::Val{C}
 ) where {D, C, FT} = obstacle_magnetic_bc(obs, _to_svec_coord(obs, x), vc)
@@ -700,7 +735,6 @@ end
 # ------------------------------------------------------------------------------
 """
     UnionObstacle(obstacles)
-    const CompositeObstacle = UnionObstacle
 
 Boolean union of multiple `AbstractObstacle{D, FT}` bodies (`ϕ(x) = min_m ϕ_m(x)`),
 preserving per-obstacle surface BCs and normals.
@@ -709,6 +743,11 @@ struct UnionObstacle{D, FT <: AbstractFloat, ObsTup <: Tuple} <: AbstractObstacl
     obstacles::ObsTup
 end
 
+"""
+    CompositeObstacle
+
+Alias for [`UnionObstacle`](@ref).
+"""
 const CompositeObstacle = UnionObstacle
 
 function UnionObstacle(obstacles::Tuple{Vararg{AbstractObstacle}})

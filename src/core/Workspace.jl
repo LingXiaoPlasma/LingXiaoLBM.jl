@@ -24,6 +24,12 @@ function Adapt.adapt_structure(to, ws::StepWorkspace{D, C, FT}) where {D, C, FT}
     return StepWorkspace{D, C, FT, typeof(grad_u), typeof(floor_hits)}(grad_u, floor_hits)
 end
 
+"""
+    create_step_workspace(backend, grid::UniformGrid{D, FT}, ::Val{C}; need_grad_u=false)
+
+Allocate a [`StepWorkspace`](@ref) for `backend`, allocating the `grad_u` buffer only when
+`need_grad_u=true` (HRR or compressible models) and an atomic `floor_hits` counter.
+"""
 function create_step_workspace(
         backend,
         grid::UniformGrid{D, FT},

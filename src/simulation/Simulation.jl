@@ -2,7 +2,7 @@ module SimulationModule
 
 using KernelAbstractions: CPU, synchronize
 using StaticArrays: SMatrix, SVector
-using TimerOutputs: TimerOutput, reset_timer!, print_timer
+using TimerOutputs: TimerOutputs, TimerOutput, reset_timer!, print_timer
 using ..Boundaries:
     BounceBackBoundary,
     ConductingWallBoundary,
@@ -1500,5 +1500,32 @@ function Base.show(io::IO, ::MIME"text/plain", sim::Simulation{D, C, FT, HasMHD,
     )
     return nothing
 end
+
+"""
+    reset_timer!(sim::Simulation)
+    reset_timer!(to::TimerOutput)
+
+Reset timing counters on `sim.timer` (no-op if `sim.timer === nothing`) or on `TimerOutput`.
+"""
+function TimerOutputs.reset_timer!(sim::Simulation)
+    sim.timer === nothing || TimerOutputs.reset_timer!(sim.timer)
+    return nothing
+end
+
+"""
+    print_timer([io::IO = stdout, ] sim::Simulation; kwargs...)
+    print_timer([io::IO = stdout, ] to::TimerOutput; kwargs...)
+
+Print formatted `TimerOutputs` breakdown for `sim.timer` (or notify when profiling is disabled).
+"""
+function TimerOutputs.print_timer(io::IO, sim::Simulation; kwargs...)
+    if sim.timer === nothing
+        println(io, "Simulation timer profiling is disabled (construct Simulation(..., enable_timer=true)).")
+        return nothing
+    end
+    TimerOutputs.print_timer(io, sim.timer; kwargs...)
+    return nothing
+end
+TimerOutputs.print_timer(sim::Simulation; kwargs...) = TimerOutputs.print_timer(stdout, sim; kwargs...)
 
 end # module SimulationModule

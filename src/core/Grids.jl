@@ -10,6 +10,11 @@ export AbstractLBMGrid,
     cell_coords,
     total_size
 
+"""
+    AbstractLBMGrid{D, FT<:AbstractFloat}
+
+Abstract supertype for `D`-dimensional Cartesian Lattice-Boltzmann computational grids.
+"""
 abstract type AbstractLBMGrid{D, FT <: AbstractFloat} end
 
 """
@@ -77,8 +82,26 @@ function UniformGrid(Nx::Integer, Ny::Integer, Nz::Integer; kwargs...)
     return UniformGrid((Nx, Ny, Nz); kwargs...)
 end
 
+"""
+    total_size(grid::UniformGrid) -> NTuple{D, Int}
+
+Return the full padded array dimensions `grid.N_tot` including ghost halos on both sides
+of every axis (`N[d] + 2 * halo`).
+"""
 @inline total_size(grid::UniformGrid) = grid.N_tot
+
+"""
+    interior_range(grid::UniformGrid, d::Int) -> UnitRange{Int}
+
+Return the index range `(halo + 1):(halo + N[d])` covering interior cells along axis `d`.
+"""
 @inline interior_range(grid::UniformGrid, d::Int) = (grid.halo + 1):(grid.halo + grid.N[d])
+
+"""
+    interior_ranges(grid::UniformGrid{D}) -> NTuple{D, UnitRange{Int}}
+
+Return the tuple of interior index ranges across all `D` spatial axes.
+"""
 @inline interior_ranges(grid::UniformGrid{D}) where {D} = ntuple(d -> interior_range(grid, d), D)
 
 """

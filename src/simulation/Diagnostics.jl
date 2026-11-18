@@ -50,11 +50,6 @@ end
     return @inbounds mask[I]
 end
 
-"""
-    compute_total_mass(sim::Simulation{D, C, FT}) -> FT
-
-Integrate total fluid mass `∫ ρ dV` over all interior fluid cells (`!solid_mask`).
-"""
 function _wrap_periodic_host_b!(B::Array{FT}, bcs, grid) where {FT}
     D = length(grid.N)
     h = grid.halo
@@ -72,6 +67,11 @@ function _wrap_periodic_host_b!(B::Array{FT}, bcs, grid) where {FT}
     return B
 end
 
+"""
+    compute_total_mass(sim::Simulation{D, C, FT}) -> FT
+
+Integrate total fluid mass `∫ ρ dV` over all interior fluid cells (`!solid_mask`).
+"""
 function compute_total_mass(sim::Simulation{D, C, FT}) where {D, C, FT}
     rho = _as_host(sim.state.fields.rho)
     mask = _solid_host(sim)

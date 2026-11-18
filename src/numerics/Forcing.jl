@@ -14,6 +14,11 @@ export AbstractForcing,
     eval_body_force,
     guo_raw_term
 
+"""
+    AbstractForcing
+
+Abstract supertype for external body-force specifications (`NoForcing`, `ConstantBodyForce`).
+"""
 abstract type AbstractForcing end
 
 """
@@ -41,6 +46,12 @@ function ConstantBodyForce(F::AbstractVector{<:Real}; FT::Type{<:AbstractFloat} 
     return ConstantBodyForce{C, FT}(SVector{C, FT}(FT.(F)))
 end
 
+"""
+    AbstractForcingScheme
+
+Abstract supertype for discrete LBM body-force discretization schemes (`GuoForcing`,
+`EDMForcing`).
+"""
 abstract type AbstractForcingScheme end
 
 """
@@ -57,9 +68,20 @@ Kupershtokh Exact Difference Method (EDM) forcing scheme.
 """
 struct EDMForcing <: AbstractForcingScheme end
 
+"""
+    has_forcing(forcing::AbstractForcing) -> Bool
+
+Return `true` when `forcing` applies a nonzero body force, enabling compile-time
+elimination for `NoForcing`.
+"""
 @inline has_forcing(::NoForcing) = false
 @inline has_forcing(::AbstractForcing) = true
 
+"""
+    eval_body_force(forcing::AbstractForcing, ::Val{C}, ::Type{FT}) -> SVector{C, FT}
+
+Evaluate the external body-force vector with `C` components in floating-point type `FT`.
+"""
 @inline eval_body_force(::NoForcing, ::Val{C}, ::Type{FT}) where {C, FT} = zero(SVector{C, FT})
 @inline eval_body_force(f::ConstantBodyForce{C, FT}, ::Val{C}, ::Type{FT}) where {C, FT} = f.F
 @inline eval_body_force(f::ConstantBodyForce{C, FT0}, ::Val{C}, ::Type{FT}) where {C, FT0, FT} =

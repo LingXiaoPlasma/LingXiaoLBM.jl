@@ -19,6 +19,12 @@ export AbstractCallback,
     ObstacleForceCallback,
     VTKCallback
 
+"""
+    AbstractCallback
+
+Abstract supertype for callable simulation monitoring and I/O callbacks invoked after
+every step in `run_simulation!`.
+"""
 abstract type AbstractCallback end
 
 """

@@ -34,7 +34,20 @@ function Adapt.adapt_structure(to, buf::PopulationBuffer{D, Q, FT}) where {D, Q,
     return PopulationBuffer{D, Q, FT, typeof(a)}(a, b)
 end
 
+"""
+    active_src(buf, parity::Bool)
+
+Return the read-source array of a double-buffered population or magnetic buffer (`buf.b`
+when `parity == true`, `buf.a` otherwise).
+"""
 @inline active_src(buf::PopulationBuffer, parity::Bool) = parity ? buf.b : buf.a
+
+"""
+    active_dst(buf, parity::Bool)
+
+Return the write-destination array of a double-buffered population or magnetic buffer
+(`buf.a` when `parity == true`, `buf.b` otherwise).
+"""
 @inline active_dst(buf::PopulationBuffer, parity::Bool) = parity ? buf.a : buf.b
 
 """
@@ -117,6 +130,12 @@ function Adapt.adapt_structure(to, st::StateBundle{D, C, FT}) where {D, C, FT}
     )
 end
 
+"""
+    allocate_population_buffer(backend, grid::UniformGrid{D, FT}, lat::VelocitySet{D, Q, FT})
+
+Allocate a double-buffered [`PopulationBuffer`](@ref) on `backend` with shape
+`(grid.N_tot..., Q)`.
+"""
 function allocate_population_buffer(
         backend, grid::UniformGrid{D, FT}, ::VelocitySet{D, Q, FT}
     ) where {D, Q, FT}
@@ -126,6 +145,12 @@ function allocate_population_buffer(
     return PopulationBuffer{D, Q, FT, typeof(a)}(a, b)
 end
 
+"""
+    allocate_magnetic_buffer(backend, grid::UniformGrid{D, FT}, lat_m::VelocitySet{D, Qm, FT}, ::Val{C_mag})
+
+Allocate a double-buffered [`MagneticPopulationBuffer`](@ref) on `backend` with shape
+`(grid.N_tot..., Qm, C_mag)`.
+"""
 function allocate_magnetic_buffer(
         backend, grid::UniformGrid{D, FT}, ::VelocitySet{D, Qm, FT}, ::Val{C_mag}
     ) where {D, Qm, FT, C_mag}
@@ -135,6 +160,13 @@ function allocate_magnetic_buffer(
     return MagneticPopulationBuffer{D, Qm, C_mag, FT, typeof(a)}(a, b)
 end
 
+"""
+    allocate_macroscopic_fields(backend, grid::UniformGrid{D, FT}, ::Val{C}; kwargs...)
+
+Allocate a [`MacroscopicFields`](@ref) struct on `backend`, allocating optional fields
+(`T`, `E_tot`, `B`, `B0`, `psi`, `sensor`) only when enabled and empty `0`-length sentinels
+otherwise.
+"""
 function allocate_macroscopic_fields(
         backend,
         grid::UniformGrid{D, FT},
@@ -165,6 +197,12 @@ function allocate_macroscopic_fields(
     )
 end
 
+"""
+    allocate_state_bundle(backend, grid, lat_f, ::Val{C}; kwargs...)
+
+Allocate the complete [`StateBundle`](@ref) (populations `f`, optional transverse `phi`,
+total energy `h`, magnetic `g`, and macroscopic fields) on `backend`.
+"""
 function allocate_state_bundle(
         backend,
         grid::UniformGrid{D, FT},

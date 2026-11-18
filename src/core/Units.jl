@@ -257,23 +257,78 @@ function lbm_units_mhd(
     )
 end
 
+"""
+    to_physical_velocity(u_lat, u::LBMUnits)
+
+Convert lattice velocity `u_lat` (`dx_lat/dt_lat`) to physical units (`u_lat * dx / dt`).
+"""
 @inline to_physical_velocity(u_lat::Real, u::LBMUnits{FT}) where {FT} = FT(u_lat) * u.c_lat
+
+"""
+    to_lattice_velocity(u_phys, u::LBMUnits)
+
+Convert physical velocity `u_phys` to lattice units (`u_phys * dt / dx`).
+"""
 @inline to_lattice_velocity(u_phys::Real, u::LBMUnits{FT}) where {FT} = FT(u_phys) / u.c_lat
 
+"""
+    to_physical_length(x_lat, u::LBMUnits)
+
+Convert lattice length `x_lat` (grid cells) to physical units (`x_lat * dx`).
+"""
 @inline to_physical_length(x_lat::Real, u::LBMUnits{FT}) where {FT} = FT(x_lat) * u.dx
+
+"""
+    to_lattice_length(x_phys, u::LBMUnits)
+
+Convert physical length `x_phys` to lattice cells (`x_phys / dx`).
+"""
 @inline to_lattice_length(x_phys::Real, u::LBMUnits{FT}) where {FT} = FT(x_phys) / u.dx
 
+"""
+    to_physical_time(t_lat, u::LBMUnits)
+
+Convert lattice step count/time `t_lat` to physical time (`t_lat * dt`).
+"""
 @inline to_physical_time(t_lat::Real, u::LBMUnits{FT}) where {FT} = FT(t_lat) * u.dt
+
+"""
+    to_lattice_time(t_phys, u::LBMUnits)
+
+Convert physical time `t_phys` to lattice time units (`t_phys / dt`).
+"""
 @inline to_lattice_time(t_phys::Real, u::LBMUnits{FT}) where {FT} = FT(t_phys) / u.dt
 
 @inline function _b_scale(u::LBMUnits{FT}) where {FT}
     return sqrt((u.mu0_phys / u.mu0_lat) * u.rho_phys) * u.c_lat
 end
 
+"""
+    to_physical_B(B_lat, u::LBMUnits)
+
+Convert lattice magnetic field `B_lat` to physical units using Alfvén-velocity scaling.
+"""
 @inline to_physical_B(B_lat::Real, u::LBMUnits{FT}) where {FT} = FT(B_lat) * _b_scale(u)
+
+"""
+    to_lattice_B(B_phys, u::LBMUnits)
+
+Convert physical magnetic field `B_phys` to lattice units using Alfvén-velocity scaling.
+"""
 @inline to_lattice_B(B_phys::Real, u::LBMUnits{FT}) where {FT} = FT(B_phys) / _b_scale(u)
 
+"""
+    to_physical_pressure(p_lat, u::LBMUnits)
+
+Convert lattice pressure `p_lat` to physical pressure (`p_lat * rho_phys * (dx / dt)^2`).
+"""
 @inline to_physical_pressure(p_lat::Real, u::LBMUnits{FT}) where {FT} = FT(p_lat) * u.rho_phys * (u.c_lat^2)
+
+"""
+    to_lattice_pressure(p_phys, u::LBMUnits)
+
+Convert physical pressure `p_phys` to lattice pressure (`p_phys / (rho_phys * (dx / dt)^2)`).
+"""
 @inline to_lattice_pressure(p_phys::Real, u::LBMUnits{FT}) where {FT} = FT(p_phys) / (u.rho_phys * (u.c_lat^2))
 
 end # module Units

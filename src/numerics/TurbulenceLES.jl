@@ -2,6 +2,12 @@ module TurbulenceLES
 
 export AbstractTurbulenceModel, NoTurbulenceModel, SmagorinskyLES, effective_tau
 
+"""
+    AbstractTurbulenceModel
+
+Abstract supertype for subgrid-scale turbulence closures (`NoTurbulenceModel`,
+`SmagorinskyLES`).
+"""
 abstract type AbstractTurbulenceModel end
 
 """

@@ -1,0 +1,75 @@
+name: Documentation
+
+on:
+  push:
+    branches:
+      - main
+    tags: ['*']
+    paths:
+      - 'docs/**'
+      - 'examples/**'
+      - 'src/**'
+      - 'Project.toml'
+      - '.github/workflows/docs.yml'
+  pull_request:
+    paths:
+      - 'docs/**'
+      - 'examples/**'
+      - '.github/workflows/docs.yml'
+  workflow_dispatch:
+    inputs:
+      regenerate_figures:
+        description: 'Re-run demos and rewrite docs/src/assets/figures (slow; commit the result)'
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  actions: write
+  contents: write
+  pull-requests: read
+  statuses: write
+
+jobs:
+  docs:
+    name: Documentation
+    runs-on: ubuntu-latest
+    env:
+      JULIA_NUM_THREADS: auto
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: '1'
+
+      - uses: julia-actions/cache@v2
+
+      - name: Install dependencies
+        run: |
+          julia --project=docs/ -e '
+            using Pkg
+            Pkg.develop(PackageSpec(path=pwd()))
+            Pkg.instantiate()'
+
+      - name: Documentation gates (claims, registry, tables, API coverage, figures)
+        run: |
+          julia --project=. docs/check_claims.jl
+          julia --project=. docs/check_pages.jl
+          julia --project=. docs/check_tables.jl
+          julia --project=docs/ docs/check_api_coverage.jl
+          julia --project=. docs/check_figures.jl
+
+      - name: Regenerate figures (manual only)
+        if: github.event_name == 'workflow_dispatch' && inputs.regenerate_figures
+        run: |
+          julia --project=docs/ docs/generate_figures.jl
+
+      - name: Build and deploy
+        env:
+          CI: 'true'
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: julia --project=docs/ docs/make.jl

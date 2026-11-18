@@ -20,6 +20,12 @@ export AbstractVelocitySet,
     hermite2,
     hermite3
 
+"""
+    AbstractVelocitySet{D, Q, FT<:AbstractFloat}
+
+Abstract supertype for compile-time parameterized discrete velocity sets in `D` spatial
+dimensions with `Q` lattice velocities.
+"""
 abstract type AbstractVelocitySet{D, Q, FT <: AbstractFloat} end
 
 """
@@ -41,14 +47,43 @@ struct VelocitySet{D, Q, FT <: AbstractFloat, Name, DQ, QQ} <: AbstractVelocityS
     M_inv::SMatrix{Q, Q, FT, QQ}
 end
 
+"""
+    spatial_dim(lat::AbstractVelocitySet) -> Int
+
+Return the compile-time spatial dimension `D` of lattice velocity set `lat`.
+"""
 @inline spatial_dim(::AbstractVelocitySet{D}) where {D} = D
+
+"""
+    n_velocities(lat::AbstractVelocitySet) -> Int
+
+Return the number of discrete velocities `Q` in lattice velocity set `lat`.
+"""
 @inline n_velocities(::AbstractVelocitySet{D, Q}) where {D, Q} = Q
+
+"""
+    halo_width(lat::VelocitySet) -> Int
+
+Return the ghost halo width required by stencil `lat` (`1` for standard nearest-neighbor
+lattices).
+"""
 @inline halo_width(lat::VelocitySet) = lat.halo
 
+"""
+    hermite2(lat::VelocitySet{D, Q, FT}, i::Int, α::Int, β::Int) -> FT
+
+Evaluate the second-order discrete Hermite polynomial `H_{i,αβ}^{(2)} = c_{iα} c_{iβ} - cs^2 δ_{αβ}`.
+"""
 @inline function hermite2(lat::VelocitySet{D, Q, FT}, i::Int, α::Int, β::Int) where {D, Q, FT}
     @inbounds return FT(lat.c[α, i] * lat.c[β, i]) - (α == β ? lat.cs2 : zero(FT))
 end
 
+"""
+    hermite3(lat::VelocitySet{D, Q, FT}, i::Int, α::Int, β::Int, γ::Int) -> FT
+
+Evaluate the third-order discrete Hermite polynomial `H_{i,αβγ}^{(3)}` used for HRR and
+compressible equilibrium/off-equilibrium reconstructions.
+"""
 @inline function hermite3(
         lat::VelocitySet{D, Q, FT}, i::Int, α::Int, β::Int, γ::Int
     ) where {D, Q, FT}

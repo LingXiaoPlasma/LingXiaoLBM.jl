@@ -36,6 +36,12 @@ export AbstractCollisionModel,
     collide_magnetic,
     collide_energy
 
+"""
+    AbstractCollisionModel{FT<:AbstractFloat}
+
+Abstract supertype for LBM collision operators (`BGKCollision`, `TRTCollision`,
+`MRTCollision`, `HRRCollision`).
+"""
 abstract type AbstractCollisionModel{FT <: AbstractFloat} end
 
 """
@@ -123,11 +129,28 @@ end
 HRRCollision(; tau::Real = 0.8, sigma::Real = 0.98, FT::Type{<:AbstractFloat} = Float64) =
     HRRCollision(tau; sigma = sigma, FT = FT)
 
+"""
+    needs_grad_u(coll::AbstractCollisionModel) -> Bool
+
+Return `true` when `coll` requires precomputed spatial velocity gradients `∇u` (`HRRCollision`).
+"""
 @inline needs_grad_u(::AbstractCollisionModel) = false
 @inline needs_grad_u(::HRRCollision) = true
 
+"""
+    collision_tau(coll::AbstractCollisionModel)
+
+Return the primary hydrodynamic shear relaxation time `τ` of collision operator `coll`.
+"""
 @inline collision_tau(c::AbstractCollisionModel) = c.tau
 
+"""
+    mrt_rates(coll::MRTCollision{FT}, lat::VelocitySet{D, Q, FT}, omega_shear::FT) -> SVector{Q, FT}
+
+Return the per-mode relaxation-rate vector in moment space (zero for conserved moments,
+`omega_bulk` for trace/bulk stress, `omega_shear` for shear stress, and `s_ghost` for
+higher-order ghost modes).
+"""
 @inline function mrt_rates(
         coll::MRTCollision{FT}, ::VelocitySet{D, Q, FT}, omega_shear::FT
     ) where {D, Q, FT}
@@ -182,6 +205,14 @@ end
 # ------------------------------------------------------------------------------
 # BGK collision
 # ------------------------------------------------------------------------------
+"""
+    collide_cell(coll, lat, f_loc, rho, u, p, B, B0, inv_mu0, F, grad_u, forcing, scheme, les) -> SVector{Q, FT}
+
+Evaluate single-cell post-collision hydrodynamic populations `f*` using the collision
+operator `coll` (`BGKCollision`, `TRTCollision`, `MRTCollision`, or `HRRCollision`),
+optionally incorporating Smagorinsky LES eddy viscosity and body-force terms (`GuoForcing`
+or `EDMForcing`).
+"""
 @inline function collide_cell(
         coll::BGKCollision{FT},
         lat::VelocitySet{D, Q, FT},
