@@ -1,6 +1,6 @@
 name = "LBM"
 uuid = "15fcfd76-43dc-4eac-bf9f-42c776f6f5fa"
-version = "0.1.0-DEV"
+version = "0.1.0"
 authors = ["Hongyang Zhou <hyzhou@umich.edu> and contributors"]
 
 [deps]

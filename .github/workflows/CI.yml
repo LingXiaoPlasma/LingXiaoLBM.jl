@@ -7,6 +7,9 @@ on:
     tags: ['*']
   pull_request:
   workflow_dispatch:
+  schedule:
+    # Weekly: execute every example script in smoke mode.
+    - cron: '0 6 * * 1'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -46,6 +49,37 @@ jobs:
       - uses: julia-actions/julia-buildpkg@v1
       - uses: julia-actions/julia-runtest@v1
 
+  docs-check:
+    name: Documentation integrity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: '1'
+      - uses: julia-actions/cache@v2
+      - uses: julia-actions/julia-buildpkg@v1
+      - name: Claims, registry, docstrings, snippets, figures
+        run: julia --project=. test/test_docs.jl
+        continue-on-error: false
+      - name: Figure provenance (hashes only, no simulation)
+        run: julia --project=. docs/check_figures.jl
+        continue-on-error: false
+
+  examples-smoke:
+    name: Example scripts (weekly)
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: '1'
+      - uses: julia-actions/cache@v2
+      - uses: julia-actions/julia-buildpkg@v1
+      - name: Run every example in smoke mode
+        run: julia --project=. docs/run_examples.jl
+
   jet:
     name: JET type stability (advisory)
     runs-on: ubuntu-latest
@@ -58,4 +92,4 @@ jobs:
       - uses: julia-actions/cache@v2
       - name: Run JET report
         run: |
-          julia -e 'using Pkg; Pkg.activate(; temp = true); Pkg.develop(path = "."); Pkg.add("JET"); include("test/jet_check.jl")'
+          julia -e 'using Pkg; Pkg.activate(; temp = true); Pkg.develop(path = "."); Pkg.add(["JET", "KernelAbstractions"]); include("test/jet_check.jl")'
