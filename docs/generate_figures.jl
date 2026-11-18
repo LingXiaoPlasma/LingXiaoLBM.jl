@@ -12,29 +12,29 @@ set_theme!(
     merge(
         theme_latexfonts(),
         Theme(;
-            fontsize = 17,
-            figure_padding = 14,
+            fontsize = 20,
+            figure_padding = 18,
             Axis = (;
                 titlefont = :regular,
-                titlesize = 18,
-                xlabelsize = 17,
-                ylabelsize = 17,
-                xticklabelsize = 15,
-                yticklabelsize = 15,
+                titlesize = 22,
+                xlabelsize = 21,
+                ylabelsize = 21,
+                xticklabelsize = 18,
+                yticklabelsize = 18,
                 xgridvisible = true,
                 ygridvisible = true,
-                spinewidth = 1.1,
+                spinewidth = 1.2,
             ),
             Legend = (;
-                labelsize = 14,
-                patchsize = (22, 12),
+                labelsize = 17,
+                patchsize = (24, 14),
                 framecolor = (:black, 0.65),
             ),
             Colorbar = (;
-                labelsize = 17,
-                ticklabelsize = 15,
-                width = 14,
-                spinewidth = 1.0,
+                labelsize = 21,
+                ticklabelsize = 18,
+                width = 16,
+                spinewidth = 1.1,
             ),
         ),
     ),
@@ -97,7 +97,7 @@ function generate_poiseuille_hartmann()
     eta_h = lat_mh.cs2 * (tau_m - 0.5)
     s_coord = [(j - 0.5 - L_half) / L_half for j in 1:Ny_h]
 
-    fig = Figure(; size = (1080, 440))
+    fig = Figure(; size = (1160, 480))
     ax1 = Axis(
         fig[1, 1];
         title = "2D Poiseuille & 1D2C Insulating Hartmann",
@@ -190,9 +190,9 @@ function generate_poiseuille_hartmann()
         scatter!(ax2, s_coord[1:4:end], (B_c ./ b_norm)[1:4:end]; color = colors[idx], markersize = 6)
     end
 
-    axislegend(ax1; position = :cb, labelsize = 13, nbanks = 2, backgroundcolor = (:white, 0.85))
-    axislegend(ax2; position = :rt, labelsize = 14, backgroundcolor = (:white, 0.85))
-    colgap!(fig.layout, 1, 24)
+    axislegend(ax1; position = :cb, labelsize = 16, nbanks = 1, backgroundcolor = (:white, 0.88))
+    axislegend(ax2; position = :rt, labelsize = 17, backgroundcolor = (:white, 0.88))
+    colgap!(fig.layout, 1, 28)
     _save_fig(fig, "fig_poiseuille_hartmann")
     GC.gc()
     return nothing
@@ -244,19 +244,20 @@ function generate_alfven_dispersion()
     Jz_num = vec(J_field[:, 3])
     Jz_ex = [-k_phys * Bz_t2[j] for j in 1:Nx]
 
-    fig = Figure(; size = (1060, 420))
+    fig = Figure(; size = (1140, 460))
     ax1 = Axis(fig[1, 1]; title = L"1D3C Alfvén Wave $B_1$ Propagation", xlabel = L"x", ylabel = L"B_1 / \delta")
     lines!(ax1, x, By_t1 ./ delta; color = :royalblue, linewidth = 2, label = L"$B_y$ ($t_1$)")
     lines!(ax1, x, Bz_t1 ./ delta; color = :royalblue, linestyle = :dash, linewidth = 2, label = L"$B_z$ ($t_1$)")
     lines!(ax1, x, By_t2 ./ delta; color = :crimson, linewidth = 2, label = L"$B_y$ ($t_2 = t_1 + T/4$)")
     lines!(ax1, x, Bz_t2 ./ delta; color = :crimson, linestyle = :dash, linewidth = 2, label = L"$B_z$ ($t_2 = t_1 + T/4$)")
-    axislegend(ax1; position = :rt, labelsize = 13, nbanks = 2, backgroundcolor = (:white, 0.72))
+    ylims!(ax1, -1.15, 1.48)
+    axislegend(ax1; position = :rt, labelsize = 16, nbanks = 2, backgroundcolor = (:white, 0.85))
 
     ax2 = Axis(fig[1, 2]; title = L"Out-of-Plane Current $J_z = \partial_x B_y$", xlabel = L"x", ylabel = L"J_z")
     lines!(ax2, x, Jz_ex; color = :black, linewidth = 2, label = L"Analytic $\partial_x B_y$")
     scatter!(ax2, x[1:2:end], Jz_num[1:2:end]; color = :darkorange, markersize = 7, label = L"LBM diagnosed $J_z$")
-    axislegend(ax2; position = :rb, labelsize = 14, backgroundcolor = (:white, 0.85))
-    colgap!(fig.layout, 1, 24)
+    axislegend(ax2; position = :lb, labelsize = 17, backgroundcolor = (:white, 0.88))
+    colgap!(fig.layout, 1, 28)
 
     _save_fig(fig, "fig_alfven_dispersion")
     GC.gc()
@@ -617,30 +618,31 @@ function generate_sod_briowu_shocks()
     By_bw = vec(sim_bw.state.fields.B[ir_bw..., 2]) .* Su_bw
     rho_bw_ex, By_bw_ex = _exact_briowu(x_bw, t_bw; gamma = 2.0, Bx = 0.75)
 
-    fig = Figure(; size = (1080, 700))
+    fig = Figure(; size = (1240, 760))
     ax1 = Axis(fig[1, 1]; title = L"Sod Shock Tube ($t = 0.2$): Density $\rho$", xlabel = L"x", ylabel = L"\rho")
     lines!(ax1, x_s, rho_ex; color = :black, linestyle = :dash, linewidth = 2, label = "Exact Riemann")
     lines!(ax1, x_s, rho_s; color = :royalblue, linewidth = 2, label = L"LBM ($N_x = 240$)")
-    axislegend(ax1; position = :rt, labelsize = 14, backgroundcolor = (:white, 0.85))
+    axislegend(ax1; position = :rt, labelsize = 17, backgroundcolor = (:white, 0.85))
 
     ax2 = Axis(fig[1, 2]; title = "Sod Shock Tube: Velocity & Shock Sensor", xlabel = L"x", ylabel = L"u_x / s")
     lines!(ax2, x_s, u_ex; color = :black, linestyle = :dash, linewidth = 2, label = L"Exact $u_x$")
     lines!(ax2, x_s, u_s; color = :teal, linewidth = 2, label = L"LBM $u_x$")
     lines!(ax2, x_s, s_s; color = :crimson, linewidth = 1.5, label = "Shock sensor")
-    axislegend(ax2; position = :lt, labelsize = 14, backgroundcolor = (:white, 0.85))
+    ylims!(ax2, -0.04, 1.08)
+    axislegend(ax2; position = :lt, labelsize = 16, backgroundcolor = (:white, 0.85))
 
     ax3 = Axis(fig[2, 1]; title = L"Brio-Wu MHD Shock Tube ($t = 0.1$): Density $\rho$", xlabel = L"x", ylabel = L"\rho")
     lines!(ax3, x_bw, rho_bw_ex; color = :black, linestyle = :dash, linewidth = 2, label = "Coplanar Riemann")
     lines!(ax3, x_bw, rho_bw; color = :royalblue, linewidth = 2, label = L"LBM ($N_x = 400,\; \gamma = 2$)")
-    axislegend(ax3; position = :rt, labelsize = 14, backgroundcolor = (:white, 0.85))
+    axislegend(ax3; position = :rt, labelsize = 17, backgroundcolor = (:white, 0.85))
 
     ax4 = Axis(fig[2, 2]; title = L"Brio-Wu MHD Shock Tube: Transverse Magnetic $B_y$", xlabel = L"x", ylabel = L"B_y")
     lines!(ax4, x_bw, By_bw_ex; color = :black, linestyle = :dash, linewidth = 2, label = "Coplanar Riemann")
     lines!(ax4, x_bw, By_bw; color = :darkorange, linewidth = 2, label = L"LBM $B_y$ ($N_x = 400$)")
-    axislegend(ax4; position = :rt, labelsize = 14, backgroundcolor = (:white, 0.85))
+    axislegend(ax4; position = :rt, labelsize = 17, backgroundcolor = (:white, 0.85))
 
-    colgap!(fig.layout, 1, 24)
-    rowgap!(fig.layout, 1, 20)
+    colgap!(fig.layout, 1, 28)
+    rowgap!(fig.layout, 1, 24)
     _save_fig(fig, "fig_sod_briowu_shocks")
     GC.gc()
     return nothing
@@ -689,7 +691,7 @@ function generate_orszag_tang_2d()
     rho = Array(sim.state.fields.rho[ir...])
     Jz = Array(compute_current_density_field(sim)[:, :, 3])
 
-    fig = Figure(; size = (1020, 440))
+    fig = Figure(; size = (1120, 480))
     ax1 = Axis(fig[1, 1]; title = L"Orszag-Tang ($96^2$, GLM): Density $\rho$", xlabel = L"x", ylabel = L"y", aspect = DataAspect())
     hm1 = heatmap!(ax1, x, y, rho; colormap = :viridis)
     Colorbar(fig[1, 2], hm1)
@@ -702,7 +704,7 @@ function generate_orszag_tang_2d()
     colsize!(fig.layout, 1, Aspect(1, 1.0))
     colsize!(fig.layout, 3, Aspect(1, 1.0))
     colgap!(fig.layout, 1, 8)
-    colgap!(fig.layout, 2, 30)
+    colgap!(fig.layout, 2, 34)
     colgap!(fig.layout, 3, 8)
     resize_to_layout!(fig)
 
@@ -758,17 +760,16 @@ function generate_cylinder_wake()
     mask = Array(sim.obstacles.solid_mask[ir...])
     speed_plot = [mask[i, j] ? NaN : speed[i, j] for i in 1:N[1], j in 1:N[2]]
 
-    fig = Figure(; size = (1060, 480))
+    fig = Figure(; size = (1120, 500))
     ax1 = Axis(
         fig[1, 1];
         title = L"2D Channel Cylinder Flow ($\mathrm{Re} = 20$, Curved Bouzidi): $|\mathbf{u}| / U_{\mathrm{max}}$",
-        xlabel = L"x",
         ylabel = L"y",
-        aspect = DataAspect(),
     )
     hm = heatmap!(ax1, x, y, speed_plot; colormap = :plasma)
     theta = range(0, 2 * pi; length = 120)
     lines!(ax1, xc .+ R .* cos.(theta), yc .+ R .* sin.(theta); color = :white, linewidth = 2)
+    ylims!(ax1, 0.0, H)
     Colorbar(fig[1, 2], hm)
 
     j_mid = cld(N[2], 2)
@@ -780,9 +781,12 @@ function generate_cylinder_wake()
     )
     lines!(ax2, x, [mask[i, j_mid] ? NaN : ux[i, j_mid] / U_max for i in 1:N[1]]; color = :royalblue, linewidth = 2)
     hlines!(ax2, [0.0]; color = :black, linestyle = :dash, linewidth = 1)
+    linkxaxes!(ax1, ax2)
+    xlims!(ax2, 0.0, L)
+    hidexdecorations!(ax1; grid = false, ticks = false)
     rowsize!(fig.layout, 1, Aspect(1, H / L))
-    colgap!(fig.layout, 1, 10)
-    rowgap!(fig.layout, 1, 18)
+    colgap!(fig.layout, 1, 12)
+    rowgap!(fig.layout, 1, 16)
 
     _save_fig(fig, "fig_cylinder_wake")
     GC.gc()
@@ -843,7 +847,7 @@ function generate_harris_reconnection()
     y = [cell_coord(sim.grid, 2, iy) for iy in 1:N[2]]
     Jz = Array(compute_current_density_field(sim)[:, :, 3])
 
-    fig = Figure(; size = (1120, 410))
+    fig = Figure(; size = (1280, 440))
     ax1 = Axis(
         fig[1, 1];
         title = L"Harris Sheet Reconnection ($96 \times 48$): Current $J_z$",
@@ -860,7 +864,7 @@ function generate_harris_reconnection()
     scatter!(ax2, ts, fluxes; color = :royalblue, markersize = 8)
     colsize!(fig.layout, 1, Aspect(1, Lx / Ly))
     colgap!(fig.layout, 1, 10)
-    colgap!(fig.layout, 2, 30)
+    colgap!(fig.layout, 2, 34)
 
     _save_fig(fig, "fig_harris_reconnection")
     GC.gc()
@@ -945,7 +949,7 @@ function generate_magnetized_bow_shock()
     ]
     Bmag_clamped = clamp.(Bmag, 0.0, 0.15)
 
-    fig = Figure(; size = (1100, 440))
+    fig = Figure(; size = (1180, 480))
     theta = range(0, 2 * pi; length = 120)
     ax1 = Axis(
         fig[1, 1];
@@ -973,7 +977,7 @@ function generate_magnetized_bow_shock()
     colsize!(fig.layout, 1, Aspect(1, data_aspect))
     colsize!(fig.layout, 3, Aspect(1, data_aspect))
     colgap!(fig.layout, 1, 10)
-    colgap!(fig.layout, 2, 30)
+    colgap!(fig.layout, 2, 36)
     colgap!(fig.layout, 3, 10)
     resize_to_layout!(fig)
 
@@ -987,7 +991,7 @@ end
 # ------------------------------------------------------------------------------
 function generate_mpi_performance_summary()
     # Exact M19 measurements from benchmark/cpu_kernels.jl, gpu_kernels.jl, mpi_scaling.jl
-    fig = Figure(; size = (1120, 450))
+    fig = Figure(; size = (1180, 490))
 
     labels = [
         "Iso Hydro\n(D3Q19)",
@@ -1003,10 +1007,10 @@ function generate_mpi_performance_summary()
         fig[1, 1];
         title = "3D3C Measured Throughput (CPU vs RTX 5070)",
         xticks = (1:3, labels),
-        xticklabelsize = 14,
+        xticklabelsize = 16,
         ylabel = "MLUPS",
         yscale = log10,
-        limits = (nothing, (0.2, 500.0)),
+        limits = (nothing, (0.2, 800.0)),
     )
     xs = collect(1:3)
     w = 0.18
@@ -1014,7 +1018,7 @@ function generate_mpi_performance_summary()
     barplot!(ax1, xs .- 0.5w, cpu_4t; fillto = 0.2, width = w, color = :royalblue, label = "CPU 4T FP64")
     barplot!(ax1, xs .+ 0.5w, gpu_fp64; fillto = 0.2, width = w, color = :darkorange, label = "GPU FP64")
     barplot!(ax1, xs .+ 1.5w, gpu_fp32; fillto = 0.2, width = w, color = :crimson, label = "GPU FP32")
-    axislegend(ax1; position = :rt, labelsize = 13, nbanks = 2, backgroundcolor = (:white, 0.85))
+    axislegend(ax1; position = :rt, labelsize = 16, nbanks = 2, backgroundcolor = (:white, 0.88))
 
     ranks = [1, 2, 4]
     strong_2d = [100.0, 102.4, 93.6]
@@ -1027,7 +1031,7 @@ function generate_mpi_performance_summary()
         xlabel = L"MPI Ranks ($n$)",
         ylabel = "Parallel Efficiency (%)",
         xticks = ranks,
-        limits = (nothing, (70, 110)),
+        limits = (nothing, (68, 110)),
     )
     lines!(ax2, ranks, strong_2d; color = :royalblue, linewidth = 2, label = L"Strong 2D2C ($256^2$)")
     scatter!(ax2, ranks, strong_2d; color = :royalblue, markersize = 7)
@@ -1037,8 +1041,8 @@ function generate_mpi_performance_summary()
     scatter!(ax2, ranks, weak_2d; color = :teal, markersize = 7)
     lines!(ax2, ranks, weak_3d; color = :crimson, linestyle = :dash, linewidth = 2, label = L"Weak 3D3C ($24^3$/rank)")
     scatter!(ax2, ranks, weak_3d; color = :crimson, markersize = 7)
-    axislegend(ax2; position = :lb, labelsize = 13, backgroundcolor = (:white, 0.85))
-    colgap!(fig.layout, 1, 24)
+    axislegend(ax2; position = :lb, labelsize = 16, backgroundcolor = (:white, 0.88))
+    colgap!(fig.layout, 1, 30)
 
     _save_fig(fig, "fig_mpi_performance_summary")
     GC.gc()
