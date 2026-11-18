@@ -326,6 +326,236 @@ function _exact_sod(x::AbstractVector{Float64}, t::Float64; gamma = 1.4)
     return rho_ex, u_ex, p_ex
 end
 
+function _bw_solve_linear(A::Matrix{Float64}, b::Vector{Float64})
+    n = length(b)
+    M = hcat(A, b)
+    for k in 1:n
+        piv = k
+        for i in (k + 1):n
+            abs(M[i, k]) > abs(M[piv, k]) && (piv = i)
+        end
+        if piv != k
+            for j in k:(n + 1)
+                M[k, j], M[piv, j] = M[piv, j], M[k, j]
+            end
+        end
+        inv_d = 1.0 / M[k, k]
+        for i in (k + 1):n
+            fac = M[i, k] * inv_d
+            for j in k:(n + 1)
+                M[i, j] -= fac * M[k, j]
+            end
+        end
+    end
+    x = zeros(n)
+    for i in n:-1:1
+        s = M[i, n + 1]
+        for j in (i + 1):n
+            s -= M[i, j] * x[j]
+        end
+        x[i] = s / M[i, i]
+    end
+    return x
+end
+
+@inline function _bw_speeds(rho::Float64, p::Float64, By::Float64, gamma::Float64, Bx::Float64)
+    a2 = gamma * p / rho
+    cax2 = Bx * Bx / rho
+    ca2 = (Bx * Bx + By * By) / rho
+    disc = sqrt(max((a2 + ca2)^2 - 4.0 * a2 * cax2, 0.0))
+    cf = sqrt(0.5 * (a2 + ca2 + disc))
+    cs = sqrt(max(0.5 * (a2 + ca2 - disc), 0.0))
+    return cf, cs
+end
+
+function _bw_integrate_raref(
+        W0::NTuple{5, Float64}, rho_end::Float64;
+        sigma::Float64, fast::Bool, gamma::Float64 = 2.0, Bx::Float64 = 0.75,
+        nsub::Int = 400, record::Bool = false,
+    )
+    rho, ux, uy, p, By = W0
+    K = p / rho^gamma
+    drho = (rho_end - rho) / nsub
+    xis = record ? Vector{Float64}(undef, nsub + 1) : Float64[]
+    rhos = record ? Vector{Float64}(undef, nsub + 1) : Float64[]
+    Bys = record ? Vector{Float64}(undef, nsub + 1) : Float64[]
+    if record
+        cf0, cs0 = _bw_speeds(rho, p, By, gamma, Bx)
+        xis[1] = ux + sigma * (fast ? cf0 : cs0)
+        rhos[1] = rho
+        Bys[1] = By
+    end
+    for k in 1:nsub
+        function rhs(r, by)
+            pr = K * r^gamma
+            cf, cs = _bw_speeds(r, pr, by, gamma, Bx)
+            c = fast ? cf : cs
+            dux = sigma * c / r
+            cax2 = Bx * Bx / r
+            dby = (c * c * by) / (r * (c * c - cax2))
+            duy = -sigma * Bx * dby / (r * c)
+            return dux, duy, dby
+        end
+        k1_ux, k1_uy, k1_by = rhs(rho, By)
+        rm = rho + 0.5 * drho
+        k2_ux, k2_uy, k2_by = rhs(rm, By + 0.5 * drho * k1_by)
+        k3_ux, k3_uy, k3_by = rhs(rm, By + 0.5 * drho * k2_by)
+        rn = rho + drho
+        k4_ux, k4_uy, k4_by = rhs(rn, By + drho * k3_by)
+        ux += (drho / 6.0) * (k1_ux + 2.0 * k2_ux + 2.0 * k3_ux + k4_ux)
+        uy += (drho / 6.0) * (k1_uy + 2.0 * k2_uy + 2.0 * k3_uy + k4_uy)
+        By += (drho / 6.0) * (k1_by + 2.0 * k2_by + 2.0 * k3_by + k4_by)
+        rho = rn
+        p = K * rho^gamma
+        if record
+            cfk, csk = _bw_speeds(rho, p, By, gamma, Bx)
+            xis[k + 1] = ux + sigma * (fast ? cfk : csk)
+            rhos[k + 1] = rho
+            Bys[k + 1] = By
+        end
+    end
+    return (rho, ux, uy, p, By), xis, rhos, Bys
+end
+
+function _bw_rh_jump(
+        Wa::NTuple{5, Float64}, m::Float64, rho_b::Float64, gamma::Float64, Bx::Float64,
+    )
+    rho_a, uxa, uya, pa, Bya = Wa
+    S = uxa - m / rho_a
+    ta = 1.0 / rho_a
+    tb = 1.0 / rho_b
+    uxb = S + m * tb
+    Byb = ((m * m * ta - Bx * Bx) / (m * m * tb - Bx * Bx)) * Bya
+    uyb = uya + (m / Bx) * (tb * Byb - ta * Bya)
+    pb = pa + m * m * (ta - tb) + 0.5 * (Bya * Bya - Byb * Byb)
+    Wb = (rho_b, uxb, uyb, pb, Byb)
+    Ea = pa / (gamma - 1.0) + 0.5 * rho_a * (uxa^2 + uya^2) + 0.5 * (Bx^2 + Bya^2)
+    FEa = uxa * (Ea + pa + 0.5 * (Bx^2 + Bya^2)) - Bx * (uxa * Bx + uya * Bya)
+    Eb = pb / (gamma - 1.0) + 0.5 * rho_b * (uxb^2 + uyb^2) + 0.5 * (Bx^2 + Byb^2)
+    FEb = uxb * (Eb + pb + 0.5 * (Bx^2 + Byb^2)) - Bx * (uxb * Bx + uyb * Byb)
+    return Wb, S, (FEb - FEa) - S * (Eb - Ea)
+end
+
+function _bw_sonic_ishock(W1::NTuple{5, Float64}, gamma::Float64, Bx::Float64)
+    rho1 = W1[1]
+    v = [0.35, 0.82]
+    for _ in 1:40
+        function f2(q)
+            m = Bx * sqrt(rho1 + q[1] * (q[2] - rho1))
+            Ws, Ss, resE = _bw_rh_jump(W1, m, q[2], gamma, Bx)
+            _, cs_s = _bw_speeds(Ws[1], max(Ws[4], 1.0e-12), Ws[5], gamma, Bx)
+            return [resE, (Ws[2] - Ss) - cs_s]
+        end
+        fv = f2(v)
+        hypot(fv[1], fv[2]) < 1.0e-13 && break
+        J = zeros(2, 2)
+        for j in 1:2
+            eps = 1.0e-8
+            vp = copy(v)
+            vp[j] += eps
+            J[:, j] = (f2(vp) .- fv) ./ eps
+        end
+        dv = _bw_solve_linear(J, fv)
+        v[1] = clamp(v[1] - dv[1], 0.01, 0.99)
+        v[2] = max(rho1 + 0.01, v[2] - dv[2])
+    end
+    m = Bx * sqrt(rho1 + v[1] * (v[2] - rho1))
+    Ws, Ss, _ = _bw_rh_jump(W1, m, v[2], gamma, Bx)
+    return Ws, Ss
+end
+
+function _bw_right_slow_shock(W3::NTuple{5, Float64}, rho_2R::Float64, gamma::Float64, Bx::Float64)
+    m = -0.22
+    for _ in 1:40
+        Wb, S, resE = _bw_rh_jump(W3, m, rho_2R, gamma, Bx)
+        abs(resE) < 1.0e-13 && return Wb, S
+        eps = 1.0e-8
+        _, _, resEp = _bw_rh_jump(W3, m + eps, rho_2R, gamma, Bx)
+        m -= resE / ((resEp - resE) / eps)
+    end
+    Wb, S, _ = _bw_rh_jump(W3, m, rho_2R, gamma, Bx)
+    return Wb, S
+end
+
+function _interp_asc(xis::Vector{Float64}, vals::Vector{Float64}, xi::Float64)
+    k = searchsortedlast(xis, xi)
+    k <= 0 && return vals[1]
+    k >= length(xis) && return vals[end]
+    t = (xi - xis[k]) / (xis[k + 1] - xis[k])
+    return vals[k] + t * (vals[k + 1] - vals[k])
+end
+
+function _exact_briowu(x::AbstractVector{Float64}, t::Float64; gamma = 2.0, Bx = 0.75)
+    WL = (1.0, 0.0, 0.0, 1.0, 1.0)
+    WR = (0.125, 0.0, 0.0, 0.1, -1.0)
+    z = [0.676, 0.695, 0.117, 0.240]
+    for _ in 1:40
+        function res4(q)
+            W1, _, _, _ = _bw_integrate_raref(WL, q[1]; sigma = -1.0, fast = true, gamma = gamma, Bx = Bx)
+            Ws, _ = _bw_sonic_ishock(W1, gamma, Bx)
+            W2L, _, _, _ = _bw_integrate_raref(Ws, q[2]; sigma = -1.0, fast = false, gamma = gamma, Bx = Bx)
+            W3, _, _, _ = _bw_integrate_raref(WR, q[3]; sigma = 1.0, fast = true, gamma = gamma, Bx = Bx)
+            W2R, _ = _bw_right_slow_shock(W3, q[4], gamma, Bx)
+            return [W2L[2] - W2R[2], W2L[3] - W2R[3], W2L[4] - W2R[4], W2L[5] - W2R[5]]
+        end
+        r4 = res4(z)
+        sqrt(sum(abs2, r4)) < 1.0e-12 && break
+        J = zeros(4, 4)
+        for j in 1:4
+            eps = 1.0e-7
+            zp = copy(z)
+            zp[j] += eps
+            J[:, j] = (res4(zp) .- r4) ./ eps
+        end
+        z .-= 0.8 .* _bw_solve_linear(J, r4)
+    end
+
+    W1, xi_fr1, r_fr1, b_fr1 = _bw_integrate_raref(
+        WL, z[1]; sigma = -1.0, fast = true, gamma = gamma, Bx = Bx, nsub = 800, record = true,
+    )
+    Ws, S_is = _bw_sonic_ishock(W1, gamma, Bx)
+    W2L, xi_sr2, r_sr2, b_sr2 = _bw_integrate_raref(
+        Ws, z[2]; sigma = -1.0, fast = false, gamma = gamma, Bx = Bx, nsub = 800, record = true,
+    )
+    W3, xi_fr5, r_fr5, b_fr5 = _bw_integrate_raref(
+        WR, z[3]; sigma = 1.0, fast = true, gamma = gamma, Bx = Bx, nsub = 400, record = true,
+    )
+    reverse!(xi_fr5)
+    reverse!(r_fr5)
+    reverse!(b_fr5)
+    W2R, S_ss = _bw_right_slow_shock(W3, z[4], gamma, Bx)
+    u_contact = W2L[2]
+
+    rho_ex = similar(x)
+    By_ex = similar(x)
+    for (i, xp) in enumerate(x)
+        xi = (xp - 0.5) / t
+        if xi <= xi_fr1[1]
+            rho_ex[i], By_ex[i] = WL[1], WL[5]
+        elseif xi <= xi_fr1[end]
+            rho_ex[i] = _interp_asc(xi_fr1, r_fr1, xi)
+            By_ex[i] = _interp_asc(xi_fr1, b_fr1, xi)
+        elseif xi < S_is
+            rho_ex[i], By_ex[i] = W1[1], W1[5]
+        elseif xi <= xi_sr2[end]
+            rho_ex[i] = _interp_asc(xi_sr2, r_sr2, xi)
+            By_ex[i] = _interp_asc(xi_sr2, b_sr2, xi)
+        elseif xi < u_contact
+            rho_ex[i], By_ex[i] = W2L[1], W2L[5]
+        elseif xi < S_ss
+            rho_ex[i], By_ex[i] = W2R[1], W2R[5]
+        elseif xi < xi_fr5[1]
+            rho_ex[i], By_ex[i] = W3[1], W3[5]
+        elseif xi <= xi_fr5[end]
+            rho_ex[i] = _interp_asc(xi_fr5, r_fr5, xi)
+            By_ex[i] = _interp_asc(xi_fr5, b_fr5, xi)
+        else
+            rho_ex[i], By_ex[i] = WR[1], WR[5]
+        end
+    end
+    return rho_ex, By_ex
+end
+
 function generate_sod_briowu_shocks()
     bcs = DomainBoundaries(1; faces = (ExtrapolationOutflowBoundary(), ExtrapolationOutflowBoundary()))
 
@@ -385,6 +615,7 @@ function generate_sod_briowu_shocks()
     x_bw = [cell_coord(sim_bw.grid, 1, ix) for ix in 1:Nx_bw]
     rho_bw = vec(sim_bw.state.fields.rho[ir_bw...])
     By_bw = vec(sim_bw.state.fields.B[ir_bw..., 2]) .* Su_bw
+    rho_bw_ex, By_bw_ex = _exact_briowu(x_bw, t_bw; gamma = 2.0, Bx = 0.75)
 
     fig = Figure(; size = (1080, 700))
     ax1 = Axis(fig[1, 1]; title = L"Sod Shock Tube ($t = 0.2$): Density $\rho$", xlabel = L"x", ylabel = L"\rho")
@@ -399,12 +630,14 @@ function generate_sod_briowu_shocks()
     axislegend(ax2; position = :lt, labelsize = 14, backgroundcolor = (:white, 0.85))
 
     ax3 = Axis(fig[2, 1]; title = L"Brio-Wu MHD Shock Tube ($t = 0.1$): Density $\rho$", xlabel = L"x", ylabel = L"\rho")
+    lines!(ax3, x_bw, rho_bw_ex; color = :black, linestyle = :dash, linewidth = 2, label = "Coplanar Riemann")
     lines!(ax3, x_bw, rho_bw; color = :royalblue, linewidth = 2, label = L"LBM ($N_x = 400,\; \gamma = 2$)")
     axislegend(ax3; position = :rt, labelsize = 14, backgroundcolor = (:white, 0.85))
 
     ax4 = Axis(fig[2, 2]; title = L"Brio-Wu MHD Shock Tube: Transverse Magnetic $B_y$", xlabel = L"x", ylabel = L"B_y")
-    lines!(ax4, x_bw, By_bw; color = :darkorange, linewidth = 2, label = L"LBM $B_y$ (5-wave fan/compound/shocks)")
-    axislegend(ax4; position = :rt, labelsize = 13, backgroundcolor = (:white, 0.85))
+    lines!(ax4, x_bw, By_bw_ex; color = :black, linestyle = :dash, linewidth = 2, label = "Coplanar Riemann")
+    lines!(ax4, x_bw, By_bw; color = :darkorange, linewidth = 2, label = L"LBM $B_y$ ($N_x = 400$)")
+    axislegend(ax4; position = :rt, labelsize = 14, backgroundcolor = (:white, 0.85))
 
     colgap!(fig.layout, 1, 24)
     rowgap!(fig.layout, 1, 20)
