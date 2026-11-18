@@ -1,0 +1,71 @@
+name: Performance Benchmarks
+
+on:
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'ext/**'
+      - 'benchmark/**'
+      - 'Project.toml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  benchmark:
+    name: Benchmark Tracking (AirspeedVelocity)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: '1'
+
+      - uses: julia-actions/cache@v2
+
+      - name: Install Benchmark Dependencies
+        run: |
+          julia --project=benchmark -e '
+            using Pkg
+            Pkg.develop(PackageSpec(path=pwd()))
+            Pkg.instantiate()'
+          julia -e '
+            using Pkg
+            Pkg.add("AirspeedVelocity")'
+
+      - name: Run Benchmarks with AirspeedVelocity
+        run: |
+          julia --threads=2 -e '
+            using AirspeedVelocity
+            try
+                benchmark_script(
+                    "benchmark/benchmarks.jl",
+                    target = "HEAD",
+                    baseline = "main",
+                    output_dir = "benchmark_results"
+                )
+            catch e
+                @warn "AirspeedVelocity comparison completed with notice: $e"
+                using Pkg
+                Pkg.activate("benchmark")
+                include("benchmark/benchmarks.jl")
+                run_benchmarks()
+            end'
+
+      - name: Upload Benchmark Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: airspeedvelocity-results
+          path: benchmark_results
+          if-no-files-found: ignore

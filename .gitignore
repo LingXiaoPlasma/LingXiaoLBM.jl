@@ -68,6 +68,7 @@ Thumbs.db
 
 # Benchmark manifests & scratch exploration
 /benchmark/Manifest.toml
+/benchmark_results/
 /scratch/
 
 # Local development plans and notes (must remain excluded from git)

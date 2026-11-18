@@ -1,0 +1,15 @@
+[deps]
+BenchmarkTools = "6e4b80f9-dd63-53aa-95a3-0cdb28fa8baf"
+KernelAbstractions = "63c18a36-062a-441e-b654-da1e3ab1ce7c"
+LBM = "15fcfd76-43dc-4eac-bf9f-42c776f6f5fa"
+Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
+TimerOutputs = "a759f4b9-e2f1-59dc-863e-4aeb61b1ea8f"
+
+[sources]
+LBM = {path = ".."}
+
+[compat]
+BenchmarkTools = "1"
+KernelAbstractions = "0.9, 0.10"
+LBM = "0.1"
+TimerOutputs = "0.5, 1"
