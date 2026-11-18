@@ -1,84 +1,84 @@
 
 [figures.fig_alfven_dispersion]
 params = "generate_alfven_dispersion()"
-png_sha = "927b7a32b155f7b74ed4b178d92dfc18421582992e3a753551528f4a64ab2271"
+png_sha = "cbc277d1125b07dd8cf3770e918208118b319cd7e1b5dd1c0bea195c15f2244c"
 sources = ["docs/generate_figures.jl", "examples/alfven_wave_1d3c.jl"]
-sources_hash = "23f22d68f66136a14622a4d710775a77cdaea093b3034b24037e1af637c01dad"
+sources_hash = "ce763a0b314e7a34cf127d71ce1c86577f663d7b144fa2eae5e848d2bc4ff549"
 
     [figures.fig_alfven_dispersion.source_shas]
-    "docs/generate_figures.jl" = "842abc98a9950e559b266368200cffb7bfa11278087dc4e3aa1010650a68b9ac"
+    "docs/generate_figures.jl" = "6e8119436c23ab57aa7573befb2e1894041af5abe0f6d76c208028d2d0e503ac"
     "examples/alfven_wave_1d3c.jl" = "51fc14e105acbc93b9c20b9d5bc55a277e1f6dca2d52f74a755dfe11b9462f18"
 
 [figures.fig_cylinder_wake]
 params = "generate_cylinder_wake()"
-png_sha = "48509bf8c640dc484259d1ab441eb38407fc3efa1088f22527024fbec0669dde"
+png_sha = "5940bd60f54a9fac5c6e5995a41319ec7bcfe72e224a15b0b4a4840d910fb832"
 sources = ["docs/generate_figures.jl", "examples/cylinder_wake_bouzidi.jl"]
-sources_hash = "649e084727addd031e916aee97be4666f603217965f36d5d15315d66566853b7"
+sources_hash = "4e8c63820bdf87430be1a084f57de5dad84651ee943127f261ea68e6dab7461b"
 
     [figures.fig_cylinder_wake.source_shas]
-    "docs/generate_figures.jl" = "842abc98a9950e559b266368200cffb7bfa11278087dc4e3aa1010650a68b9ac"
+    "docs/generate_figures.jl" = "6e8119436c23ab57aa7573befb2e1894041af5abe0f6d76c208028d2d0e503ac"
     "examples/cylinder_wake_bouzidi.jl" = "55243c042bd0764ef1f5b47c54ef1d18dfe85f552299e4e5dbb2672a7e78addf"
 
 [figures.fig_harris_reconnection]
 params = "generate_harris_reconnection()"
-png_sha = "4d44ed2e2bc0aeeaff4d0f1b0c002409f07f3d89ce4dfbf4b245f9763b1a1fd2"
+png_sha = "f28f2fcc536371ea6d42a3d539f6315af773ffc7a25fe3722e12228996c05f35"
 sources = ["docs/generate_figures.jl", "examples/harris_reconnection_2d.jl"]
-sources_hash = "328bdc725e9b644e0bbc89d86ff5f5809feffe2fb8e7be355d67d9294b2ebe46"
+sources_hash = "07a13765a555733a626223ac2c7abf547e475446e8116d4a0c5daa78f4c21eb6"
 
     [figures.fig_harris_reconnection.source_shas]
-    "docs/generate_figures.jl" = "842abc98a9950e559b266368200cffb7bfa11278087dc4e3aa1010650a68b9ac"
+    "docs/generate_figures.jl" = "6e8119436c23ab57aa7573befb2e1894041af5abe0f6d76c208028d2d0e503ac"
     "examples/harris_reconnection_2d.jl" = "f5a03522b85754bfeed33b83a600bd1ebbfc957abaf7131968bd41fec6b6924c"
 
 [figures.fig_magnetized_bow_shock]
 params = "generate_magnetized_bow_shock()"
-png_sha = "7f4175acd66d5f9eb9fff545c6cdc61d5e7c961e81f6d017814497ae34dda7ab"
+png_sha = "e4130503bf2ed7b8a929ee460a5ef91f2e97d2d0a71fb1408b9c99536a347ab1"
 sources = ["docs/generate_figures.jl", "examples/magnetized_obstacle_bow_shock.jl"]
-sources_hash = "dffa8a53c8b5a8d2ec13bd7750d69ab773adf9c3ce4285f36815e79c34cb1748"
+sources_hash = "5d18a4dfff976b7beb6910869ecc0503462d741496c4887407a0b0dd5706ab9c"
 
     [figures.fig_magnetized_bow_shock.source_shas]
-    "docs/generate_figures.jl" = "842abc98a9950e559b266368200cffb7bfa11278087dc4e3aa1010650a68b9ac"
+    "docs/generate_figures.jl" = "6e8119436c23ab57aa7573befb2e1894041af5abe0f6d76c208028d2d0e503ac"
     "examples/magnetized_obstacle_bow_shock.jl" = "4154249fcd16f1a995acc61a9108156b517a89c7a91c6adfe6f414c32a1d321b"
 
 [figures.fig_mpi_performance_summary]
 params = "generate_mpi_performance_summary()"
-png_sha = "119b7ff64f4fd48bc2b261592ce46d5ed2c1a5914978c12a4d4e054709f3b337"
+png_sha = "80679ac3b0901fb8fec639a25f05f683bf5aa09ac0a235f4f30dd84699ba89a7"
 sources = ["docs/generate_figures.jl", "benchmark/cpu_kernels.jl", "benchmark/gpu_kernels.jl", "benchmark/mpi_scaling.jl"]
-sources_hash = "c23100888aada8f22b7e44f298b4a0e3684fc154754328d7ce3c027e84f2202a"
+sources_hash = "7fdc4721d24fa5b137a38cf8d2d2726d170cbb81d49d931618b75a974359d0cb"
 
     [figures.fig_mpi_performance_summary.source_shas]
     "benchmark/cpu_kernels.jl" = "2b4f5a9a2fa33725c4c711bd6866c82bb1dc55acc8f2b44ddad010f5cd87637e"
     "benchmark/gpu_kernels.jl" = "7c3fc4dbec158ca5958c29e0a338efc6f3dde374b65e5d94a44f140b5d72eb13"
     "benchmark/mpi_scaling.jl" = "8de26e4d097c81c1ad43612be8a693178ba0e7d3fef884ad01a2636cdab5f82a"
-    "docs/generate_figures.jl" = "842abc98a9950e559b266368200cffb7bfa11278087dc4e3aa1010650a68b9ac"
+    "docs/generate_figures.jl" = "6e8119436c23ab57aa7573befb2e1894041af5abe0f6d76c208028d2d0e503ac"
 
 [figures.fig_orszag_tang_2d]
 params = "generate_orszag_tang_2d()"
-png_sha = "331ca9ce2fb89857be11c530617a7e28811dc0cb83134e5863cd8abef3344b94"
+png_sha = "b71453c899077e13355f2949da7e3dbcd9233a0d02138fa87f74745086a19d16"
 sources = ["docs/generate_figures.jl", "examples/orszag_tang_2d_glm.jl"]
-sources_hash = "4b983ccffb5c4d138cfb906e11af6b07d95cfc179f02be8341900d3c41f6675d"
+sources_hash = "c0c4a2e36c26bec0ad6190ddbc933f4e0e672afa49a2a36b32aaaea24063ec3c"
 
     [figures.fig_orszag_tang_2d.source_shas]
-    "docs/generate_figures.jl" = "842abc98a9950e559b266368200cffb7bfa11278087dc4e3aa1010650a68b9ac"
+    "docs/generate_figures.jl" = "6e8119436c23ab57aa7573befb2e1894041af5abe0f6d76c208028d2d0e503ac"
     "examples/orszag_tang_2d_glm.jl" = "87c290a862a044dbf788ea71a4817347323e6dfd083c5865a58ac8e27facb495"
 
 [figures.fig_poiseuille_hartmann]
 params = "generate_poiseuille_hartmann()"
-png_sha = "e2b6a2808190c03ab20c6510528e6dec2fd963eca010ba5e8f0364d1b9ba3fff"
+png_sha = "f5dc792a80035e46490376d1e26e219c7d440c5e44a10fe7bf516cfc66218be6"
 sources = ["docs/generate_figures.jl", "examples/poiseuille_hartmann_channel.jl"]
-sources_hash = "7a7441c3d4fd599588148cd0546321ace849da92b62e7dd6a3791ae456f3b8d6"
+sources_hash = "6594caab751fa162d183aff1ec61f447f12f6a22fdba55f6f7e3298a64481ebb"
 
     [figures.fig_poiseuille_hartmann.source_shas]
-    "docs/generate_figures.jl" = "842abc98a9950e559b266368200cffb7bfa11278087dc4e3aa1010650a68b9ac"
+    "docs/generate_figures.jl" = "6e8119436c23ab57aa7573befb2e1894041af5abe0f6d76c208028d2d0e503ac"
     "examples/poiseuille_hartmann_channel.jl" = "41f93e960c33a0f819873d5b7224d456bdecc3ffc1c9501e62c063f39ddd80cc"
 
 [figures.fig_sod_briowu_shocks]
 params = "generate_sod_briowu_shocks()"
-png_sha = "197e65e252ff28f3fe55a4c64943a22b371fa25e514d02a25448c6e7ed27aaa0"
+png_sha = "f4af86c8a02295034216790479673505f99b23fe5de498959161a993a632f055"
 sources = ["docs/generate_figures.jl", "examples/sod_and_briowu_shocks.jl"]
-sources_hash = "c144825e57b6ccb9bc7b88105f9944ca3c636e36d7f246bae5e98926f34ce3c4"
+sources_hash = "c4ee48c40b31fc480717dac6ccbf5e33e2a41014eeb5b53bb9e00924459a6efb"
 
     [figures.fig_sod_briowu_shocks.source_shas]
-    "docs/generate_figures.jl" = "842abc98a9950e559b266368200cffb7bfa11278087dc4e3aa1010650a68b9ac"
+    "docs/generate_figures.jl" = "6e8119436c23ab57aa7573befb2e1894041af5abe0f6d76c208028d2d0e503ac"
     "examples/sod_and_briowu_shocks.jl" = "b77ec68a722608dc05939ffee0a89dcf5584f2682bbf55093585f88252671c92"
 [meta]
 fingerprints_sha = "16ec02527c08f903b04850cdcb6faa538957117070c1a353b09ae8d0c1285208"
