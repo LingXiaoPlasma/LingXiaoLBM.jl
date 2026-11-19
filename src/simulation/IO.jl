@@ -192,7 +192,12 @@ function load_checkpoint(
     f_a_dev = _to_backend_array(backend, data["f_a"])
     f_b_dev = _to_backend_array(backend, data["f_b"])
     Qf = length(lat.w)
-    f_buf = PopulationBuffer{D, Qf, FT, typeof(f_a_dev)}(f_a_dev, f_b_dev)
+    f_buf = if ndims(f_a_dev) == D + 2
+        Mf = size(f_a_dev, D + 2)
+        MagneticPopulationBuffer{D, Qf, Mf, FT, typeof(f_a_dev)}(f_a_dev, f_b_dev)
+    else
+        PopulationBuffer{D, Qf, FT, typeof(f_a_dev)}(f_a_dev, f_b_dev)
+    end
 
     phi_pairs = data["phi_pairs"]
     phi_buf = if phi_pairs === nothing

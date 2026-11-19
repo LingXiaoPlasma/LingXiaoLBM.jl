@@ -148,7 +148,9 @@ background field curvature does not falsely trigger the shock sensor.
     s_shock = ramp_p * theta_ducros
     s_disc = max(s_shock, ramp_rho, ramp_B)
 
-    va_sq = HasMHD ? (cparams.inv_mu0 * b_sq_c / rho_c) : zero(FT)
+    va_raw = HasMHD ? (cparams.inv_mu0 * b_sq_c / rho_c) : zero(FT)
+    va_sq = (HasMHD && cparams.boris_inv_cA2 > zero(FT)) ?
+        (va_raw / (one(FT) + va_raw * cparams.boris_inv_cA2)) : va_raw
     c_fast = sqrt(cparams.gamma * p_c / rho_c + va_sq)
 
     zeta_art = cparams.c_art_bulk * s_shock * rho_c * c_fast
@@ -223,7 +225,7 @@ end
     chi_b = if HasMHD && C >= 2
         sqrt(d2b_sq) / (
             sqrt(nb_p_sq) + FT(2) * sqrt(nb_c_sq) + sqrt(nb_m_sq) +
-            FT(0.1) * sqrt(rho_c / cparams.inv_mu0) * c_fast + FT(1.0e-6)
+                FT(0.1) * sqrt(rho_c / cparams.inv_mu0) * c_fast + FT(1.0e-6)
         )
     else
         zero(FT)
@@ -254,8 +256,9 @@ with compressive Ducros vorticity shielding in `D >= 2`.
         cparams::CompressibleParams{D, C, FT, HasMHD},
     ) where {D, C, FT <: AbstractFloat, HasMHD}
     cparams.c_filter <= zero(FT) && return zero(FT)
-    b_sq_c = HasMHD ? sum(abs2, B_pert_c) : zero(FT)
-    c_fast = sqrt(cparams.gamma * p_c / rho_c + cparams.inv_mu0 * b_sq_c / rho_c)
+    va_raw_c = HasMHD ? cparams.inv_mu0 * sum(abs2, B_pert_c) / rho_c : zero(FT)
+    va_sq_c = va_raw_c / (one(FT) + va_raw_c * cparams.boris_inv_cA2)
+    c_fast = sqrt(cparams.gamma * p_c / rho_c + va_sq_c)
 
     chi_wave = zero(FT)
     chi_ent = zero(FT)

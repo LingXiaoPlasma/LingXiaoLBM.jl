@@ -441,5 +441,91 @@ end
             @test sim_bow3.comp_params.c_hyper ≈ 0.25
             @test _measure_step_alloc(sim_bow3) == 0
         end
+
+        @testset "Vectorial High-Mach + Boris + Dipole + Bouzidi 0 B" begin
+            sim_v1 = Simulation(
+                CPU();
+                dim = 1,
+                n_comp = 3,
+                N = 16,
+                bounds = ((0.0, 1.0),),
+                mhd = true,
+                tau_g = 0.54,
+                compressible = true,
+                compressible_scheme = :vectorial,
+                boris_cA = 0.45,
+                gamma = 5 / 3,
+                shock_sensor = true,
+                field_splitting = UniformBackgroundField((0.8, 0.0, 0.0)),
+            )
+            init_fields!(sim_v1; rho = 1.0, u = (0.1, 0.02, 0.0), p = 0.02, B = (0.0, 0.05, 0.0))
+            @test _measure_step_alloc(sim_v1) == 0
+
+            obs2 = CylinderObstacle((-0.3, 0.0), 0.25; thermal_bc = :adiabatic, magnetic_bc = :insulating)
+            bcs2 = DomainBoundaries(
+                2;
+                faces = (
+                    SupersonicInflowBoundary(1.0, (0.2, 0.0), 0.002; B_in = (0.0, 0.02), dim = 2, n_comp = 2),
+                    ExtrapolationOutflowBoundary(),
+                    ThermalWallBoundary(:isothermal, 1.0; dim = 2, n_comp = 2),
+                    ThermalWallBoundary(:isothermal, 1.0; dim = 2, n_comp = 2),
+                ),
+            )
+            sim_v2 = Simulation(
+                CPU();
+                dim = 2,
+                n_comp = 2,
+                N = (16, 12),
+                bounds = ((-1.0, 1.0), (-0.75, 0.75)),
+                bcs = bcs2,
+                mhd = true,
+                tau_g = 0.55,
+                mu_visc = 0.002,
+                compressible = true,
+                compressible_scheme = :vectorial,
+                boris_cA = 0.35,
+                gamma = 5 / 3,
+                glm = true,
+                shock_sensor = true,
+                field_splitting = LineDipole2D((0.0, -0.3 * 0.25^2), (-0.3, 0.0); r_min = 0.08),
+                obstacles = obs2,
+            )
+            init_fields!(sim_v2; rho = 1.0, u = (0.2, 0.0), p = 0.002, B = (0.0, 0.02))
+            @test _measure_step_alloc(sim_v2) == 0
+
+            obs3 = SphereObstacle((-0.2, 0.0, 0.0), 0.25; thermal_bc = :adiabatic, magnetic_bc = :insulating)
+            bcs3 = DomainBoundaries(
+                3;
+                faces = (
+                    SupersonicInflowBoundary(1.0, (0.18, 0.0, 0.0), 0.002; B_in = (0.0, 0.0, 0.02), dim = 3, n_comp = 3),
+                    ExtrapolationOutflowBoundary(),
+                    ExtrapolationOutflowBoundary(),
+                    ExtrapolationOutflowBoundary(),
+                    ExtrapolationOutflowBoundary(),
+                    ExtrapolationOutflowBoundary(),
+                ),
+            )
+            sim_v3 = Simulation(
+                CPU();
+                dim = 3,
+                n_comp = 3,
+                N = (16, 12, 12),
+                bounds = ((-1.0, 1.0), (-0.75, 0.75), (-0.75, 0.75)),
+                bcs = bcs3,
+                mhd = true,
+                tau_g = 0.54,
+                mu_visc = 0.002,
+                compressible = true,
+                compressible_scheme = :vectorial,
+                boris_cA = 0.25,
+                gamma = 5 / 3,
+                glm = true,
+                shock_sensor = true,
+                field_splitting = DipoleField((0.0, 0.0, -0.3 * 0.25^3), (-0.2, 0.0, 0.0); r_min = 0.08),
+                obstacles = obs3,
+            )
+            init_fields!(sim_v3; rho = 1.0, u = (0.18, 0.0, 0.0), p = 0.002, B = (0.0, 0.0, 0.02))
+            @test _measure_step_alloc(sim_v3) == 0
+        end
     end
 end

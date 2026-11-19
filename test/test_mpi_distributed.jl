@@ -377,6 +377,61 @@ function _run_case_3d_mag_sphere(be, comm, procs, nsteps)
     return s
 end
 
+function _run_case_3d_vec_boris_sphere(be, comm, procs, nsteps)
+    r_sph = 0.25
+    r_cav = 0.55
+    c_sph = (-0.2, 0.0, 0.0)
+    dip = DipoleField((0.0, 0.0, -0.3 * r_sph^3), c_sph; r_min = 0.08)
+    obs = SphereObstacle(c_sph, r_sph; thermal_bc = :adiabatic, magnetic_bc = :insulating)
+    p_inf = 0.002
+    bcs = DomainBoundaries(
+        3;
+        faces = (
+            SupersonicInflowBoundary(1.0, (0.18, 0.0, 0.0), p_inf; B_in = (0.0, 0.0, 0.02), dim = 3, n_comp = 3),
+            ExtrapolationOutflowBoundary(),
+            ExtrapolationOutflowBoundary(),
+            ExtrapolationOutflowBoundary(),
+            ExtrapolationOutflowBoundary(),
+            ExtrapolationOutflowBoundary(),
+        ),
+    )
+    s = Simulation(
+        be;
+        dim = 3,
+        n_comp = 3,
+        N = (16, 12, 12),
+        bounds = ((-1.0, 1.0), (-0.75, 0.75), (-0.75, 0.75)),
+        bcs = bcs,
+        mhd = true,
+        tau_g = 0.54,
+        mu_visc = 0.002,
+        compressible = true,
+        compressible_scheme = :vectorial,
+        boris_cA = 0.25,
+        tau_v = 0.52,
+        gamma = 5 / 3,
+        shock_sensor = true,
+        glm = true,
+        field_splitting = dip,
+        obstacles = obs,
+        comm = comm,
+        procs = procs,
+    )
+    init_fields!(
+        s;
+        rho = 1.0,
+        u = x -> begin
+            r = hypot(x[1] - c_sph[1], x[2] - c_sph[2], x[3] - c_sph[3])
+            fac = clamp((r - r_sph) / (r_cav - r_sph), 0.0, 1.0)^2
+            return (0.18 * fac, 0.0, 0.0)
+        end,
+        p = p_inf,
+        B = (0.0, 0.0, 0.02),
+    )
+    run_simulation!(s; nsteps = nsteps)
+    return s
+end
+
 if !MPI_TEST_HAS_MPI || MPI_TEST_NRANKS == 1
     @testset "Distributed Domain & Plimpton Sweep" begin
         @testset "Process Topology & CartesianPartition" begin
@@ -529,10 +584,13 @@ if !MPI_TEST_HAS_MPI || MPI_TEST_NRANKS == 1
 
             # 3D3C Super-Alfvénic Magnetized Sphere (SplitB0 + c_hyper=0.25) Straddling Rank Seams
             ref_sph = _run_case_3d_mag_sphere(be, nothing, nothing, 10)
+            ref_vsph = _run_case_3d_vec_boris_sphere(be, nothing, nothing, 8)
             for procs in ((1, 1, 1), (2, 1, 1), (2, 2, 1))
                 nr = prod(procs)
                 sims_sph = run_simulated_ranks(c -> _run_case_3d_mag_sphere(be, c, procs, 10), make_simulated_comms(nr))
                 _compare_ranks_vs_serial(sims_sph, ref_sph)
+                sims_vsph = run_simulated_ranks(c -> _run_case_3d_vec_boris_sphere(be, c, procs, 8), make_simulated_comms(nr))
+                _compare_ranks_vs_serial(sims_vsph, ref_vsph)
             end
         end
 
@@ -579,6 +637,7 @@ else
             ("2D3C Rotating Cylinder Bouzidi", 2, compute_process_dims(nr, 2, (32, 24)), p -> _run_case_2d_channel_obstacle(be, p === nothing ? nothing : comm, p, 12)),
             ("3D3C Taylor-Green", 3, compute_process_dims(nr, 3, (12, 12, 12)), p -> _run_case_3d_tgv(be, p === nothing ? nothing : comm, p, 10)),
             ("3D3C Magnetized Sphere SplitB0", 3, compute_process_dims(nr, 3, (16, 12, 12)), p -> _run_case_3d_mag_sphere(be, p === nothing ? nothing : comm, p, 10)),
+            ("3D3C Vectorial Boris Sphere SplitB0", 3, compute_process_dims(nr, 3, (16, 12, 12)), p -> _run_case_3d_vec_boris_sphere(be, p === nothing ? nothing : comm, p, 8)),
         )
 
         for (label, _dim, procs_dist, runner) in cases

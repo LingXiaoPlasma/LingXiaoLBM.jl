@@ -5,12 +5,14 @@ using StaticArrays: SVector
 export CompressibleParams
 
 """
-    CompressibleParams{D, C, FT, HasMHD, SplitB0, HasGLM, HasSensor}
+    CompressibleParams{D, C, FT, HasMHD, SplitB0, HasGLM, HasSensor, IsVectorial}
 
-Immutable `isbits` parameter bundle for compressible Hydro/MHD kernels, cubic-moment defect
-correction, shock capturing, Lattice-GLM cleaning, and optional Galilean reference shift `U0`.
+Immutable `isbits` parameter bundle for compressible Hydro/MHD kernels (both `:hermite`
+double-distribution and `:vectorial` Jin-Xin / Bouchut relaxation with optional Boris
+Alfvén limiting), cubic-moment defect correction, shock capturing, Lattice-GLM cleaning,
+and optional Galilean reference shift `U0`.
 """
-struct CompressibleParams{D, C, FT <: AbstractFloat, HasMHD, SplitB0, HasGLM, HasSensor}
+struct CompressibleParams{D, C, FT <: AbstractFloat, HasMHD, SplitB0, HasGLM, HasSensor, IsVectorial}
     gamma::FT
     R_gas::FT
     cp::FT
@@ -22,8 +24,10 @@ struct CompressibleParams{D, C, FT <: AbstractFloat, HasMHD, SplitB0, HasGLM, Ha
     tau_h::FT
     tau_g::FT
     tau_psi::FT
+    tau_v::FT
     sigma_hrr::FT
     inv_mu0::FT
+    boris_inv_cA2::FT
     rho_floor::FT
     p_floor::FT
     glm_ch2::FT
@@ -43,7 +47,7 @@ struct CompressibleParams{D, C, FT <: AbstractFloat, HasMHD, SplitB0, HasGLM, Ha
     U0_ft::SVector{C, FT}
 end
 
-function CompressibleParams{D, C, FT, HasMHD, SplitB0, HasGLM, HasSensor}(
+function CompressibleParams{D, C, FT, HasMHD, SplitB0, HasGLM, HasSensor, IsVectorial}(
         ;
         gamma::FT,
         R_gas::FT,
@@ -54,8 +58,10 @@ function CompressibleParams{D, C, FT, HasMHD, SplitB0, HasGLM, HasSensor}(
         tau_h::FT,
         tau_g::FT,
         tau_psi::FT,
+        tau_v::FT = FT(0.502),
         sigma_hrr::FT,
         inv_mu0::FT,
+        boris_inv_cA2::FT = zero(FT),
         rho_floor::FT = FT(1.0e-8),
         p_floor::FT = FT(1.0e-8),
         glm_ch2::FT = zero(FT),
@@ -72,11 +78,11 @@ function CompressibleParams{D, C, FT, HasMHD, SplitB0, HasGLM, HasSensor}(
         constant_transport::Bool = true,
         cubic_corr::Bool = true,
         U0::SVector{D, Int} = zero(SVector{D, Int}),
-    ) where {D, C, FT <: AbstractFloat, HasMHD, SplitB0, HasGLM, HasSensor}
+    ) where {D, C, FT <: AbstractFloat, HasMHD, SplitB0, HasGLM, HasSensor, IsVectorial}
     cv = R_gas / (gamma - one(FT))
     cp = gamma * cv
     U0_ft = SVector{C, FT}(ntuple(a -> a <= D ? FT(@inbounds(U0[a])) : zero(FT), Val(C)))
-    return CompressibleParams{D, C, FT, HasMHD, SplitB0, HasGLM, HasSensor}(
+    return CompressibleParams{D, C, FT, HasMHD, SplitB0, HasGLM, HasSensor, IsVectorial}(
         gamma,
         R_gas,
         cp,
@@ -88,8 +94,10 @@ function CompressibleParams{D, C, FT, HasMHD, SplitB0, HasGLM, HasSensor}(
         tau_h,
         tau_g,
         tau_psi,
+        tau_v,
         sigma_hrr,
         inv_mu0,
+        boris_inv_cA2,
         rho_floor,
         p_floor,
         glm_ch2,
@@ -108,6 +116,12 @@ function CompressibleParams{D, C, FT, HasMHD, SplitB0, HasGLM, HasSensor}(
         U0,
         U0_ft,
     )
+end
+
+function CompressibleParams{D, C, FT, HasMHD, SplitB0, HasGLM, HasSensor}(
+        ; kwargs...
+    ) where {D, C, FT <: AbstractFloat, HasMHD, SplitB0, HasGLM, HasSensor}
+    return CompressibleParams{D, C, FT, HasMHD, SplitB0, HasGLM, HasSensor, false}(; kwargs...)
 end
 
 end # module CompressibleConfig

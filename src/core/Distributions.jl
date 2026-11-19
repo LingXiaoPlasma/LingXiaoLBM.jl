@@ -211,6 +211,7 @@ function allocate_state_bundle(
         lat_trans::Union{Nothing, VelocitySet{D}} = nothing,
         lat_m::Union{Nothing, VelocitySet{D}} = nothing,
         compressible::Bool = false,
+        vectorial::Bool = false,
         mhd::Bool = false,
         field_splitting::Bool = false,
         glm::Bool = false,
@@ -218,17 +219,19 @@ function allocate_state_bundle(
     ) where {D, Q, FT, C}
     1 <= D <= C <= 3 || throw(ArgumentError("Must satisfy 1 <= D <= C <= 3, got D=$D, C=$C"))
 
-    f_buf = allocate_population_buffer(backend, grid, lat_f)
+    is_vec = compressible && vectorial
+    f_buf = is_vec ? allocate_magnetic_buffer(backend, grid, lat_f, Val(C + 2)) :
+        allocate_population_buffer(backend, grid, lat_f)
 
     n_trans = C - D
-    phi_buf = if n_trans > 0
+    phi_buf = if !is_vec && n_trans > 0
         lat_t = lat_trans === nothing ? error("lat_trans required when C > D") : lat_trans
         ntuple(_ -> allocate_population_buffer(backend, grid, lat_t), n_trans)
     else
         nothing
     end
 
-    h_buf = compressible ? allocate_population_buffer(backend, grid, lat_f) : nothing
+    h_buf = (compressible && !is_vec) ? allocate_population_buffer(backend, grid, lat_f) : nothing
 
     g_buf = if mhd
         lat_mag = lat_m === nothing ? error("lat_m required when mhd=true") : lat_m

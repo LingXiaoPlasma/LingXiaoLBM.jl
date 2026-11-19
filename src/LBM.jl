@@ -197,6 +197,9 @@ export CompressibleParams
 
 include("kernels/Equilibrium.jl")
 using .Equilibrium:
+    boris_momentum,
+    boris_project,
+    boris_velocity,
     compute_energy_flux_and_tensor,
     compute_stress_deviator,
     compute_transverse_flux,
@@ -204,19 +207,28 @@ using .Equilibrium:
     equilibrium_hydro,
     equilibrium_magnetic,
     equilibrium_transverse,
+    equilibrium_vectorial,
     hermite3_compressible_equilibrium_term,
     hermite3_equilibrium_term,
-    hermite3_hrr_term
-export compute_energy_flux_and_tensor,
+    hermite3_hrr_term,
+    vectorial_state_and_flux,
+    vectorial_total_energy
+export boris_momentum,
+    boris_project,
+    boris_velocity,
+    compute_energy_flux_and_tensor,
     compute_stress_deviator,
     compute_transverse_flux,
     equilibrium_energy,
     equilibrium_hydro,
     equilibrium_magnetic,
     equilibrium_transverse,
+    equilibrium_vectorial,
     hermite3_compressible_equilibrium_term,
     hermite3_equilibrium_term,
-    hermite3_hrr_term
+    hermite3_hrr_term,
+    vectorial_state_and_flux,
+    vectorial_total_energy
 
 include("kernels/Collisions.jl")
 using .Collisions:
@@ -319,7 +331,8 @@ using .Boundaries:
     apply_magnetic_bcs!,
     apply_energy_bcs!,
     apply_velocity_bcs!,
-    apply_compressible_macro_bcs!
+    apply_compressible_macro_bcs!,
+    apply_vectorial_hydro_bcs!
 export AbstractDomainBC,
     PeriodicBoundary,
     InternalRankBoundary,
@@ -341,7 +354,8 @@ export AbstractDomainBC,
     apply_magnetic_bcs!,
     apply_energy_bcs!,
     apply_velocity_bcs!,
-    apply_compressible_macro_bcs!
+    apply_compressible_macro_bcs!,
+    apply_vectorial_hydro_bcs!
 
 include("physics/Obstacles.jl")
 using .Obstacles:
@@ -386,6 +400,7 @@ using .Bouzidi:
     apply_obstacle_magnetic_bcs!,
     apply_obstacle_pop_bcs!,
     apply_obstacle_transverse_bcs!,
+    apply_obstacle_vectorial_bcs!,
     build_boundary_links,
     build_obstacle_bundle,
     compute_obstacle_force,
@@ -398,6 +413,7 @@ export BoundaryLinkList,
     apply_obstacle_magnetic_bcs!,
     apply_obstacle_pop_bcs!,
     apply_obstacle_transverse_bcs!,
+    apply_obstacle_vectorial_bcs!,
     build_boundary_links,
     build_obstacle_bundle,
     compute_obstacle_force,
@@ -416,6 +432,7 @@ include("kernels/KernelsHydroKA.jl")
 include("kernels/KernelsMHDCPU.jl")
 include("kernels/KernelsMHDKA.jl")
 include("kernels/KernelsCompressible.jl")
+include("kernels/KernelsVectorial.jl")
 
 include("simulation/Simulation.jl")
 using .SimulationModule:

@@ -20,7 +20,7 @@
 
 - **Unified `1D1C`–`3D3C` Lattice Hierarchy:** Compile-time `VelocitySet{D, Q, FT}` instances (`D1Q3`, `D1Q5`, `D2Q9`, `D3Q19`, `D3Q27` and magnetic sets `D1Q3_mag`, `D2Q5`, `D2Q9_mag`, `D3Q7`, `D3Q15`) paired with transverse auxiliary distributions $\phi_{a,k}$ when vector components $C > D$.
 - **Four Collision Operators, Forcing & LES:** `BGKCollision`, `TRTCollision` (`magic = 3/16`), weighted Gram-Schmidt `MRTCollision`, and Hybrid Recursive Regularization `HRRCollision`, alongside `GuoForcing`/`EDMForcing` and local `SmagorinskyLES`.
-- **Compressible Shock-Capturing Physics:** Double-distribution total-energy $h_i$ with tunable $\gamma$ and Prandtl number, third-order Hermite cubic Mach-defect correction $\Psi_i$, integer Galilean stencil shifts $\mathbf{U}_0$, and normalized Ducros/pressure shock sensors.
+- **Compressible Shock-Capturing Physics & Boris MHD:** Default double-distribution total-energy $h_i$ (`compressible_scheme = :hermite`) with tunable $\gamma$, Prandtl number, third-order Hermite cubic Mach-defect correction $\Psi_i$, integer Galilean stencil shifts $\mathbf{U}_0$, and normalized Ducros/pressure shock sensors; plus optional Jin–Xin / Bouchut vectorial relaxation (`compressible_scheme = :vectorial`, `tau_v`) with semi-relativistic Boris Alfvén speed limiting (`boris_cA`) for high-Mach ($M_\infty \sim 6\text{–}8$) shocks and super-lattice dipole bow shocks.
 - **Dellar Vector MHD & Background Field Splitting:** Component-wise magnetic populations $g_{k,\alpha}$ with static analytical splitting $\mathbf{B} = \mathbf{B}_0 + \mathbf{B}_1$ (`UniformBackgroundField`, `LineDipole2D`, `DipoleField`) and hyperbolic-parabolic Lattice-Dedner GLM $\psi$ divergence cleaning.
 - **Curved Immersed Obstacles & Domain Boundaries:** SDF primitives (`CylinderObstacle`, `SphereObstacle`, `BoxObstacle`, `EllipsoidObstacle`, `MaskObstacle`, `CustomSDFObstacle`, `UnionObstacle`) with moving/rotating, thermal, and insulating/conducting walls, linear/quadratic Bouzidi curved interpolation, and Wen et al. + Maxwell force evaluation.
 - **Zero-Allocation CPU Kernels & Hardware Extensions:** Steady-state `step!(sim)` runs with `0 B` CPU heap allocations under `Polyester`; weakdeps `LBMCUDAExt` (`CUDABackend()`, `Float32`/`Float64`, `CUDA.allowscalar(false)`) and `LBMMPIExt` ($2D$-message Plimpton sequential ghost-inclusive halo sweep + `SimulatedMPIComm`) scale across GPUs and MPI ranks.
@@ -115,6 +115,15 @@ run_simulation!(sim; nsteps = 100)
 ```
 
 See `examples/` for 8 complete standalone scripts covering Poiseuille/Hartmann flow, Alfvén waves, Sod & Brio-Wu shock tubes, Orszag-Tang GLM, Bouzidi cylinder wakes, Harris sheet reconnection, magnetized dipole bow shocks, and multi-rank Plimpton MPI. Every script supports `LBM_EXAMPLE_STEPS=2` smoke execution via `docs/run_examples.jl`.
+
+---
+
+## Scope & Limitations
+
+- **Mach-number envelope:** The default `compressible_scheme = :hermite` on 1-hop 3-speed lattices targets subsonic to moderately supersonic compressible flows ($\text{Ma} \lesssim 1.8\text{–}2.2$ around stationary obstacles with `U0 = 0`; $\text{Ma} \approx 2.0\text{–}3.0$ in non-stagnating streams with integer Galilean shift `U0`). Opting into `compressible_scheme = :vectorial` (Jin–Xin / Bouchut linear vectorial equilibrium) removes the 3-speed polynomial cold-upstream negativity ceiling and extends stationary-obstacle compressible MHD bow shocks up to $M_\infty \sim 6\text{–}8$ (`test/test_vectorial_high_mach.jl`), while remaining governed by the Jin–Xin subcharacteristic bound $\lVert\mathbf{u} - \mathbf{U}_0\rVert + c_{f,\text{Boris}} \le c_s$ ($c_s = \sqrt{4/5} \approx 0.894$ in 1D, $\sqrt{9/20} \approx 0.671$ in 2D, and $\sqrt{3/10} \approx 0.548$ in 3D).
+- **Uniform Cartesian grids:** All `v0.1` domains use uniform isotropic cell spacing `dx` (`UniformGrid`), without stretched coordinates or block-structured mesh refinement.
+- **Local Dedner GLM divergence cleaning:** In 2D and 3D MHD, $\nabla \cdot \mathbf{B}$ errors are damped and transported locally via `LatticeGLM` rather than staggered constrained transport.
+- **Space-plasma & magnetosphere applicability:** Well suited for local MHD turbulence, Alfvén waves, resistive reconnection, and compact-box dipole bow-shock prototypes (`DipoleField` / `LineDipole2D`, both moderate-Mach `:hermite` and $M_\infty = 6\text{–}8$ `:vectorial` + `boris_cA`), but not full global ($200\,R_P$) planetary magnetospheres (due to uniform-grid memory scaling, lack of ionospheric magnetosphere–ionosphere potential coupling, static inflow BCs, and single-fluid visco-resistive closures without Hall/kinetic physics; see `VlasovDG.jl` for kinetic plasmas).
 
 ---
 

@@ -21,7 +21,7 @@ features:
   - title: Unified D×C Lattice Hierarchy
     details: Supports 1D1C through 3D3C with transverse auxiliary populations, BGK/TRT/MRT/HRR collisions, Guo/EDM forcing, and Smagorinsky LES.
   - title: Compressible & Dellar Vector MHD
-    details: Double-distribution total-energy closure, cubic Mach-defect correction, Ducros/pressure shock sensor, static B₀ + B₁ splitting, and local Lattice-Dedner GLM.
+    details: Double-distribution total-energy and vectorial Jin–Xin (:vectorial + boris_cA) closures, cubic Mach-defect correction, Ducros/pressure shock sensor, B₀ + B₁ splitting, and Lattice-Dedner GLM.
   - title: CPU · CUDA · Plimpton MPI
     details: Allocation-free Polyester CPU loops, GPU kernels via KernelAbstractions & LBMCUDAExt, and 2D-message Plimpton halo sweeps via LBMMPIExt.
 ---
@@ -145,7 +145,7 @@ run_simulation!(sim; nsteps = 100)
 | [Getting Started](getting_started.md) | Installation, `LBMUnits` conversions, runnable `examples/` |
 | [Support Matrix](support_matrix.md) | Lattice contract (`D1Q3`–`D3Q27`), BCs, backends, verified coverage |
 | [Mathematical Formulation](mathematical_formulation.md) | `D × C` transverse populations, BGK/TRT/MRT/HRR, Dellar MHD & splitting |
-| [Compressible & Shocks](compressible_and_shocks.md) | Total energy $h_i$, cubic defect $\Psi_i$, shock sensor, Lattice-Dedner GLM |
+| [Compressible & Shocks](compressible_and_shocks.md) | Total energy $h_i$, cubic defect $\Psi_i$, vectorial Jin–Xin relaxation, Boris limiter, shock sensor, Lattice-Dedner GLM |
 | [Boundaries & Obstacles](boundaries_and_obstacles.md) | $2D$-face domain BCs, SDF obstacles, Bouzidi curved walls, force computation |
 | [Distributed MPI & GPU](distributed_and_gpu.md) | `CUDA` extension (`FP32`/`FP64`), Plimpton $2D$-message MPI sweep |
 | [Visualization & I/O](visualization.md) | `.vtr`/`.pvd` ParaView output, `JLD2` checkpoints, `ReadVTK` + `CairoMakie` |
@@ -167,9 +167,10 @@ run_simulation!(sim; nsteps = 100)
 | **3D Taylor-Green Vortex** | Exponential decay $-2\nu k^2 t$, `SmagorinskyLES` | `test/test_taylor_green_3d.jl` |
 | **1D Sod & Brio-Wu Shocks** | Exact Riemann $L_1$ match; all 5 MHD waves captured | `test/test_sod_shock_tube.jl`, `test/test_brio_wu.jl` |
 | **2D/3D Orszag-Tang GLM** | $>5\times$ monopole reduction via GLM, energy conservation | `test/test_orszag_tang.jl` |
-| **Cylinder Wake & Magnetosphere** | Schäfer-Turek $C_D$ / $St$, Bouzidi curved walls, dipole bow shock | `test/test_cylinder_wake.jl`, `test/test_bouzidi_obstacles.jl`, `test/test_magnetized_obstacle.jl` |
+| **Cylinder Wake & Dipole Bow Shock** | Schäfer-Turek $C_D$ / $St$, Bouzidi curved walls, dipole bow shock | `test/test_cylinder_wake.jl`, `test/test_bouzidi_obstacles.jl`, `test/test_magnetized_obstacle.jl` |
+| **Vectorial High-Mach & Boris MHD** | $\text{Ma} = 6.0$ shocks, $M_\infty = 6\text{–}8$ dipole bow shocks, Ohmic heating & shear/acoustic damping | `test/test_vectorial_high_mach.jl` |
 | **Harris Sheet Reconnection** | $X$-point $J_z$ peak, flux growth $\Phi(t)$, `2D2C` & `2D3C` guide field | `test/test_harris_reconnection.jl` |
 | **CUDA GPU Parity (`LBMCUDAExt`)** | `Float64` ($<10^{-12}$) & `Float32` ($<10^{-5}$), `allowscalar(false)` | `test/test_gpu_backend.jl` |
 | **MPI Plimpton Sweep (`LBMMPIExt`)** | 1-, 2-, 4-rank vs serial parity $L_\infty \le 10^{-14}$ (`89.8%`–`93.6%` eff. at 4 ranks) | `test/test_mpi_distributed.jl` |
 | **Steady-State Allocations & Locks** | `0 B` CPU heap allocations (`test_alloc_scaling.jl`) & SHA fingerprints | `test/test_alloc_scaling.jl`, `test/reference_fingerprints.jl` |
-| **Docs & Provenance** | 100% exported docstrings (`214/214`), SHA-256 figure manifest | `test/test_docs.jl`, `docs/check_figures.jl` |
+| **Docs & Provenance** | 100% exported docstrings (`223/223`), SHA-256 figure manifest | `test/test_docs.jl`, `docs/check_figures.jl` |

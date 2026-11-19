@@ -530,6 +530,89 @@ function _run_cuda_device_tests(cuda_mod)
             end
         end
 
+        # 9. 3D3C Vectorial High-Mach + Boris + DipoleField + SphereObstacle + Checkpoint
+        let
+            build9(be) = begin
+                r_sph = FT(0.25)
+                r_cav = FT(0.55)
+                dip = DipoleField(
+                    (FT(0), FT(0), -FT(0.3) * r_sph^3), (FT(0), FT(0), FT(0));
+                    r_min = FT(0.1), FT = FT,
+                )
+                obs = SphereObstacle(
+                    (FT(0), FT(0), FT(0)), r_sph;
+                    thermal_bc = :adiabatic, magnetic_bc = :insulating, FT = FT,
+                )
+                p_inf = FT(0.002)
+                bcs = DomainBoundaries(
+                    3;
+                    faces = (
+                        SupersonicInflowBoundary(
+                            FT(1), (FT(0.18), FT(0), FT(0)), p_inf;
+                            B_in = (FT(0), FT(0), FT(0.02)), dim = 3, n_comp = 3, FT = FT,
+                        ),
+                        ExtrapolationOutflowBoundary(; FT = FT),
+                        ExtrapolationOutflowBoundary(; FT = FT),
+                        ExtrapolationOutflowBoundary(; FT = FT),
+                        ExtrapolationOutflowBoundary(; FT = FT),
+                        ExtrapolationOutflowBoundary(; FT = FT),
+                    ),
+                )
+                s = Simulation(
+                    be;
+                    dim = 3,
+                    n_comp = 3,
+                    N = (16, 12, 12),
+                    bounds = ((FT(-1), FT(1)), (FT(-0.75), FT(0.75)), (FT(-0.75), FT(0.75))),
+                    bcs = bcs,
+                    mhd = true,
+                    tau_g = FT(0.54),
+                    mu_visc = FT(0.002),
+                    compressible = true,
+                    compressible_scheme = :vectorial,
+                    boris_cA = FT(0.25),
+                    tau_v = FT(0.52),
+                    gamma = FT(5 / 3),
+                    shock_sensor = true,
+                    glm = true,
+                    field_splitting = dip,
+                    obstacles = obs,
+                    use_ka_on_cpu = true,
+                    FT = FT,
+                )
+                init_fields!(
+                    s;
+                    rho = FT(1),
+                    u = x -> begin
+                        r = hypot(x[1], x[2], x[3])
+                        fac = clamp((r - r_sph) / (r_cav - r_sph), FT(0), FT(1))^2
+                        return (FT(0.18) * fac, FT(0), FT(0))
+                    end,
+                    p = p_inf,
+                    B = (FT(0), FT(0), FT(0.02)),
+                )
+                s
+            end
+            sc = build9(cpu)
+            sg = build9(gpu)
+            run_simulation!(sc; nsteps = 8)
+            run_simulation!(sg; nsteps = 8)
+            LBM.device_synchronize(gpu)
+            _compare_sim_parity(sc, sg, tol)
+            @test maximum(abs, compute_obstacle_force(sc) .- compute_obstacle_force(sg)) <= tol
+            @test maximum(abs, compute_obstacle_torque(sc) .- compute_obstacle_torque(sg)) <= tol
+
+            mktempdir() do d
+                ckpt = save_checkpoint(sg, joinpath(d, "gpu_vec_ckpt_$(FT).jld2"))
+                sg_res = load_checkpoint(ckpt, gpu)
+                run_simulation!(sg; nsteps = 3)
+                run_simulation!(sg_res; nsteps = 3)
+                LBM.device_synchronize(gpu)
+                @test maximum(abs, Array(sg.state.fields.rho) .- Array(sg_res.state.fields.rho)) == zero(FT)
+                @test maximum(abs, Array(sg.state.fields.B) .- Array(sg_res.state.fields.B)) == zero(FT)
+            end
+        end
+
         GC.gc(true)
         cuda_mod.reclaim()
     end
@@ -603,6 +686,26 @@ end
         @test Adapt.adapt(Array, sim.obstacles.links_f) isa BoundaryLinkList
         @test Adapt.adapt(Array, sim.obstacles.links_t) isa BoundaryLinkList
         @test Adapt.adapt(Array, sim.obstacles.solid_bmap) isa SolidBoundaryMap
+
+        sim_vec = Simulation(
+            CPU();
+            dim = 2,
+            n_comp = 3,
+            N = (16, 12),
+            bounds = ((0.0, 1.0), (0.0, 0.75)),
+            bcs = bcs,
+            mhd = true,
+            tau_g = 0.6,
+            compressible = true,
+            compressible_scheme = :vectorial,
+            boris_cA = 0.35,
+            shock_sensor = true,
+            glm = true,
+            obstacles = obs,
+        )
+        @test isbitstype(typeof(sim_vec.comp_params))
+        @test Adapt.adapt(Array, sim_vec.state) isa StateBundle
+        @test Adapt.adapt(Array, sim_vec.state).f isa LBM.Distributions.MagneticPopulationBuffer
     end
 
     @testset "Float32 vs Float64 Host KA Parity" begin
@@ -693,6 +796,70 @@ end
             ir = interior_ranges(s64.grid)
             @test maximum(abs, Float64.(s32.state.fields.rho[ir...]) .- s64.state.fields.rho[ir...]) < 1.0e-4
             @test maximum(abs, Float64.(s32.state.fields.u[ir..., :]) .- s64.state.fields.u[ir..., :]) < 1.0e-4
+        end
+
+        # 2D3C Vectorial High-Mach + Boris + LineDipole2D + Cylinder (Float32 vs Float64)
+        let
+            run_vec_cyl(FT) = begin
+                r_cyl = FT(0.16)
+                r_cav = FT(0.38)
+                p_inf = FT(0.002)
+                dip = LineDipole2D((FT(0), -FT(0.4) * r_cyl^2), (FT(0.6), FT(0.5)); r_min = FT(0.06), FT = FT)
+                obs = CylinderObstacle((FT(0.6), FT(0.5)), r_cyl; magnetic_bc = :insulating, thermal_bc = :adiabatic, FT = FT)
+                bcs = DomainBoundaries(
+                    2;
+                    faces = (
+                        SupersonicInflowBoundary(FT(1), (FT(0.18), FT(0), FT(0)), p_inf; B_in = (FT(0), FT(0.02), FT(0)), dim = 2, n_comp = 3, FT = FT),
+                        ExtrapolationOutflowBoundary(; FT = FT),
+                        ExtrapolationOutflowBoundary(; FT = FT),
+                        ExtrapolationOutflowBoundary(; FT = FT),
+                    ),
+                )
+                s = Simulation(
+                    CPU();
+                    dim = 2,
+                    n_comp = 3,
+                    N = (24, 16),
+                    bounds = ((FT(0), FT(1.5)), (FT(0), FT(1))),
+                    bcs = bcs,
+                    mhd = true,
+                    tau_g = FT(0.54),
+                    mu_visc = FT(0.002),
+                    compressible = true,
+                    compressible_scheme = :vectorial,
+                    boris_cA = FT(0.35),
+                    tau_v = FT(0.52),
+                    gamma = FT(5 / 3),
+                    glm = true,
+                    shock_sensor = true,
+                    field_splitting = dip,
+                    obstacles = obs,
+                    use_ka_on_cpu = true,
+                    FT = FT,
+                )
+                init_fields!(
+                    s;
+                    rho = FT(1),
+                    u = x -> begin
+                        r = hypot(x[1] - FT(0.6), x[2] - FT(0.5))
+                        fac = clamp((r - r_cyl) / (r_cav - r_cyl), FT(0), FT(1))^2
+                        return (FT(0.18) * fac, FT(0), FT(0))
+                    end,
+                    p = p_inf,
+                    B = (FT(0), FT(0.02), FT(0)),
+                )
+                run_simulation!(s; nsteps = 10)
+                s
+            end
+            s64 = run_vec_cyl(Float64)
+            s32 = run_vec_cyl(Float32)
+            @test eltype(s32.state.fields.rho) === Float32
+            @test s64.work.floor_hits[1] == 0
+            @test s32.work.floor_hits[1] == 0
+            ir = interior_ranges(s64.grid)
+            @test maximum(abs, Float64.(s32.state.fields.rho[ir...]) .- s64.state.fields.rho[ir...]) < 2.0e-4
+            @test maximum(abs, Float64.(s32.state.fields.u[ir..., :]) .- s64.state.fields.u[ir..., :]) < 2.0e-4
+            @test maximum(abs, Float64.(s32.state.fields.B[ir..., :]) .- s64.state.fields.B[ir..., :]) < 2.0e-4
         end
     end
 end

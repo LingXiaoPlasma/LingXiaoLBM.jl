@@ -87,5 +87,6 @@ rec = compute_reconnection_rate(sim; x_point = (0.0, 0.0))
 
 - **Setup:** $M_\infty = 1.55$ `SupersonicInflowBoundary` carrying southward IMF past an adiabatic insulating `CylinderObstacle` paired with `LineDipole2D` field splitting (`field_splitting`).
 - **Verification:** Forms a crisp detached bow shock whose standoff distance increases monotonically with surface dipole strength $B_{\text{surf}}$ (`test/test_magnetized_obstacle.jl`, `examples/magnetized_obstacle_bow_shock.jl`, plus multi-rank version in `examples/mpi_plimpton_demo.jl`).
+- **Scope & Limitations:** Validates idealized moderate-Mach ($M_\infty = 1.55$) super-Alfvénic bow-shock formation and Tanaka $\mathbf{B}_0 + \mathbf{B}_1$ perturbation splitting around an insulating obstacle (`U0 = 0`). Realistic high-Mach ($M_s \sim 5\text{–}10$) global planetary magnetospheres exceed the 1-hop 3-speed positivity and `D3Q7` Alfvén-speed envelope and require multi-scale grids plus ionospheric coupling; see [Compressible & Shocks](compressible_and_shocks.md) and [Support Matrix](support_matrix.md).
 
 ![Supersonic MHD Magnetized Cylinder Bow Shock](assets/figures/fig_magnetized_bow_shock.png)

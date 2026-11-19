@@ -56,10 +56,16 @@ end
     if a <= C
         flux = zero(FT)
         @inbounds begin
-            u_a = u_tilde[a]
+            u0_a = a <= NU ? U0_ft[a] : zero(FT)
+            u_a = u_tilde[a] + u0_a
             B_a = B_tot[a]
             for β in 1:D
-                adv_ind = @_fma(u_tilde[β], B_a, -B_tot[β] * u_a)
+                u0_β = β <= NU ? U0_ft[β] : zero(FT)
+                u_β = u_tilde[β] + u0_β
+                adv_ind = @_fma(u_β, B_a, -B_tot[β] * u_a)
+                if u0_β != zero(FT)
+                    adv_ind -= u0_β * B_evol[a]
+                end
                 term = (a == β) ? (adv_ind + psi) : adv_ind
                 flux = @_fma(FT(lat_m.c[β, k]), term, flux)
             end
@@ -68,7 +74,12 @@ end
     else
         flux_psi = zero(FT)
         @inbounds for β in 1:D
-            flux_psi = @_fma(FT(lat_m.c[β, k]), ch2 * B_evol[β], flux_psi)
+            u0_β = β <= NU ? U0_ft[β] : zero(FT)
+            psi_fl = ch2 * B_evol[β]
+            if u0_β != zero(FT)
+                psi_fl -= u0_β * psi
+            end
+            flux_psi = @_fma(FT(lat_m.c[β, k]), psi_fl, flux_psi)
         end
         return w_k * @_fma(inv_cs2, flux_psi, psi_damped)
     end

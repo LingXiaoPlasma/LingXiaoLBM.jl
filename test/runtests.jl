@@ -87,6 +87,10 @@ using LBM
         include("test_magnetized_obstacle.jl")
     end
 
+    @testset "Vectorial High-Mach & Boris-MHD" begin
+        include("test_vectorial_high_mach.jl")
+    end
+
     @testset "GPU Extension & Precision Parity" begin
         include("test_gpu_backend.jl")
     end

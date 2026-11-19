@@ -684,9 +684,10 @@ Perform vector BGK relaxation on Dellar's magnetic distribution `g_k` toward `g_
         u::SVector{C, FT},
         B_evol::SVector{C, FT},
         B_tot::SVector{C, FT},
-    ) where {D, Qm, C, FT <: AbstractFloat}
+        U0_ft::SVector{NU, FT} = zero(SVector{D, FT}),
+    ) where {D, Qm, C, NU, FT <: AbstractFloat}
     omega_g = one(FT) / tau_g
-    g_eq_vecs = ntuple(k -> equilibrium_magnetic(lat_m, k, u, B_evol, B_tot), Val(Qm))
+    g_eq_vecs = ntuple(k -> equilibrium_magnetic(lat_m, k, u, B_evol, B_tot, U0_ft), Val(Qm))
     return SMatrix{Qm, C, FT, Qm * C}(
         ntuple(Val(Qm * C)) do idx
             k = mod1(idx, Qm)

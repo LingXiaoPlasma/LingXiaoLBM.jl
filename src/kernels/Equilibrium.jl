@@ -13,7 +13,13 @@ export compute_stress_deviator,
     equilibrium_energy,
     hermite3_equilibrium_term,
     hermite3_compressible_equilibrium_term,
-    hermite3_hrr_term
+    hermite3_hrr_term,
+    boris_momentum,
+    boris_velocity,
+    boris_project,
+    vectorial_total_energy,
+    vectorial_state_and_flux,
+    equilibrium_vectorial
 
 """
     compute_stress_deviator(rho, u, p, B, B0, inv_mu0, cs2, ::Val{D}, ::Val{HasMHD}, ::Val{SplitB0}) -> SMatrix{D, D, FT}
@@ -338,14 +344,22 @@ When background field splitting is active, `B_evol = B₁` and `B_tot = B₀ + B
         u::SVector{C, FT},
         B_evol::SVector{C, FT},
         B_tot::SVector{C, FT},
-    ) where {D, Qm, C, FT <: AbstractFloat}
+        U0_ft::SVector{NU, FT} = zero(SVector{D, FT}),
+    ) where {D, Qm, C, NU, FT <: AbstractFloat}
     w_k = @inbounds lat_m.w[k]
     inv_cs2 = lat_m.inv_cs2
     return SVector{C, FT}(
         ntuple(Val(C)) do α
+            u0_α = α <= NU ? @inbounds(U0_ft[α]) : zero(FT)
+            u_lab_α = @inbounds u[α] + u0_α
             flux = zero(FT)
             @inbounds for β in 1:D
-                λ_βα = @_fma(u[β], B_tot[α], -B_tot[β] * u[α])
+                u0_β = β <= NU ? U0_ft[β] : zero(FT)
+                u_lab_β = u[β] + u0_β
+                λ_βα = @_fma(u_lab_β, B_tot[α], -B_tot[β] * u_lab_α)
+                if u0_β != zero(FT)
+                    λ_βα -= u0_β * B_evol[α]
+                end
                 flux = @_fma(FT(lat_m.c[β, k]), λ_βα, flux)
             end
             @inbounds w_k * @_fma(inv_cs2, flux, B_evol[α])
@@ -564,6 +578,212 @@ Evaluate the discrete 2nd-order Hermite equilibrium `h_i^{eq}` for total energy 
     end
     val = @_fma(inv_cs2, c_dot_q, @_fma(FT(0.5) * inv_cs4, h2_sum, E_tot_tilde))
     @inbounds return lat.w[i] * val
+end
+
+@inline function _svec_dot(a::SVector{C, FT}, b::SVector{C, FT}) where {C, FT <: AbstractFloat}
+    acc = zero(FT)
+    @inbounds for i in 1:C
+        acc = @_fma(a[i], b[i], acc)
+    end
+    return acc
+end
+
+"""
+    boris_momentum(rho, u, B_tot, inv_mu0, boris_inv_cA2) -> SVector{C, FT}
+
+Compute the conservative semi-relativistic Boris momentum
+`m_B = (rho + alpha * |B_tot|^2) * u - alpha * (B_tot ⋅ u) * B_tot`
+where `alpha = inv_mu0 * boris_inv_cA2`. Reducible cleanly to `rho * u` when `boris_inv_cA2 == 0`.
+"""
+@inline function boris_momentum(
+        rho::FT,
+        u::SVector{C, FT},
+        B_tot::SVector{C, FT},
+        inv_mu0::FT,
+        boris_inv_cA2::FT,
+    ) where {C, FT <: AbstractFloat}
+    if boris_inv_cA2 <= zero(FT) || inv_mu0 <= zero(FT)
+        return rho * u
+    end
+    alpha = inv_mu0 * boris_inv_cA2
+    b_sq = _svec_dot(B_tot, B_tot)
+    b_dot_u = _svec_dot(B_tot, u)
+    return (rho + alpha * b_sq) * u - (alpha * b_dot_u) * B_tot
+end
+
+"""
+    boris_velocity(rho, m_B, B_tot, inv_mu0, boris_inv_cA2) -> SVector{C, FT}
+
+Recover physical velocity `u` from conservative Boris momentum `m_B` via the
+exact closed-form Sherman–Morrison inverse, singularity-free even when `|B_tot| == 0`.
+"""
+@inline function boris_velocity(
+        rho::FT,
+        m_B::SVector{C, FT},
+        B_tot::SVector{C, FT},
+        inv_mu0::FT,
+        boris_inv_cA2::FT,
+    ) where {C, FT <: AbstractFloat}
+    if boris_inv_cA2 <= zero(FT) || inv_mu0 <= zero(FT)
+        return m_B / rho
+    end
+    alpha = inv_mu0 * boris_inv_cA2
+    b_sq = _svec_dot(B_tot, B_tot)
+    rho_eff = rho + alpha * b_sq
+    b_dot_m = _svec_dot(B_tot, m_B)
+    return (m_B + ((alpha / rho) * b_dot_m) * B_tot) / rho_eff
+end
+
+"""
+    boris_project(rho, dm, B_tot, inv_mu0, boris_inv_cA2) -> SVector{C, FT}
+
+Apply the semi-relativistic Boris inertial suppression tensor `rho * M_B^{-1}` to a
+momentum increment `dm`, leaving components parallel to `B_tot` untouched (`factor = 1`)
+and damping perpendicular components by `gamma_A^2 = 1 / (1 + v_A^2 / c_A^2)`.
+"""
+@inline function boris_project(
+        rho::FT,
+        dm::SVector{C, FT},
+        B_tot::SVector{C, FT},
+        inv_mu0::FT,
+        boris_inv_cA2::FT,
+    ) where {C, FT <: AbstractFloat}
+    return rho * boris_velocity(rho, dm, B_tot, inv_mu0, boris_inv_cA2)
+end
+
+"""
+    vectorial_total_energy(rho, u, p, B_pert, B_tot, gamma, inv_mu0, boris_inv_cA2, ::Val{HasMHD})
+
+Compute the conservative Hydro/MHD total energy density (using perturbation magnetic energy
+when `B_pert == B_1` under `B_0` splitting).
+"""
+@inline function vectorial_total_energy(
+        rho::FT,
+        u::SVector{C, FT},
+        p::FT,
+        B_pert::SVector{C, FT},
+        B_tot::SVector{C, FT},
+        gamma::FT,
+        inv_mu0::FT,
+        boris_inv_cA2::FT,
+        ::Val{HasMHD},
+    ) where {C, FT <: AbstractFloat, HasMHD}
+    kin_e = FT(0.5) * rho * _svec_dot(u, u)
+    mag_e = HasMHD ? FT(0.5) * inv_mu0 * _svec_dot(B_pert, B_pert) : zero(FT)
+    return kin_e + p / (gamma - one(FT)) + mag_e
+end
+
+"""
+    vectorial_state_and_flux(
+        rho, u, p, B_pert, B0, gamma, inv_mu0, boris_inv_cA2, U0,
+        ::Val{D}, ::Val{HasMHD}, ::Val{SplitB0}
+    ) -> (U::SVector{C+2, FT}, F::SMatrix{D, C+2, FT})
+
+Build the conservative state vector `U = (rho, rho * u..., E_tot)` and Galilean-shifted
+inviscid Hydro/MHD flux tensor `F[β, m]` (`β ∈ 1:D`, `m ∈ 1:C+2`) for the Jin–Xin / Bouchut
+vectorial lattice-Boltzmann formulation. Under `SplitB0`, momentum flux uses the exact
+perturbation Maxwell stress (vanishing identically at equilibrium `u = 0, B_pert = 0` in
+any curl-free static `B0`), and energy flux uses the Tanaka perturbation Poynting flux.
+"""
+@inline function vectorial_state_and_flux(
+        rho::FT,
+        u::SVector{C, FT},
+        p::FT,
+        B_pert::SVector{C, FT},
+        B0::SVector{C, FT},
+        gamma::FT,
+        inv_mu0::FT,
+        boris_inv_cA2::FT,
+        U0::SVector{D, Int},
+        ::Val{D},
+        ::Val{HasMHD},
+        ::Val{SplitB0},
+    ) where {D, C, FT <: AbstractFloat, HasMHD, SplitB0}
+    B_tot = (HasMHD && SplitB0) ? (B_pert + B0) : B_pert
+    m_vec = rho * u
+    kin_e = FT(0.5) * rho * _svec_dot(u, u)
+    mag_e = HasMHD ? FT(0.5) * inv_mu0 * _svec_dot(B_pert, B_pert) : zero(FT)
+    E_tot = kin_e + p / (gamma - one(FT)) + mag_e
+    H_hydro = kin_e + (gamma / (gamma - one(FT))) * p
+
+    p_mag_pert = if !HasMHD
+        zero(FT)
+    elseif SplitB0
+        inv_mu0 * (_svec_dot(B0, B_pert) + FT(0.5) * _svec_dot(B_pert, B_pert))
+    else
+        FT(0.5) * inv_mu0 * _svec_dot(B_pert, B_pert)
+    end
+    Btot_dot_Bpert = HasMHD ? _svec_dot(B_tot, B_pert) : zero(FT)
+    u_dot_Bpert = HasMHD ? _svec_dot(u, B_pert) : zero(FT)
+
+    U = SVector{C + 2, FT}(
+        ntuple(
+            m -> begin
+                if m == 1
+                    rho
+                elseif m <= C + 1
+                    m_vec[m - 1]
+                else
+                    E_tot
+                end
+            end, Val(C + 2)
+        ),
+    )
+
+    F = SMatrix{D, C + 2, FT}(
+        ntuple(
+            idx -> begin
+                β = ((idx - 1) % D) + 1
+                m = ((idx - 1) ÷ D) + 1
+                f_lab = if m == 1
+                    rho * u[β]
+                elseif m <= C + 1
+                    a = m - 1
+                    mom_fl = rho * u[a] * u[β] + (a == β ? p : zero(FT))
+                    if HasMHD
+                        max_cross = if SplitB0
+                            B0[a] * B_pert[β] + B_pert[a] * B0[β] + B_pert[a] * B_pert[β]
+                        else
+                            B_pert[a] * B_pert[β]
+                        end
+                        mom_fl + (a == β ? p_mag_pert : zero(FT)) - inv_mu0 * max_cross
+                    else
+                        mom_fl
+                    end
+                else
+                    e_fl = H_hydro * u[β]
+                    if HasMHD
+                        e_fl + inv_mu0 * (Btot_dot_Bpert * u[β] - u_dot_Bpert * B_tot[β])
+                    else
+                        e_fl
+                    end
+                end
+                f_lab - FT(U0[β]) * U[m]
+            end, Val(D * (C + 2))
+        ),
+    )
+    return U, F
+end
+
+"""
+    equilibrium_vectorial(lat::VelocitySet{D, Q, FT}, i::Int, m::Int, U, F) -> FT
+
+Evaluate the Jin–Xin / Bouchut linear vectorial equilibrium population
+`w_i * (U[m] + inv_cs2 * sum_β c_{β,i} * F[β, m])` for velocity direction `i`
+and conserved component `m ∈ 1:C+2`.
+"""
+@inline function equilibrium_vectorial(
+        lat::VelocitySet{D, Q, FT},
+        i::Int,
+        m::Int,
+        U::SVector{M, FT},
+        F::SMatrix{D, M, FT},
+    ) where {D, Q, M, FT <: AbstractFloat}
+    flux_proj = zero(FT)
+    @inbounds for β in 1:D
+        flux_proj = @_fma(FT(lat.c[β, i]), F[β, m], flux_proj)
+    end
+    @inbounds return lat.w[i] * @_fma(lat.inv_cs2, flux_proj, U[m])
 end
 
 end # module Equilibrium

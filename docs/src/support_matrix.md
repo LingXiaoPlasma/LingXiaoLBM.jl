@@ -10,25 +10,25 @@ This page is the single source of truth for implemented and verified capabilitie
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | `D1Q3` | Hydro & compressible 1D | $1$ | $1/3$ | $1$ | `test/test_lattices.jl`, `test/test_sod_shock_tube.jl` |
 | `D1Q5` | High-order 1D hydro | $1$ | $1$ (weighted 5-speed) | $2$ | `test/test_lattices.jl` |
-| `D1Q3_mag` | Magnetic vector $g_k$ (1D) | $1$ | $1/3$ | $1$ | `test/test_lattices.jl`, `test/test_alfven_wave.jl` |
+| `D1Q3_mag` | Magnetic vector $g_k$ & `:vectorial` 1D (`cs2 = 4//5` default) | $1$ | Tunable (`1/3` mag, `4/5` `:vectorial`) | $1$ | `test/test_lattices.jl`, `test/test_alfven_wave.jl`, `test/test_vectorial_high_mach.jl` |
 | `D2Q9` | Hydro & compressible 2D | $2$ | $1/3$ | $1$ | `test/test_lattices.jl`, `test/test_poiseuille_couette.jl` |
-| `D2Q5` | Magnetic vector $g_k$ & GLM $\psi$ (2D) | $2$ | $1/3$ | $1$ | `test/test_lattices.jl`, `test/test_orszag_tang.jl` |
+| `D2Q5` | Magnetic vector $g_k$, GLM $\psi$ & `:vectorial` 2D (`cs2 = 9//20` default) | $2$ | Tunable (`1/3` mag, `9/20` `:vectorial`) | $1$ | `test/test_lattices.jl`, `test/test_orszag_tang.jl`, `test/test_vectorial_high_mach.jl` |
 | `D2Q9_mag` | Isotropic 9-speed magnetic set (2D) | $2$ | $1/3$ | $1$ | `test/test_lattices.jl`, `test/test_orszag_tang.jl` |
 | `D3Q19` | Isothermal 3D hydro | $3$ | $1/3$ | $1$ | `test/test_lattices.jl`, `test/test_taylor_green_3d.jl` |
 | `D3Q27` | Compressible / HRR 3D hydro | $3$ | $1/3$ | $1$ | `test/test_lattices.jl`, `test/test_taylor_green_3d.jl` |
-| `D3Q7` | Magnetic vector $g_k$ & GLM $\psi$ (3D) | $3$ | $1/4$ | $1$ | `test/test_lattices.jl`, `test/test_alfven_wave.jl` |
+| `D3Q7` | Magnetic vector $g_k$, GLM $\psi$ & `:vectorial` 3D (`cs2 = 3//10` default) | $3$ | Tunable (`1/4` mag, `3/10` `:vectorial`) | $1$ | `test/test_lattices.jl`, `test/test_alfven_wave.jl`, `test/test_vectorial_high_mach.jl` |
 | `D3Q15` | Alternate 3D magnetic / hydro set | $3$ | $1/3$ | $1$ | `test/test_lattices.jl` |
 
 ## 2. Dimension–Component (`D × C`) & Physics Regimes
 
 | Configuration | Transverse Populations | Hydrodynamic Physics | MHD & GLM Support | Verified |
 | :--- | :---: | :--- | :--- | :--- |
-| `1D1C` (`dim=1, n_comp=1`) | $0$ | Isothermal & compressible (Sod) | Hydro-only | `test/test_sod_shock_tube.jl` |
-| `1D2C` (`dim=1, n_comp=2`) | $1$ ($\phi_{1,k}$) | Isothermal & compressible | Yes (Hartmann, Brio-Wu) | `test/test_hartmann.jl`, `test/test_brio_wu.jl` |
-| `1D3C` (`dim=1, n_comp=3`) | $2$ ($\phi_{1,k}, \phi_{2,k}$) | Isothermal & compressible | Yes (Alfvén, Brio-Wu + $B_z$) | `test/test_alfven_wave.jl`, `test/test_brio_wu.jl` |
-| `2D2C` (`dim=2, n_comp=2`) | $0$ | Isothermal & compressible | Yes (Hartmann, Orszag-Tang, Harris) | `test/test_orszag_tang.jl`, `test/test_harris_reconnection.jl` |
-| `2D3C` (`dim=2, n_comp=3`) | $1$ ($\phi_{1,k}$) | Isothermal & compressible | Yes (Guide-field Harris sheet) | `test/test_harris_reconnection.jl` |
-| `3D3C` (`dim=3, n_comp=3`) | $0$ | Isothermal & compressible | Yes (TGV, 3D Orszag-Tang + GLM) | `test/test_taylor_green_3d.jl`, `test/test_orszag_tang.jl` |
+| `1D1C` (`dim=1, n_comp=1`) | $0$ | Isothermal & compressible (Sod, `:vectorial`) | Hydro-only | `test/test_sod_shock_tube.jl`, `test/test_vectorial_high_mach.jl` |
+| `1D2C` (`dim=1, n_comp=2`) | $1$ ($\phi_{1,k}$, omitted in `:vectorial`) | Isothermal & compressible | Yes (Hartmann, Brio-Wu, Ohmic heating) | `test/test_hartmann.jl`, `test/test_brio_wu.jl`, `test/test_vectorial_high_mach.jl` |
+| `1D3C` (`dim=1, n_comp=3`) | $2$ ($\phi_{1,k}, \phi_{2,k}$, omitted in `:vectorial`) | Isothermal & compressible | Yes (Alfvén, Brio-Wu + $B_z$, Boris) | `test/test_alfven_wave.jl`, `test/test_brio_wu.jl`, `test/test_vectorial_high_mach.jl` |
+| `2D2C` (`dim=2, n_comp=2`) | $0$ | Isothermal & compressible | Yes (Hartmann, Orszag-Tang, Harris, Bow2D) | `test/test_orszag_tang.jl`, `test/test_harris_reconnection.jl`, `test/test_vectorial_high_mach.jl` |
+| `2D3C` (`dim=2, n_comp=3`) | $1$ ($\phi_{1,k}$, omitted in `:vectorial`) | Isothermal & compressible | Yes (Guide-field Harris, Oblique MHD wave) | `test/test_harris_reconnection.jl`, `test/test_vectorial_high_mach.jl` |
+| `3D3C` (`dim=3, n_comp=3`) | $0$ | Isothermal & compressible | Yes (TGV, 3D Orszag-Tang + GLM, Bow3D) | `test/test_taylor_green_3d.jl`, `test/test_orszag_tang.jl`, `test/test_vectorial_high_mach.jl` |
 
 ## 3. Collision Operators, Forcing & Subgrid Closures
 
@@ -38,6 +38,7 @@ This page is the single source of truth for implemented and verified capabilitie
 | TRT | `TRTCollision` | Symmetric/antisymmetric split, `magic = 3/16` | `test/test_poiseuille_couette.jl`, `test/test_hartmann.jl` |
 | MRT | `MRTCollision` | Weighted Gram-Schmidt moments, `tau_bulk`, `s_ghost` | `test/test_cpu_kernels.jl`, `test/test_taylor_green_3d.jl` |
 | HRR | `HRRCollision` | Finite-diff strain blending `sigma ∈ [0, 1]`, 3rd-order Hermite | `test/test_sod_shock_tube.jl`, `test/test_taylor_green_3d.jl` |
+| Vectorial Jin–Xin & Boris MHD | `compressible_scheme = :vectorial`, `boris_cA` | Conservative $(\rho,\rho\mathbf{u},E_{\text{tot}})$ linear relaxation (`tau_v`), `apply_vectorial_hydro_bcs!`, `apply_obstacle_vectorial_bcs!`, Boris projection | `test/test_vectorial_high_mach.jl` |
 | Body forcing | `ConstantBodyForce`, `GuoForcing`, `EDMForcing` | Zero-cost `NoForcing` elision | `test/test_poiseuille_couette.jl`, `test/test_cpu_kernels.jl` |
 | Subgrid LES | `SmagorinskyLES`, `NoTurbulenceModel` | Local $|\Pi_{\text{neq}}|$ closure | `test/test_taylor_green_3d.jl` |
 
@@ -62,3 +63,23 @@ The following claims are audited against documentation pages by `docs/check_clai
 | "unconditionally stable" | Explicit discrete-velocity LBM subject to acoustic/fast-magnetosonic CFL bounds, relaxation positivity ($\tau > 0.5$), and compressible positivity floor guards (`rho_floor`, `p_floor`). |
 | "exact div B = 0 everywhere" | Exact $\partial_x B_x = 0$ in periodic 1D; in 2D/3D, divergence errors are damped and transported via local Lattice-Dedner GLM $\psi$ rather than constrained transport. |
 | "adaptive mesh refinement" | All `UniformGrid{D,FT}` meshes use uniform isotropic cell spacing `dx` in `v0.1`. |
+| "arbitrary Mach" / "hypersonic blunt-body" | Default `:hermite` targets $\text{Ma} \lesssim 2$ (`U0 = 0`) and $\text{Ma} \lesssim 3$ (`U0 != 0`), while `compressible_scheme = :vectorial` + `boris_cA` extends verified shocks and dipole bow shocks up to $M_\infty = 6\text{–}8$ (`test/test_vectorial_high_mach.jl`), still bounded by the Jin–Xin subcharacteristic speed limit $\lVert\mathbf{u} - \mathbf{U}_0\rVert + c_{f,\text{Boris}} \le c_s$ ($0.894$ 1D, $0.671$ 2D, $0.548$ 3D) ([Compressible & Shocks](compressible_and_shocks.md)). |
+| "global planetary magnetosphere" | Supports local MHD turbulence/reconnection, low-Mach `:hermite` bow shocks (`test/test_magnetized_obstacle.jl`), and idealized compact-box high-Mach ($M_\infty = 6\text{–}8$) dipole bow shocks with `:vectorial` + `boris_cA` (`test/test_vectorial_high_mach.jl`), not full global $200\,R_P$ planetary magnetospheres with ionospheric coupling or non-uniform grids (§6). |
+
+## 6. Space-Plasma & Magnetosphere Applicability
+
+| Space-Plasma Regime | Suitability in v0.1 | Scope & Governing Constraints |
+| :--- | :---: | :--- |
+| Local MHD waves, shear layers & turbulence | High | Periodic/shear boxes at $\text{Ma} \lesssim 1.5$ with `2D3C`/`3D3C`, `SmagorinskyLES`, and `glm = true`. |
+| Visco-resistive reconnection (`2D2C`, `2D3C` guide field, `3D3C`) | Good | Validated on Harris sheets (`test/test_harris_reconnection.jl`); Sweet–Parker / tearing regimes only (no Hall term). |
+| Sub-Alfvénic / low-Mach ($M_\infty \lesssim 2$) dipole prototypes (`:hermite`) | Good (Prototype) | `DipoleField` / `LineDipole2D` + `SphereObstacle` / `CylinderObstacle` on compact boxes (`test/test_magnetized_obstacle.jl`). |
+| Compact-box high-Mach ($M_\infty \sim 6\text{–}8$) dipole bow shocks (`:vectorial` + `boris_cA`) | Good (Prototype) | Validated in `2D2C` ($M_\infty = 8$) and `3D3C` ($M_\infty = 6$) with super-lattice $B_{\text{surf}} > 0.5$ (`test/test_vectorial_high_mach.jl`), subject to uniform `dx` and explicit CFL. |
+| Full global ($200\,R_P$) planetary magnetospheres | Out of Scope | Blocked by uniform-grid `UniformGrid` memory scaling, no AMR, no M–I ionospheric coupling, and static inflow BCs. |
+| Collisionless kinetic / foreshock / Hall reconnection regimes | Out of Scope | Single-fluid collisional MHD lacks Hall Ohm's law, pressure anisotropy, and kinetic velocity-space physics. |
+
+Key governing constraints in `v0.1`:
+
+- **Fast-magnetosonic CFL, subcharacteristic bound & Boris Alfvén limiting:** Explicit 1-hop streaming on `:hermite` requires $\lVert\mathbf{u} - \mathbf{U}_0\rVert_\infty + c_f < 1$, while `:vectorial` Jin–Xin relaxation obeys the subcharacteristic speed limit $\lVert\mathbf{u} - \mathbf{U}_0\rVert + c_{f,\text{eff}} \le c_s$ ($0.894$ 1D, $0.671$ 2D, $0.548$ 3D). While `compressible_scheme = :vectorial` removes 3-speed `:hermite` cold-upstream negativity up to $M_\infty \sim 6\text{–}8$ and `boris_cA > 0` caps strong inner-dipole Alfvén signal speeds ($v_{A,\text{eff}} = v_A / \sqrt{1 + v_A^2/c_A^2} \le c_A$), local flow and shock-heated sound speeds must respect these wave bounds.
+- **Uniform isotropic grid scaling:** [`UniformGrid`](@ref) uses constant `dx`; resolving planetary inner boundaries ($\sim 0.15\,R_P$) across a $200\,R_P$ magnetotail exceeds practical uniform-grid memory budgets (`656 B`/`1312 B` per cell for `:hermite` `D3Q27+D3Q7`, and `(C+2)*Q*2 + ...` double buffers for `:vectorial`).
+- **Inner-sphere & solar-wind boundary closures:** [`SphereObstacle`](@ref) applies solid fluid bounce-back rather than field-aligned-current magnetosphere–ionosphere potential coupling, and [`SupersonicInflowBoundary`](@ref) prescribes static inflow constants rather than time-varying `(x, t)` solar-wind/IMF profiles.
+- **Single-fluid visco-resistive MHD:** Lacks Hall and electron-pressure Ohm's law terms ($\mathbf{J}\times\mathbf{B}/(ne)$), gyrotropic pressure anisotropy ($p_\parallel \ne p_\perp$), and kinetic Vlasov/PIC velocity-space physics.
