@@ -1,6 +1,6 @@
 # Physical Validations
 
-`LBM.jl` validates ten canonical fluid and plasma physics problems spanning viscous channels, incompressible wakes, Alfvén waves, shock tubes, magnetic reconnection, and magnetized bow shocks. Each regime also has a standalone runnable script under `examples/`.
+`LBM.jl` validates eleven canonical fluid and plasma physics problems spanning viscous channels, incompressible wakes, Alfvén waves, shock tubes, magnetic reconnection, and moderate- to high-Mach magnetized bow shocks. Each regime also has a standalone runnable script under `examples/`.
 
 ## 1. Poiseuille & Couette Channel Flows
 
@@ -90,3 +90,10 @@ rec = compute_reconnection_rate(sim; x_point = (0.0, 0.0))
 - **Scope & Limitations:** Validates idealized moderate-Mach ($M_\infty = 1.55$) super-Alfvénic bow-shock formation and Tanaka $\mathbf{B}_0 + \mathbf{B}_1$ perturbation splitting around an insulating obstacle (`U0 = 0`). Realistic high-Mach ($M_s \sim 5\text{–}10$) global planetary magnetospheres exceed the 1-hop 3-speed positivity and `D3Q7` Alfvén-speed envelope and require multi-scale grids plus ionospheric coupling; see [Compressible & Shocks](compressible_and_shocks.md) and [Support Matrix](support_matrix.md).
 
 ![Supersonic MHD Magnetized Cylinder Bow Shock](assets/figures/fig_magnetized_bow_shock.png)
+
+## 11. High-Mach Vectorial Boris-MHD Dipole Bow Shock ($M_\infty = 8.0, M_A = 8.0$)
+
+- **Setup:** $M_\infty = 8.0$, $M_A = 8.0$ cold supersonic MHD inflow (`compressible_scheme = :vectorial`, `tau_v = 0.505`, `boris_cA = 0.35`, `glm = true`, `shock_sensor = true`) past an adiabatic insulating `CylinderObstacle` with strong `LineDipole2D` field splitting ($B_{\text{surf}} = 0.6 > c_{s,m}$).
+- **Verification:** Reaches near-strong-shock compression ($\max \rho / \rho_\infty \approx 3.92$ vs monatomic limit $4.0$, $\max p / p_\infty > 170$) with `floor_hits == 0`, clean magnetic standoff ahead of the unmagnetized cylinder reference, and 3D3C ($M_\infty = 6.0, M_A = 8.0$) parity (`test/test_vectorial_high_mach.jl`, `examples/vectorial_high_mach_bow_shock.jl`).
+
+![High-Mach Vectorial Boris-MHD Dipole Bow Shock](assets/figures/fig_vectorial_high_mach_bow_shock.png)

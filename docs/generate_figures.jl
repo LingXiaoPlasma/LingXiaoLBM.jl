@@ -489,7 +489,7 @@ end
 function _exact_briowu(x::AbstractVector{Float64}, t::Float64; gamma = 2.0, Bx = 0.75)
     WL = (1.0, 0.0, 0.0, 1.0, 1.0)
     WR = (0.125, 0.0, 0.0, 0.1, -1.0)
-    z = [0.676, 0.695, 0.117, 0.240]
+    z = [0.676, 0.695, 0.117, 0.24]
     for _ in 1:40
         function res4(q)
             W1, _, _, _ = _bw_integrate_raref(WL, q[1]; sigma = -1.0, fast = true, gamma = gamma, Bx = Bx)
@@ -987,6 +987,130 @@ function generate_magnetized_bow_shock()
 end
 
 # ------------------------------------------------------------------------------
+# 8. High-Mach Vectorial Boris-MHD Bow Shock (M_inf = 8.0, M_A = 8.0)
+# ------------------------------------------------------------------------------
+function generate_vectorial_high_mach_bow_shock()
+    N = (140, 100)
+    bounds = ((-2.0, 2.2), (-1.5, 1.5))
+    rho_in = 1.0
+    u_inf = 0.24
+    c_s = 0.03
+    gamma = 5 / 3
+    p_in = rho_in * c_s^2 / gamma
+    R_obs = 0.25
+    c_obs = (0.0, 0.0)
+    dx = (bounds[1][2] - bounds[1][1]) / N[1]
+    D_lat = 2.0 * R_obs / dx
+    mu_lat = u_inf * D_lat / 80.0
+    tau_g = 0.5 + 3.0 * mu_lat
+
+    function _run_case(use_dipole::Bool)
+        b_imf = use_dipole ? 0.03 : 0.0
+        bg = use_dipole ? LineDipole2D((0.0, -0.6 * R_obs^2), c_obs; r_min = 0.1) : NoBackgroundField()
+        obs = CylinderObstacle(c_obs, R_obs; thermal_bc = :adiabatic, magnetic_bc = :insulating)
+        bcs = DomainBoundaries(
+            2;
+            faces = (
+                SupersonicInflowBoundary(
+                    rho_in, (u_inf, 0.0), p_in; B_in = (0.0, b_imf), dim = 2, n_comp = 2
+                ),
+                ExtrapolationOutflowBoundary(; sponge_width = 4, sigma_sponge = 0.1),
+                ExtrapolationOutflowBoundary(; sponge_width = 4, sigma_sponge = 0.1),
+                ExtrapolationOutflowBoundary(; sponge_width = 4, sigma_sponge = 0.1),
+            ),
+        )
+        sim = Simulation(
+            CPU();
+            dim = 2,
+            n_comp = 2,
+            N = N,
+            bounds = bounds,
+            bcs = bcs,
+            obstacles = obs,
+            mhd = true,
+            field_splitting = bg,
+            tau_g = tau_g,
+            constant_transport = true,
+            mu_visc = mu_lat,
+            compressible = true,
+            compressible_scheme = :vectorial,
+            boris_cA = 0.35,
+            tau_v = 0.505,
+            gamma = gamma,
+            glm = true,
+            shock_sensor = true,
+        )
+        r_cav = use_dipole ? 0.65 : R_obs
+        init_fields!(
+            sim;
+            rho = rho_in,
+            u = x -> begin
+                r = hypot(x[1] - c_obs[1], x[2] - c_obs[2])
+                s = use_dipole ?
+                    clamp((r - R_obs) / (r_cav - R_obs), 0.0, 1.0)^2 :
+                    clamp(1.0 - R_obs^2 / max(r^2, R_obs^2), 0.0, 1.0)
+                return (u_inf * s, 0.0)
+            end,
+            p = p_in,
+            B = x -> begin
+                r = hypot(x[1] - c_obs[1], x[2] - c_obs[2])
+                s = use_dipole ? clamp((r - R_obs) / (r_cav - R_obs), 0.0, 1.0)^2 : 0.0
+                return (0.0, b_imf * s)
+            end,
+        )
+        run_simulation!(sim; nsteps = 360)
+        return sim
+    end
+
+    sim_dip = _run_case(true)
+    sim_unm = _run_case(false)
+
+    ir = interior_ranges(sim_dip.grid)
+    x = [cell_coord(sim_dip.grid, 1, ix) for ix in 1:N[1]]
+    y = [cell_coord(sim_dip.grid, 2, iy) for iy in 1:N[2]]
+    mask = Array(sim_dip.obstacles.solid_mask[ir...])
+    rho_dip = [mask[i, j] ? NaN : Float64(sim_dip.state.fields.rho[ir[1][i], ir[2][j]]) for i in 1:N[1], j in 1:N[2]]
+    rho_unm = [mask[i, j] ? NaN : Float64(sim_unm.state.fields.rho[ir[1][i], ir[2][j]]) for i in 1:N[1], j in 1:N[2]]
+
+    j_mid = cld(N[2], 2)
+    up_idx = [i for i in 1:N[1] if x[i] < -R_obs]
+
+    fig = Figure(; size = (1220, 480))
+    theta = range(0, 2 * pi; length = 120)
+    ax1 = Axis(
+        fig[1, 1];
+        title = L"Vectorial Boris-MHD Dipole Bow Shock ($M_\infty = 8,\; M_A = 8$): $\rho$",
+        xlabel = L"x",
+        ylabel = L"y",
+        aspect = DataAspect(),
+    )
+    hm1 = heatmap!(ax1, x, y, rho_dip; colormap = :inferno)
+    lines!(ax1, c_obs[1] .+ R_obs .* cos.(theta), c_obs[2] .+ R_obs .* sin.(theta); color = :cyan, linewidth = 1.8)
+    Colorbar(fig[1, 2], hm1)
+
+    ax2 = Axis(
+        fig[1, 3];
+        title = L"Stagnation-Line Density ($y \approx 0$): Magnetic Standoff",
+        xlabel = L"x",
+        ylabel = L"\rho / \rho_\infty",
+    )
+    lines!(ax2, x[up_idx], rho_unm[up_idx, j_mid]; color = :slategray, linestyle = :dash, linewidth = 2.2, label = "Unmagnetized cylinder")
+    lines!(ax2, x[up_idx], rho_dip[up_idx, j_mid]; color = :crimson, linewidth = 2.4, label = L"Dipole ($B_{\mathrm{surf}} = 0.6$, Boris $c_A = 0.35$)")
+    vlines!(ax2, [-R_obs]; color = :black, linestyle = :dot, linewidth = 1.4, label = L"Obstacle edge ($x = -R$)")
+    axislegend(ax2; position = :lt, labelsize = 15, backgroundcolor = (:white, 0.88))
+
+    data_aspect = (bounds[1][2] - bounds[1][1]) / (bounds[2][2] - bounds[2][1])
+    colsize!(fig.layout, 1, Aspect(1, data_aspect))
+    colgap!(fig.layout, 1, 10)
+    colgap!(fig.layout, 2, 34)
+    resize_to_layout!(fig)
+
+    _save_fig(fig, "fig_vectorial_high_mach_bow_shock")
+    GC.gc()
+    return nothing
+end
+
+# ------------------------------------------------------------------------------
 # 8. Measured M19 Hardware Throughput & MS-MPI Scaling Summary
 # ------------------------------------------------------------------------------
 function generate_mpi_performance_summary()
@@ -1109,6 +1233,14 @@ function main()
         "generate_magnetized_bow_shock()",
     )
 
+    generate_vectorial_high_mach_bow_shock()
+    record_figure!(
+        figures,
+        "fig_vectorial_high_mach_bow_shock",
+        ["docs/generate_figures.jl", "examples/vectorial_high_mach_bow_shock.jl"],
+        "generate_vectorial_high_mach_bow_shock()",
+    )
+
     generate_mpi_performance_summary()
     record_figure!(
         figures,
@@ -1123,7 +1255,7 @@ function main()
     )
 
     write_manifest!(figures; generated_by = "docs/generate_figures.jl")
-    println("Done generating all 8 documentation figures.")
+    println("Done generating all 9 documentation figures.")
     return nothing
 end
 
