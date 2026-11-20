@@ -676,7 +676,7 @@ function _update_inflow_face!(
             buf.h_B[1, a] = B[a]
         end
     end
-    if !(backend isa CPU)
+    if !(backend isa CPU) || buf.dev_view.rho !== buf.h_rho
         copyto!(buf.dev_view.rho, buf.h_rho)
         copyto!(buf.dev_view.u, buf.h_u)
         copyto!(buf.dev_view.p, buf.h_p)
@@ -706,7 +706,7 @@ function _update_inflow_face!(
             buf.h_B[kt, a] = B[a]
         end
     end
-    if !(backend isa CPU)
+    if !(backend isa CPU) || buf.dev_view.rho !== buf.h_rho
         copyto!(buf.dev_view.rho, buf.h_rho)
         copyto!(buf.dev_view.u, buf.h_u)
         copyto!(buf.dev_view.p, buf.h_p)
@@ -743,7 +743,7 @@ function _update_inflow_face!(
             buf.h_B[k1, k2, a] = B[a]
         end
     end
-    if !(backend isa CPU)
+    if !(backend isa CPU) || buf.dev_view.rho !== buf.h_rho
         copyto!(buf.dev_view.rho, buf.h_rho)
         copyto!(buf.dev_view.u, buf.h_u)
         copyto!(buf.dev_view.p, buf.h_p)

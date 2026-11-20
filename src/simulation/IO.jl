@@ -5,8 +5,16 @@ using JLD2: jldopen
 using KernelAbstractions: CPU, KernelAbstractions
 using ReadVTK: VTKFile, get_coordinates, get_data, get_point_data
 using TimerOutputs: TimerOutput
-using WriteVTK: vtk_grid, vtk_save
+using WriteVTK: pvtk_grid, vtk_grid, vtk_save
 using ..Diagnostics: compute_current_density_field
+using ..DistributedDomain:
+    CartesianPartition,
+    comm_rank,
+    comm_size,
+    create_ghost_exchange,
+    exchange_halos!,
+    global_reduce!,
+    mpi_barrier
 using ..Distributions:
     MacroscopicFields,
     MagneticPopulationBuffer,
@@ -15,7 +23,7 @@ using ..Distributions:
 using ..Grids: cell_coords, interior_ranges
 using ..Ionosphere: IonosphereCoupler
 using ..NestedRefinement: NestedLevel
-using ..SimulationModule: Simulation
+using ..SimulationModule: DistributedSimContext, Simulation, _is_vectorial
 using ..Workspace: StepWorkspace
 
 export VTKFieldData,
@@ -155,6 +163,7 @@ function _pack_sim_dict(
         "units" => sim.units,
         "iono_host" => iono_host,
         "fine_ckpt" => fine_ckpt,
+        "partition" => sim.dist === nothing ? nothing : sim.dist.partition,
         "f_a" => f_a,
         "f_b" => f_b,
         "phi_pairs" => phi_pairs,
@@ -173,7 +182,9 @@ end
 
 Serialize complete `Simulation` state (all double-buffered populations, macroscopic fields,
 workspace, boundaries, obstacles, ionosphere, nested refinement levels, units, and step
-counters) to a lossless `JLD2` file.
+counters) to a lossless `JLD2` file. For distributed MPI simulations (`sim.dist !== nothing`),
+each rank writes a shard `<stem>_rank<rrrr>.jld2` and rank 0 writes a lightweight manifest at
+`filepath.jld2`.
 """
 function save_checkpoint(
         sim::Simulation{D, C, FT, HasMHD, SplitB0},
@@ -181,12 +192,48 @@ function save_checkpoint(
         metadata::Union{Nothing, AbstractDict} = nothing,
     ) where {D, C, FT, HasMHD, SplitB0}
     out_path = endswith(filepath, ".jld2") ? String(filepath) : String(filepath) * ".jld2"
+    if sim.dist === nothing
+        d = _pack_sim_dict(sim; metadata = metadata)
+        jldopen(out_path, "w") do f
+            for (k, v) in d
+                f[k] = v
+            end
+        end
+        return out_path
+    end
+
+    part = sim.dist.partition
+    comm = sim.dist.comm
+    rk = part.rank
+    nr = part.n_ranks
+    parent_dir = dirname(out_path)
+    if rk == 0 && !isempty(parent_dir)
+        mkpath(parent_dir)
+    end
+    comm !== nothing && mpi_barrier(comm)
+
+    stem = out_path[1:(end - 5)]
+    shard_path = "$(stem)_rank$(lpad(rk, 4, '0')).jld2"
     d = _pack_sim_dict(sim; metadata = metadata)
-    jldopen(out_path, "w") do f
+    jldopen(shard_path, "w") do f
         for (k, v) in d
             f[k] = v
         end
     end
+
+    if rk == 0
+        meta_dict = metadata === nothing ? copy(sim.metadata) : Dict{String, Any}(metadata)
+        jldopen(out_path, "w") do f
+            f["is_distributed"] = true
+            f["n_ranks"] = nr
+            f["procs"] = part.procs
+            f["global_N"] = part.global_N
+            f["t"] = sim.t
+            f["step"] = sim.step
+            f["meta_dict"] = meta_dict
+        end
+    end
+    comm !== nothing && mpi_barrier(comm)
     return out_path
 end
 
@@ -199,14 +246,16 @@ function save_checkpoint(
 end
 
 """
-    load_checkpoint(filepath::AbstractString, backend=CPU(); use_ka_on_cpu=nothing) -> Simulation
+    load_checkpoint(filepath::AbstractString, backend=CPU(); comm=nothing, use_ka_on_cpu=nothing) -> Simulation
 
 Restore a complete `Simulation` saved by `save_checkpoint` onto `backend`, preserving exact
-binary population states (`L∞ == 0.0` restart parity).
+binary population states (`L∞ == 0.0` restart parity). For distributed MPI checkpoints, pass
+the active communicator via `comm` with `comm_size(comm)` matching the saved rank count.
 """
 function load_checkpoint(
         filepath::AbstractString,
         backend = CPU();
+        comm = nothing,
         use_ka_on_cpu::Union{Nothing, Bool} = nothing,
     )
     in_path = isfile(filepath) ? String(filepath) :
@@ -216,12 +265,45 @@ function load_checkpoint(
     data = jldopen(in_path, "r") do f
         Dict{String, Any}(k => f[k] for k in keys(f))
     end
-    return _unpack_sim_dict(data, backend; use_ka_on_cpu = use_ka_on_cpu)
+    is_dist_ckpt = get(data, "is_distributed", false)::Bool
+    if !is_dist_ckpt
+        if comm !== nothing && comm_size(comm) > 1
+            throw(
+                ArgumentError(
+                    "Checkpoint '$in_path' is a single-rank checkpoint and cannot be loaded onto $(comm_size(comm)) MPI ranks.",
+                ),
+            )
+        end
+        return _unpack_sim_dict(data, backend; comm = nothing, use_ka_on_cpu = use_ka_on_cpu)
+    end
+
+    comm !== nothing || throw(
+        ArgumentError(
+            "Checkpoint '$in_path' is a distributed ($(data["n_ranks"])-rank) checkpoint; pass `comm` to `load_checkpoint`.",
+        ),
+    )
+    nr_saved = data["n_ranks"]::Int
+    nr_cur = comm_size(comm)
+    nr_cur == nr_saved || throw(
+        ArgumentError(
+            "Checkpoint '$in_path' was saved with $nr_saved ranks, but comm has $nr_cur ranks.",
+        ),
+    )
+    stem = endswith(in_path, ".jld2") ? in_path[1:(end - 5)] : in_path
+    rk = comm_rank(comm)
+    shard_path = "$(stem)_rank$(lpad(rk, 4, '0')).jld2"
+    !isfile(shard_path) &&
+        Base.systemerror(:open, true; extrainfo = "Distributed checkpoint shard not found: $shard_path")
+    shard_data = jldopen(shard_path, "r") do f
+        Dict{String, Any}(k => f[k] for k in keys(f))
+    end
+    return _unpack_sim_dict(shard_data, backend; comm = comm, use_ka_on_cpu = use_ka_on_cpu)
 end
 
 function _unpack_sim_dict(
         data::Dict{String, Any},
         backend = CPU();
+        comm = nothing,
         use_ka_on_cpu::Union{Nothing, Bool} = nothing,
     )
 
@@ -329,11 +411,35 @@ function _unpack_sim_dict(
     )
 
     timer = (params["enable_timer"]::Bool) ? TimerOutput() : nothing
+    part = get(data, "partition", nothing)
+    dist_ctx = if part !== nothing && comm !== nothing
+        part_t = part::CartesianPartition{D, FT}
+        is_vec = cparams !== nothing && _is_vectorial(cparams)
+        use_glm = HasMHD && !isempty(fields.psi)
+        max_comp = max(
+            is_vec ? length(lat.w) * (C + 2) : length(lat.w),
+            (C > D && !is_vec) ? length(lat_t.w) : 1,
+            HasMHD ? length(lat_m.w) * (use_glm ? C + 1 : C) : 1,
+            C,
+        )
+        ex = create_ghost_exchange(grid, backend; max_comp = max_comp)
+        h_grid = grid.halo
+        stab_bounds = ntuple(Val(D)) do d
+            lo_d = first(part_t.global_ranges[d]) > 1 ? h_grid : (h_grid + 1)
+            hi_d = last(part_t.global_ranges[d]) < part_t.global_N[d] ? (h_grid + grid.N[d] + 1) : (h_grid + grid.N[d])
+            (lo_d, hi_d)
+        end
+        DistributedSimContext{D, FT, typeof(part_t), typeof(ex), typeof(comm)}(
+            part_t, ex, comm, stab_bounds,
+        )
+    else
+        nothing
+    end
     iono_host = get(data, "iono_host", nothing)
     iono = iono_host === nothing ? nothing : _iono_to_backend(iono_host, obs, backend)
     fine_ckpt = get(data, "fine_ckpt", nothing)
     fine_lvl = if fine_ckpt !== nothing
-        f_sim = _unpack_sim_dict(fine_ckpt["sim"], backend; use_ka_on_cpu = use_ka_on_cpu)
+        f_sim = _unpack_sim_dict(fine_ckpt["sim"], backend; comm = comm, use_ka_on_cpu = use_ka_on_cpu)
         cf_mask = get(fine_ckpt, "cf_mask", ntuple(_ -> true, Val(6)))::NTuple{6, Bool}
         NestedLevel{D, typeof(f_sim), FT}(
             f_sim,
@@ -368,7 +474,7 @@ function _unpack_sim_dict(
         typeof(backend),
         typeof(work),
         typeof(cparams),
-        Nothing,
+        typeof(dist_ctx),
         typeof(iono),
         typeof(fine_lvl),
     }(
@@ -391,7 +497,7 @@ function _unpack_sim_dict(
         units,
         backend,
         work,
-        nothing,
+        dist_ctx,
         iono,
         fine_lvl,
         use_ka,
@@ -478,44 +584,150 @@ end
 function _write_vtk_single_level(
         sim::Simulation{D, C, FT, HasMHD, SplitB0}, clean_path::AbstractString
     ) where {D, C, FT, HasMHD, SplitB0}
-    cc = cell_coords(sim.grid)
-    x_pts = collect(Float64, cc[1])
-    y_pts = D >= 2 ? collect(Float64, cc[2]) : [0.0]
-    z_pts = D == 3 ? collect(Float64, cc[3]) : [0.0]
-    dims3 = (length(x_pts), length(y_pts), length(z_pts))
-    ir = interior_ranges(sim.grid)
     fld = sim.state.fields
+    if sim.dist === nothing
+        cc = cell_coords(sim.grid)
+        x_pts = collect(Float64, cc[1])
+        y_pts = D >= 2 ? collect(Float64, cc[2]) : [0.0]
+        z_pts = D == 3 ? collect(Float64, cc[3]) : [0.0]
+        dims3 = (length(x_pts), length(y_pts), length(z_pts))
+        ir = interior_ranges(sim.grid)
 
-    vtk = vtk_grid(clean_path, x_pts, y_pts, z_pts)
-    vtk["rho"] = _pack_vtk_scalar(fld.rho, ir, dims3)
-    vtk["p"] = _pack_vtk_scalar(fld.p, ir, dims3)
-    vtk["u"] = _pack_vtk_vec3(fld.u, ir, dims3, D, C)
+        vtk = vtk_grid(clean_path, x_pts, y_pts, z_pts)
+        vtk["rho"] = _pack_vtk_scalar(fld.rho, ir, dims3)
+        vtk["p"] = _pack_vtk_scalar(fld.p, ir, dims3)
+        vtk["u"] = _pack_vtk_vec3(fld.u, ir, dims3, D, C)
+
+        if sim.comp_params !== nothing
+            vtk["T"] = _pack_vtk_scalar(fld.T, ir, dims3)
+            vtk["E_tot"] = _pack_vtk_scalar(fld.E_tot, ir, dims3)
+        end
+        if HasMHD
+            vtk["B"] = _pack_vtk_vec3(fld.B, ir, dims3, D, C)
+            J_arr = compute_current_density_field(sim)
+            vtk["J"] = _pack_vtk_int_vec3(J_arr, dims3, D)
+            if SplitB0
+                vtk["B0"] = _pack_vtk_vec3(fld.B0, ir, dims3, D, C)
+                vtk["B_tot"] = _pack_vtk_vec3_sum(fld.B, fld.B0, ir, dims3, D, C)
+            end
+        end
+        if !isempty(fld.psi)
+            vtk["psi"] = _pack_vtk_scalar(fld.psi, ir, dims3)
+        end
+        if !isempty(fld.shock_sensor)
+            vtk["shock_sensor"] = _pack_vtk_scalar(fld.shock_sensor, ir, dims3)
+        end
+        if sim.obstacles !== nothing
+            vtk["solid_mask"] = _pack_vtk_scalar(sim.obstacles.solid_mask, ir, dims3)
+        end
+        vtk["time"] = Float64(sim.t)
+        vtk["step"] = Float64(sim.step)
+        return vtk_save(vtk)
+    end
+
+    part = sim.dist.partition
+    ex = sim.dist.exchange
+    comm = sim.dist.comm
+    rk = part.rank
+    nr = part.n_ranks
+    use_ka = sim.use_ka_on_cpu
+
+    # Sync macroscopic halos so the +1 overlap layer on internal rank seams is exact
+    if comm !== nothing
+        exchange_halos!(fld.rho, ex, part, comm, sim.backend; use_ka = use_ka, tag_base = 810)
+        exchange_halos!(fld.p, ex, part, comm, sim.backend; use_ka = use_ka, tag_base = 820)
+        exchange_halos!(fld.u, ex, part, comm, sim.backend; use_ka = use_ka, tag_base = 830)
+        if sim.comp_params !== nothing
+            exchange_halos!(fld.T, ex, part, comm, sim.backend; use_ka = use_ka, tag_base = 840)
+            !isempty(fld.E_tot) &&
+                exchange_halos!(fld.E_tot, ex, part, comm, sim.backend; use_ka = use_ka, tag_base = 850)
+        end
+        if HasMHD
+            exchange_halos!(fld.B, ex, part, comm, sim.backend; use_ka = use_ka, tag_base = 860)
+        end
+        !isempty(fld.psi) &&
+            exchange_halos!(fld.psi, ex, part, comm, sim.backend; use_ka = use_ka, tag_base = 870)
+        !isempty(fld.shock_sensor) &&
+            exchange_halos!(fld.shock_sensor, ex, part, comm, sim.backend; use_ka = use_ka, tag_base = 880)
+    end
+
+    h = sim.grid.halo
+    ext_d = ntuple(Val(D)) do d
+        lo_g = first(part.global_ranges[d])
+        hi_g = last(part.global_ranges[d])
+        has_hi = hi_g < part.global_N[d]
+        lo_g:(has_hi ? hi_g + 1 : hi_g)
+    end
+    loc_ir = ntuple(d -> (h + 1):(h + length(ext_d[d])), Val(D))
+    ext_3 = (ext_d[1], D >= 2 ? ext_d[2] : (1:1), D == 3 ? ext_d[3] : (1:1))
+
+    ext_mat = zeros(Int, 6, nr)
+    ext_mat[1, rk + 1] = first(ext_3[1])
+    ext_mat[2, rk + 1] = last(ext_3[1])
+    ext_mat[3, rk + 1] = first(ext_3[2])
+    ext_mat[4, rk + 1] = last(ext_3[2])
+    ext_mat[5, rk + 1] = first(ext_3[3])
+    ext_mat[6, rk + 1] = last(ext_3[3])
+    comm !== nothing && global_reduce!(ext_mat, +, comm)
+    extents = NTuple{3, UnitRange{Int}}[
+        (ext_mat[1, r]:ext_mat[2, r], ext_mat[3, r]:ext_mat[4, r], ext_mat[5, r]:ext_mat[6, r]) for r in 1:nr
+    ]
+
+    dx = Float64(sim.grid.dx)
+    x_pts = [Float64(part.global_origin[1]) + (Float64(i) - 0.5) * dx for i in ext_d[1]]
+    y_pts = D >= 2 ? [Float64(part.global_origin[2]) + (Float64(j) - 0.5) * dx for j in ext_d[2]] : [0.0]
+    z_pts = D == 3 ? [Float64(part.global_origin[3]) + (Float64(k) - 0.5) * dx for k in ext_d[3]] : [0.0]
+    dims3 = (length(x_pts), length(y_pts), length(z_pts))
+
+    if rk == 0
+        mkpath(clean_path)
+    end
+    comm !== nothing && mpi_barrier(comm)
+
+    vtk = pvtk_grid(clean_path, x_pts, y_pts, z_pts; part = rk + 1, extents = extents, ismain = (rk == 0))
+    vtk["rho"] = _pack_vtk_scalar(fld.rho, loc_ir, dims3)
+    vtk["p"] = _pack_vtk_scalar(fld.p, loc_ir, dims3)
+    vtk["u"] = _pack_vtk_vec3(fld.u, loc_ir, dims3, D, C)
 
     if sim.comp_params !== nothing
-        vtk["T"] = _pack_vtk_scalar(fld.T, ir, dims3)
-        vtk["E_tot"] = _pack_vtk_scalar(fld.E_tot, ir, dims3)
+        vtk["T"] = _pack_vtk_scalar(fld.T, loc_ir, dims3)
+        vtk["E_tot"] = _pack_vtk_scalar(fld.E_tot, loc_ir, dims3)
     end
     if HasMHD
-        vtk["B"] = _pack_vtk_vec3(fld.B, ir, dims3, D, C)
-        J_arr = compute_current_density_field(sim)
-        vtk["J"] = _pack_vtk_int_vec3(J_arr, dims3, D)
+        vtk["B"] = _pack_vtk_vec3(fld.B, loc_ir, dims3, D, C)
+        J_int = compute_current_density_field(sim)
+        J_pad = zeros(FT, sim.grid.N_tot..., 3)
+        ir_base = interior_ranges(sim.grid)
+        J_pad[ir_base..., :] .= J_int
+        if comm !== nothing
+            if sim.backend isa CPU
+                exchange_halos!(J_pad, ex, part, comm, sim.backend; use_ka = use_ka, tag_base = 890)
+            else
+                J_dev = _to_backend_array(sim.backend, J_pad)
+                exchange_halos!(J_dev, ex, part, comm, sim.backend; use_ka = use_ka, tag_base = 890)
+                copyto!(J_pad, _as_host(J_dev))
+            end
+        end
+        vtk["J"] = _pack_vtk_vec3(J_pad, loc_ir, dims3, D, 3)
         if SplitB0
-            vtk["B0"] = _pack_vtk_vec3(fld.B0, ir, dims3, D, C)
-            vtk["B_tot"] = _pack_vtk_vec3_sum(fld.B, fld.B0, ir, dims3, D, C)
+            vtk["B0"] = _pack_vtk_vec3(fld.B0, loc_ir, dims3, D, C)
+            vtk["B_tot"] = _pack_vtk_vec3_sum(fld.B, fld.B0, loc_ir, dims3, D, C)
         end
     end
     if !isempty(fld.psi)
-        vtk["psi"] = _pack_vtk_scalar(fld.psi, ir, dims3)
+        vtk["psi"] = _pack_vtk_scalar(fld.psi, loc_ir, dims3)
     end
     if !isempty(fld.shock_sensor)
-        vtk["shock_sensor"] = _pack_vtk_scalar(fld.shock_sensor, ir, dims3)
+        vtk["shock_sensor"] = _pack_vtk_scalar(fld.shock_sensor, loc_ir, dims3)
     end
     if sim.obstacles !== nothing
-        vtk["solid_mask"] = _pack_vtk_scalar(sim.obstacles.solid_mask, ir, dims3)
+        vtk["solid_mask"] = _pack_vtk_scalar(sim.obstacles.solid_mask, loc_ir, dims3)
     end
     vtk["time"] = Float64(sim.t)
     vtk["step"] = Float64(sim.step)
-    return vtk_save(vtk)
+    written = vtk_save(vtk)
+    comm !== nothing && mpi_barrier(comm)
+    return written
 end
 
 """
@@ -523,15 +735,21 @@ end
     write_vtk_fields(filepath::AbstractString, sim::Simulation) -> Vector{String}
 
 Export interior macroscopic fields (`rho`, `p`, `u`, plus active `T`, `E_tot`, `B`, `B0`,
-`B_tot`, `J`, `psi`, `shock_sensor`, `solid_mask`) in `Float64` to `.vtr` VTK rectilinear
-grid file(s) and return the written filename(s). For multi-level nested simulations
-(`sim.fine !== nothing`), exports level 0 to `filepath.vtr` and each refined level `l >= 1`
-to `<filepath>_L<l>.vtr`.
+`B_tot`, `J`, `psi`, `shock_sensor`, `solid_mask`) in `Float64` to `.vtr` (serial) or
+parallel `.pvtr` + per-rank `.vtr` (distributed MPI) VTK rectilinear grid file(s) and return
+the written filename(s). For multi-level nested simulations (`sim.fine !== nothing`), exports
+level 0 to `filepath.{vtr,pvtr}` and each refined level `l >= 1` to `<filepath>_L<l>.{vtr,pvtr}`.
 """
 function write_vtk_fields(
         sim::Simulation, filepath::AbstractString
     )
-    clean_path = endswith(filepath, ".vtr") ? filepath[1:(end - 4)] : String(filepath)
+    clean_path = if endswith(filepath, ".pvtr")
+        filepath[1:(end - 5)]
+    elseif endswith(filepath, ".vtr")
+        filepath[1:(end - 4)]
+    else
+        String(filepath)
+    end
     out = _write_vtk_single_level(sim, clean_path)
     cur = sim.fine
     lvl = 1
@@ -598,13 +816,109 @@ Base.haskey(d::VTKFieldData, key::AbstractString) =
     key in ("x", "y", "z") || haskey(getfield(d, :fields), key)
 Base.keys(d::VTKFieldData) = [keys(getfield(d, :fields))...; "x"; "y"; "z"]
 
+function _add_vec_component_aliases!(fields::Dict{String, Array{Float64}}, n_spatial_dims::Int)
+    for vec_name in ("u", "B", "B0", "B_tot", "J")
+        if haskey(fields, vec_name)
+            arr = fields[vec_name]
+            if ndims(arr) == n_spatial_dims + 1 && size(arr, n_spatial_dims + 1) == 3
+                if n_spatial_dims == 1
+                    fields["$(vec_name)_x"] = arr[:, 1]
+                    fields["$(vec_name)_y"] = arr[:, 2]
+                    fields["$(vec_name)_z"] = arr[:, 3]
+                elseif n_spatial_dims == 2
+                    fields["$(vec_name)_x"] = arr[:, :, 1]
+                    fields["$(vec_name)_y"] = arr[:, :, 2]
+                    fields["$(vec_name)_z"] = arr[:, :, 3]
+                else
+                    fields["$(vec_name)_x"] = arr[:, :, :, 1]
+                    fields["$(vec_name)_y"] = arr[:, :, :, 2]
+                    fields["$(vec_name)_z"] = arr[:, :, :, 3]
+                end
+            end
+        end
+    end
+    return fields
+end
+
+function _load_pvtr_fields(pvtr_path::String)
+    xml = read(pvtr_path, String)
+    m_whole = match(r"WholeExtent=\"([^\"]+)\"", xml)
+    whole_cap = m_whole === nothing ? nothing : m_whole.captures[1]
+    whole_cap === nothing && throw(ArgumentError("Invalid .pvtr file (missing WholeExtent): $pvtr_path"))
+    we = parse.(Int, split(strip(whole_cap)))
+    length(we) == 6 || throw(ArgumentError("Invalid WholeExtent in $pvtr_path"))
+    dims = (we[2] - we[1] + 1, we[4] - we[3] + 1, we[6] - we[5] + 1)
+    n_spatial_dims = dims[3] > 1 ? 3 : (dims[2] > 1 ? 2 : 1)
+    spatial_shape = dims[1:n_spatial_dims]
+
+    x_glob = zeros(Float64, dims[1])
+    y_glob = zeros(Float64, dims[2])
+    z_glob = zeros(Float64, dims[3])
+    fields = Dict{String, Array{Float64}}()
+    base_dir = dirname(pvtr_path)
+
+    for m_piece in eachmatch(r"<Piece\b([^>]*)/>", xml)
+        attrs = m_piece.captures[1]
+        attrs === nothing && continue
+        m_src = match(r"Source=\"([^\"]+)\"", attrs)
+        m_ext = match(r"Extent=\"([^\"]+)\"", attrs)
+        src_cap = m_src === nothing ? nothing : m_src.captures[1]
+        ext_cap = m_ext === nothing ? nothing : m_ext.captures[1]
+        (src_cap === nothing || ext_cap === nothing) && continue
+        pe = parse.(Int, split(strip(ext_cap)))
+        rx = (pe[1] - we[1] + 1):(pe[2] - we[1] + 1)
+        ry = (pe[3] - we[3] + 1):(pe[4] - we[3] + 1)
+        rz = (pe[5] - we[5] + 1):(pe[6] - we[5] + 1)
+        p_ranges = (rx, ry, rz)[1:n_spatial_dims]
+
+        rel_src = replace(String(src_cap), '\\' => '/')
+        piece_path = isabspath(rel_src) ? rel_src : joinpath(base_dir, rel_src)
+        vtk = VTKFile(piece_path)
+        rc = get_coordinates(vtk)
+        x_glob[rx] .= Float64.(rc[1])
+        y_glob[ry] .= Float64.(rc[2])
+        z_glob[rz] .= Float64.(rc[3])
+
+        p_dims = (length(rx), length(ry), length(rz))
+        p_shape = p_dims[1:n_spatial_dims]
+        n_pts = prod(p_dims)
+        pd = get_point_data(vtk)
+        for name in keys(pd)
+            raw = Float64.(get_data(pd[name]))
+            if length(raw) == n_pts
+                arr = get!(fields, name) do
+                    zeros(Float64, spatial_shape...)
+                end
+                arr[p_ranges...] .= reshape(raw, p_shape...)
+            elseif length(raw) == 3 * n_pts
+                arr = get!(fields, name) do
+                    zeros(Float64, spatial_shape..., 3)
+                end
+                v3 = reshape(raw, 3, p_shape...)
+                perm = (ntuple(d -> d + 1, n_spatial_dims)..., 1)
+                arr[p_ranges..., :] .= permutedims(v3, perm)
+            end
+        end
+    end
+
+    _add_vec_component_aliases!(fields, n_spatial_dims)
+    return VTKFieldData((x = x_glob, y = y_glob, z = z_glob), fields)
+end
+
 """
     load_vtk_fields(filepath::AbstractString) -> VTKFieldData
 
-Load macroscopic fields and spatial coordinates from a `.vtr` rectilinear VTK file exported
-by `write_vtk_fields`.
+Load macroscopic fields and spatial coordinates from a `.vtr` or parallel `.pvtr` rectilinear
+VTK file exported by `write_vtk_fields`.
 """
 function load_vtk_fields(filepath::AbstractString)
+    if endswith(filepath, ".pvtr")
+        !isfile(filepath) && Base.systemerror(:open, true; extrainfo = "VTK file not found: $filepath")
+        return _load_pvtr_fields(String(filepath))
+    end
+    if !isfile(filepath) && !isfile(String(filepath) * ".vtr") && isfile(String(filepath) * ".pvtr")
+        return _load_pvtr_fields(String(filepath) * ".pvtr")
+    end
     clean_path = endswith(filepath, ".vtr") ? String(filepath) : String(filepath) * ".vtr"
     !isfile(clean_path) && Base.systemerror(:open, true; extrainfo = "VTK file not found: $clean_path")
 
@@ -633,27 +947,7 @@ function load_vtk_fields(filepath::AbstractString)
         end
     end
 
-    for vec_name in ("u", "B", "B0", "B_tot", "J")
-        if haskey(fields, vec_name)
-            arr = fields[vec_name]
-            if ndims(arr) == n_spatial_dims + 1 && size(arr, n_spatial_dims + 1) == 3
-                if n_spatial_dims == 1
-                    fields["$(vec_name)_x"] = arr[:, 1]
-                    fields["$(vec_name)_y"] = arr[:, 2]
-                    fields["$(vec_name)_z"] = arr[:, 3]
-                elseif n_spatial_dims == 2
-                    fields["$(vec_name)_x"] = arr[:, :, 1]
-                    fields["$(vec_name)_y"] = arr[:, :, 2]
-                    fields["$(vec_name)_z"] = arr[:, :, 3]
-                else
-                    fields["$(vec_name)_x"] = arr[:, :, :, 1]
-                    fields["$(vec_name)_y"] = arr[:, :, :, 2]
-                    fields["$(vec_name)_z"] = arr[:, :, :, 3]
-                end
-            end
-        end
-    end
-
+    _add_vec_component_aliases!(fields, n_spatial_dims)
     return VTKFieldData((x = x, y = y, z = z), fields)
 end
 

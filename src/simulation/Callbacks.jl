@@ -1,7 +1,7 @@
 module Callbacks
 
 using ..Bouzidi: compute_obstacle_force
-using ..DistributedDomain: global_reduce
+using ..DistributedDomain: global_reduce, mpi_barrier
 using ..Diagnostics:
     compute_divergence_B,
     compute_kinetic_energy,
@@ -197,13 +197,22 @@ end
 
 function (cb::VTKCallback)(sim::Simulation)
     sim.step % cb.every == 0 || return nothing
-    mkpath(cb.dir)
+    is_root = sim.dist === nothing || sim.dist.partition.rank == 0
+    if is_root
+        mkpath(cb.dir)
+    end
+    if sim.dist !== nothing && sim.dist.comm !== nothing
+        mpi_barrier(sim.dist.comm)
+    end
     stem = "$(cb.prefix)_$(lpad(sim.step, 6, '0'))"
     basepath = joinpath(cb.dir, stem)
     written = write_vtk_fields(sim, basepath)
-    vtr_name = isempty(written) ? "$(stem).vtr" : basename(written[1])
-    push!(cb.frames, (Float64(sim.t), vtr_name))
-    _write_pvd(joinpath(cb.dir, "$(cb.prefix).pvd"), cb.frames)
+    if is_root
+        default_name = sim.dist === nothing ? "$(stem).vtr" : "$(stem).pvtr"
+        vtk_name = isempty(written) ? default_name : basename(written[1])
+        push!(cb.frames, (Float64(sim.t), vtk_name))
+        _write_pvd(joinpath(cb.dir, "$(cb.prefix).pvd"), cb.frames)
+    end
     return nothing
 end
 

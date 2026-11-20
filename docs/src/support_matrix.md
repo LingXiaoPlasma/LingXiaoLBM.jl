@@ -54,7 +54,7 @@ This page is the single source of truth for implemented and verified capabilitie
 | Static `2:1` nested refinement | `NestedBox`, `NestedRefinementConfig`, `NestedLevel`, `num_levels`, `level_sim`, `finest_level` (CPU/KA/CUDA + co-located multi-rank MPI telescopic `2:1` Berger–Oliger sub-cycling across 1D/2D/3D) | `test/test_nested_refinement.jl`, `test/test_mpi_distributed.jl` |
 | Magnetic splitting | `NoBackgroundField`, `UniformBackgroundField`, `LineDipole2D`, `DipoleField` | `test/test_field_splitting.jl`, `test/test_magnetized_obstacle.jl` |
 | Backends & Precision | `CPU()` (`Polyester` + KA, `0 B` CPU steady allocations), `CUDABackend()` (`Float64` & `Float32`), `SimulatedMPIComm`, `LBMMPIExt` (`MPI.Comm`, MS-MPI/OpenMPI) | `test/test_alloc_scaling.jl`, `test/test_gpu_backend.jl`, `test/test_mpi_distributed.jl` |
-| I/O & Checkpoints | `.vtr` rectilinear grids & `.pvd` series (`WriteVTK`), `JLD2` binary restart checkpoints | `test/test_io_callbacks.jl` |
+| I/O & Checkpoints | Serial `.vtr` & parallel MPI `.pvtr` + per-rank `.vtr` rectilinear grids (flat & nested) with rank-0 `.pvd` series (`WriteVTK`), serial & multi-rank sharded `JLD2` binary restart checkpoints | `test/test_io_callbacks.jl`, `test/test_mpi_distributed.jl` |
 
 ## 5. Non-Goals & Claim Discipline Dictionary
 

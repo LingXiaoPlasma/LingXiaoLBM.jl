@@ -256,4 +256,215 @@ using LBM
             @test haskey(d_l1, :solid_mask) && any(>(0.5), d_l1.solid_mask)
         end
     end
+
+    @testset "Multi-Rank Parallel VTK (.pvtr) & Sharded JLD2 Restart" begin
+        mktempdir() do tmpdir
+            # 1) 2D3C compressible MHD + LineDipole2D + CylinderObstacle parallel .pvtr vs serial .vtr
+            function build_2d_mhd_obs(comm, procs)
+                obs = CylinderObstacle((0.5, 0.5), 0.14; magnetic_bc = :insulating)
+                dip = LineDipole2D((0.0, -0.008), (0.5, 0.5); r_min = 0.05)
+                s = Simulation(
+                    CPU();
+                    dim = 2, n_comp = 3, N = (16, 16), bounds = ((0.0, 1.0), (0.0, 1.0)),
+                    collision = HRRCollision(; tau = 0.68),
+                    obstacles = obs, mhd = true, field_splitting = dip, tau_g = 0.68,
+                    compressible = true, gamma = 5 / 3, glm = true, shock_sensor = true,
+                    comm = comm, procs = procs,
+                )
+                init_fields!(
+                    s;
+                    rho = x -> 1.0 + 0.05 * sin(2 * pi * x[1]),
+                    u = x -> (0.03, 0.01 * cos(2 * pi * x[2]), 0.005),
+                    T = 1.0,
+                    B = (0.01, 0.015, 0.005),
+                )
+                return s
+            end
+
+            s_ser = build_2d_mhd_obs(nothing, nothing)
+            run_simulation!(s_ser; nsteps = 6)
+            ser_vtr = write_vtk_fields(s_ser, joinpath(tmpdir, "mhd_ser"))[1]
+            d_ser = load_vtk_fields(ser_vtr)
+
+            comms4 = make_simulated_comms(4)
+            pvtr_base = joinpath(tmpdir, "mhd_mpi")
+            sims_mpi = run_simulated_ranks(comms4) do c
+                sr = build_2d_mhd_obs(c, (2, 2))
+                run_simulation!(sr; nsteps = 6)
+                write_vtk_fields(sr, pvtr_base)
+                return sr
+            end
+            @test isfile(pvtr_base * ".pvtr")
+            d_mpi = load_vtk_fields(pvtr_base * ".pvtr")
+            @test d_mpi.x ≈ d_ser.x
+            @test d_mpi.y ≈ d_ser.y
+            for key in ("rho", "p", "u", "T", "E_tot", "B", "B0", "B_tot", "J", "psi", "shock_sensor", "solid_mask")
+                @test maximum(abs, d_mpi[key] .- d_ser[key]) <= 1.0e-13
+            end
+            @test maximum(abs, d_mpi.u_x .- d_ser.u_x) <= 1.0e-13
+            @test maximum(abs, d_mpi.B_tot_z .- d_ser.B_tot_z) <= 1.0e-13
+
+            # Verify rank 0's per-piece .vtr +1 overlap seam directly (not masked by piece overwrite in _load_pvtr_fields)
+            d_p0 = load_vtk_fields(joinpath(pvtr_base, "mhd_mpi_1.vtr"))
+            @test size(d_p0.rho) == (9, 9)
+            @test maximum(abs, d_p0.rho[9, :] .- d_ser.rho[9, 1:9]) <= 1.0e-13
+            @test maximum(abs, d_p0.rho[:, 9] .- d_ser.rho[1:9, 9]) <= 1.0e-13
+            @test maximum(abs, d_p0.u[9, :, :] .- d_ser.u[9, 1:9, :]) <= 1.0e-13
+            @test maximum(abs, d_p0.B[9, :, :] .- d_ser.B[9, 1:9, :]) <= 1.0e-13
+            @test maximum(abs, d_p0.J[9, :, :] .- d_ser.J[9, 1:9, :]) <= 1.0e-13
+
+            # Isothermal MHD + GLM distributed restart regression (GhostExchange.max_comp must include psi slot)
+            ckpt_iso_glm = joinpath(tmpdir, "iso_mhd_glm.jld2")
+            run_simulated_ranks(make_simulated_comms(2)) do c
+                s_ig = Simulation(
+                    CPU();
+                    dim = 2, n_comp = 2, N = (16, 8), bounds = ((0.0, 1.0), (0.0, 0.5)),
+                    collision = BGKCollision(; tau = 0.7), mhd = true, tau_g = 0.7, glm = true,
+                    comm = c, procs = (2, 1),
+                )
+                init_fields!(s_ig; rho = 1.0, u = (0.02, 0.0), B = x -> (0.01, 0.02 * sin(2 * pi * x[1])))
+                run_simulation!(s_ig; nsteps = 2)
+                save_checkpoint(s_ig, ckpt_iso_glm)
+                s_ig_rl = load_checkpoint(ckpt_iso_glm, CPU(); comm = c)
+                run_simulation!(s_ig; nsteps = 2)
+                run_simulation!(s_ig_rl; nsteps = 2)
+                @test maximum(abs, s_ig.state.fields.B .- s_ig_rl.state.fields.B) == 0.0
+            end
+
+            # 2) Distributed flat JLD2 checkpoint bitwise restart parity across (2, 2)
+            ckpt_flat = joinpath(tmpdir, "flat_mpi_ckpt.jld2")
+            run_simulated_ranks(comms4) do c
+                save_checkpoint(sims_mpi[c.rank + 1], ckpt_flat; metadata = Dict("tag" => "mpi4"))
+            end
+            @test isfile(ckpt_flat)
+            for r in 0:3
+                @test isfile(joinpath(tmpdir, "flat_mpi_ckpt_rank$(lpad(r, 4, '0')).jld2"))
+            end
+
+            # Validation errors on mismatched comm / serial-vs-distributed checkpoint
+            @test_throws ArgumentError load_checkpoint(ckpt_flat, CPU())
+            @test_throws ArgumentError load_checkpoint(ckpt_flat, CPU(); comm = make_simulated_comms(2)[1])
+            ser_ckpt = save_checkpoint(s_ser, joinpath(tmpdir, "ser_only.jld2"))
+            @test_throws ArgumentError load_checkpoint(ser_ckpt, CPU(); comm = comms4[1])
+
+            sims_re = run_simulated_ranks(comms4) do c
+                s_cont = sims_mpi[c.rank + 1]
+                s_rl = load_checkpoint(ckpt_flat, CPU(); comm = c)
+                @test s_rl.step == 6
+                @test s_rl.metadata["tag"] == "mpi4"
+                run_simulation!(s_cont; nsteps = 4)
+                run_simulation!(s_rl; nsteps = 4)
+                @test maximum(abs, s_cont.state.fields.rho .- s_rl.state.fields.rho) == 0.0
+                @test maximum(abs, s_cont.state.fields.u .- s_rl.state.fields.u) == 0.0
+                @test maximum(abs, s_cont.state.fields.B .- s_rl.state.fields.B) == 0.0
+                @test maximum(abs, s_cont.state.f.a .- s_rl.state.f.a) == 0.0
+                return s_rl
+            end
+            @test length(sims_re) == 4
+
+            # 3) Multi-level nested parallel .pvtr + VTKCallback (.pvd) + 3D3C nested M-I sharded restart
+            function build_2d_nested(comm, procs)
+                s = Simulation(
+                    CPU();
+                    dim = 2, n_comp = 2, N = (16, 16), bounds = ((0.0, 1.0), (0.0, 1.0)),
+                    collision = HRRCollision(; tau = 0.75),
+                    obstacles = CylinderObstacle((0.5, 0.5), 0.1),
+                    refinement = NestedRefinementConfig(NestedBox((5:12, 5:12))),
+                    comm = comm, procs = procs,
+                )
+                init_fields!(s; rho = 1.0, u = x -> (0.02, 0.01 * sin(2 * pi * x[1])))
+                return s
+            end
+            sn_ser = build_2d_nested(nothing, nothing)
+            run_simulation!(sn_ser; nsteps = 4)
+            ser_n_files = write_vtk_fields(sn_ser, joinpath(tmpdir, "n_ser"))
+            d_n0_ser = load_vtk_fields(ser_n_files[1])
+            d_n1_ser = load_vtk_fields(ser_n_files[2])
+
+            pvd_dir = joinpath(tmpdir, "mpi_pvd")
+            n_mpi_base = joinpath(tmpdir, "n_mpi")
+            run_simulated_ranks(comms4) do c
+                sr = build_2d_nested(c, (2, 2))
+                cb = VTKCallback(2, pvd_dir, "nested")
+                run_simulation!(sr; nsteps = 4, callbacks = (cb,))
+                write_vtk_fields(sr, n_mpi_base)
+            end
+            @test isfile(n_mpi_base * ".pvtr")
+            @test isfile(n_mpi_base * "_L1.pvtr")
+            d_n0_mpi = load_vtk_fields(n_mpi_base * ".pvtr")
+            d_n1_mpi = load_vtk_fields(n_mpi_base * "_L1.pvtr")
+            @test maximum(abs, d_n0_mpi.rho .- d_n0_ser.rho) <= 1.0e-13
+            @test maximum(abs, d_n0_mpi.u .- d_n0_ser.u) <= 1.0e-13
+            @test maximum(abs, d_n1_mpi.rho .- d_n1_ser.rho) <= 1.0e-13
+            @test maximum(abs, d_n1_mpi.u .- d_n1_ser.u) <= 1.0e-13
+            @test maximum(abs, d_n1_mpi.solid_mask .- d_n1_ser.solid_mask) == 0.0
+            @test isfile(joinpath(pvd_dir, "nested.pvd"))
+            pvd_mpi_txt = read(joinpath(pvd_dir, "nested.pvd"), String)
+            @test occursin("nested_000002.pvtr", pvd_mpi_txt)
+            @test occursin("nested_000004.pvtr", pvd_mpi_txt)
+
+            # 4) 3D3C nested :vectorial + DipoleField + SphereObstacle + IonosphereModel sharded restart
+            comms2 = make_simulated_comms(2)
+            ckpt_nmi = joinpath(tmpdir, "nested_mi_mpi.jld2")
+            run_simulated_ranks(comms2) do c
+                r_sph = 0.25
+                r_cav = 0.55
+                p_inf = 0.004
+                dip = DipoleField((0.0, 0.0, -0.35 * r_sph^3), (0.0, 0.0, 0.0); r_min = 0.08)
+                obs = SphereObstacle(
+                    (0.0, 0.0, 0.0), r_sph;
+                    hydro_bc = :magnetosphere_inner, rho_wall = 1.0, p_wall = 0.008, magnetic_bc = :conducting,
+                )
+                iono = IonosphereModel(
+                    ; r_iono = 0.125, r_sample = 0.42, n_theta = 16, n_phi = 32,
+                    sigma_P = 5.0, sigma_H = (th, ph) -> 2.0 * cos(th),
+                    couple_every = 2, u_max = 0.08, dirichlet_equator = true, tol = 1.0e-11,
+                )
+                bcs = DomainBoundaries(
+                    3;
+                    faces = (
+                        SupersonicInflowBoundary(1.0, (0.15, 0.0, 0.0), p_inf; dim = 3, B_in = (0.0, 0.0, -0.02)),
+                        ExtrapolationOutflowBoundary(),
+                        ExtrapolationOutflowBoundary(),
+                        ExtrapolationOutflowBoundary(),
+                        ExtrapolationOutflowBoundary(),
+                        ExtrapolationOutflowBoundary(),
+                    ),
+                )
+                s = Simulation(
+                    CPU();
+                    dim = 3, n_comp = 3, N = (16, 12, 12),
+                    bounds = ((-2.0, 2.0), (-1.5, 1.5), (-1.5, 1.5)),
+                    bcs = bcs, mhd = true, tau_g = 0.55, mu_visc = 0.002,
+                    compressible = true, compressible_scheme = :vectorial,
+                    boris_cA = 0.25, tau_v = 0.53, gamma = 5.0 / 3.0,
+                    glm = true, shock_sensor = true,
+                    field_splitting = dip, obstacles = obs, ionosphere = iono,
+                    refinement = NestedRefinementConfig(NestedBox((5:12, 4:9, 4:9))),
+                    comm = c, procs = (2, 1, 1),
+                )
+                init_fields!(
+                    s;
+                    rho = 1.0,
+                    u = x -> begin
+                        r = hypot(x[1], x[2], x[3])
+                        fac = clamp((r - r_sph) / (r_cav - r_sph), 0.0, 1.0)^2
+                        return (0.15 * fac, 0.0, 0.0)
+                    end,
+                    p = p_inf,
+                    B = (0.0, 0.0, -0.02),
+                )
+                run_simulation!(s; nsteps = 2)
+                save_checkpoint(s, ckpt_nmi)
+                s_rl = load_checkpoint(ckpt_nmi, CPU(); comm = c)
+                @test num_levels(s_rl) == 2
+                @test s_rl.dist !== nothing && s_rl.fine.sim.dist !== nothing
+                run_simulation!(s; nsteps = 2)
+                run_simulation!(s_rl; nsteps = 2)
+                @test maximum(abs, s.state.fields.B .- s_rl.state.fields.B) == 0.0
+                @test maximum(abs, finest_level(s).state.fields.B .- finest_level(s_rl).state.fields.B) == 0.0
+                @test maximum(abs, finest_level(s).ionosphere.Phi .- finest_level(s_rl).ionosphere.Phi) == 0.0
+            end
+        end
+    end
 end

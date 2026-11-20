@@ -934,6 +934,46 @@ else
                 end
             end
         end
+
+        @testset "Real Multi-Process Parallel VTK (.pvtr) & Sharded JLD2 Restart" begin
+            io_dir = joinpath(tempdir(), "lbm_real_mpi_io_$(nr)")
+            if MPI_TEST_RANK == 0
+                rm(io_dir; force = true, recursive = true)
+                mkpath(io_dir)
+            end
+            mpi_barrier(comm)
+
+            procs_2d = compute_process_dims(nr, 2, (24, 24))
+            s_ref = _run_case_2d_stage4b_nested_tgv(be, nothing, nothing, 4)
+            s_mpi = _run_case_2d_stage4b_nested_tgv(be, comm, procs_2d, 4)
+
+            pvtr_base = joinpath(io_dir, "nested_tgv")
+            write_vtk_fields(s_mpi, pvtr_base)
+            if MPI_TEST_RANK == 0
+                ser_files = write_vtk_fields(s_ref, joinpath(io_dir, "nested_tgv_ser"))
+                d0_ser = load_vtk_fields(ser_files[1])
+                d1_ser = load_vtk_fields(ser_files[2])
+                d0_mpi = load_vtk_fields(pvtr_base * ".pvtr")
+                d1_mpi = load_vtk_fields(pvtr_base * "_L1.pvtr")
+                @test maximum(abs, d0_mpi.rho .- d0_ser.rho) <= 1.0e-13
+                @test maximum(abs, d0_mpi.u .- d0_ser.u) <= 1.0e-13
+                @test maximum(abs, d1_mpi.rho .- d1_ser.rho) <= 1.0e-13
+                @test maximum(abs, d1_mpi.u .- d1_ser.u) <= 1.0e-13
+            end
+
+            ckpt_path = joinpath(io_dir, "nested_tgv_ckpt.jld2")
+            save_checkpoint(s_mpi, ckpt_path)
+            s_rl = load_checkpoint(ckpt_path, be; comm = comm)
+            run_simulation!(s_mpi; nsteps = 2)
+            run_simulation!(s_rl; nsteps = 2)
+            @test maximum(abs, s_mpi.state.fields.rho .- s_rl.state.fields.rho) == 0.0
+            @test maximum(abs, s_mpi.fine.sim.state.fields.u .- s_rl.fine.sim.state.fields.u) == 0.0
+
+            mpi_barrier(comm)
+            if MPI_TEST_RANK == 0
+                rm(io_dir; force = true, recursive = true)
+            end
+        end
         mpi_barrier(comm)
     end
 end
