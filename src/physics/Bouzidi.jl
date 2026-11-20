@@ -8,10 +8,7 @@ using ..DistributedDomain: exchange_halos!, global_reduce
 using ..Distributions: StateBundle
 using ..Equilibrium:
     compute_energy_flux_and_tensor,
-    compute_stress_deviator,
     equilibrium_energy,
-    equilibrium_hydro,
-    equilibrium_transverse,
     equilibrium_vectorial,
     vectorial_state_and_flux,
     vectorial_total_energy

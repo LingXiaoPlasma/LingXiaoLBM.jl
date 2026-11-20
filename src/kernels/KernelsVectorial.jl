@@ -7,6 +7,8 @@ using ..Collisions: _grad_u_trace, collide_magnetic
 using ..CompressibleConfig: CompressibleParams
 using ..Equilibrium:
     boris_project,
+    compute_hall_drift,
+    compute_hall_poynting_flux,
     vectorial_state_and_flux
 using ..Forcing: AbstractForcing, eval_body_force, has_forcing
 using ..Grids: UniformGrid, interior_range
@@ -449,7 +451,10 @@ end
 
     tau_g_eff = HasMHD ? clamp(FT(0.5) + (eta_base + eta_art) * lat_m.inv_cs2, FT(0.500001), tau_max) : cparams.tau_g
     eta_applied = HasMHD ? (tau_g_eff - FT(0.5)) * lat_m.cs2 : zero(FT)
-    grad_B = (HasMHD && eta_applied > zero(FT)) ? _fd_grad_u(B_arr, I, vc, FT) : zero(SMatrix{D, C, FT})
+    has_hall = HasMHD && (cparams.hall_di > zero(FT))
+    grad_B = (HasMHD && (eta_applied > zero(FT) || has_hall)) ? _fd_grad_u(B_arr, I, vc, FT) : zero(SMatrix{D, C, FT})
+    u_hall = has_hall ? compute_hall_drift(grad_B, rho, cparams.hall_di, cparams.inv_mu0) : zero(SVector{C, FT})
+    S_hall = has_hall ? compute_hall_poynting_flux(u_hall, B_evol, B_tot, cparams.inv_mu0, Val(D)) : zero(SVector{D, FT})
     need_xi = has_base_diff || (HasMHD && eta_applied > zero(FT))
 
     Xi = if !need_xi
@@ -558,7 +563,8 @@ end
                 xi_proj = zero(FT)
                 for β in 1:D
                     c_bi = FT(lat.c[β, i])
-                    flux_proj = @_fma(c_bi, F[β, m], flux_proj)
+                    f_bm = (has_hall && m == C + 2) ? (F[β, m] + S_hall[β]) : F[β, m]
+                    flux_proj = @_fma(c_bi, f_bm, flux_proj)
                     xi_proj = @_fma(c_bi, Xi[β, m], xi_proj)
                 end
                 f_eq_im = lat.w[i] * @_fma(inv_cs2, flux_proj, U[m])
@@ -572,7 +578,7 @@ end
     _write_mag!(f_dst, I, f_star)
 
     if HasMHD && g_dst !== nothing
-        u_rel = u - cparams.U0_ft
+        u_rel = (has_hall ? (u + u_hall) : u) - cparams.U0_ft
         if HasGLM
             d_half = sqrt(cparams.glm_damping)
             tau_psi_eff = cparams.tau_psi > zero(FT) ? cparams.tau_psi : tau_g_eff

@@ -114,13 +114,14 @@ end
         vmhd::Val{HasMHD},
         vsplit::Val{SplitB0},
         @Const(solid_mask),
+        hall_di::FT,
     ) where {D, Q, Qt, Qm, FT, C, HasMHD, SplitB0}
     I_int = @index(Global, Cartesian)
     I = _offset_ci(I_int, halo)
     _cell_hrr_collide_mhd!(
         f_dst, phi1_dst, phi2_dst, g_dst, rho_arr, u_arr, p_arr, B_arr, B0_arr, grad_u, I,
         lat, lat_t, lat_m, coll, tau_g, inv_mu0, forcing, scheme, les,
-        vc, vmhd, vsplit, solid_mask,
+        vc, vmhd, vsplit, solid_mask, hall_di,
     )
 end
 
@@ -224,12 +225,13 @@ function hrr_collide_mhd_ka!(
         vmhd::Val{HasMHD},
         vsplit::Val{SplitB0},
         solid_mask = nothing,
+        hall_di::FT = zero(FT),
     ) where {D, Q, Qt, Qm, FT, C, HasMHD, SplitB0}
     k = _hrr_collide_mhd_kernel!(backend)
     k(
         f_dst, phi1_dst, phi2_dst, g_dst, rho_arr, u_arr, p_arr, B_arr, B0_arr, grad_u,
         grid.halo, lat, lat_t, lat_m, coll, tau_g, inv_mu0, forcing, scheme, les,
-        vc, vmhd, vsplit, solid_mask; ndrange = grid.N,
+        vc, vmhd, vsplit, solid_mask, hall_di; ndrange = grid.N,
     )
     synchronize(backend)
     return nothing

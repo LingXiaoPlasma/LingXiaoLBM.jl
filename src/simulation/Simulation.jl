@@ -22,6 +22,7 @@ using ..Boundaries:
     apply_compressible_population_bcs!,
     apply_energy_bcs!,
     apply_magnetic_bcs!,
+    apply_magnetic_field_bcs!,
     apply_population_bcs!,
     apply_transverse_bcs!,
     apply_vectorial_hydro_bcs!,
@@ -176,6 +177,7 @@ mutable struct Simulation{
     field_splitting::BgField
     tau_g::FT
     inv_mu0::FT
+    hall_di::FT
     comp_params::CompParams
     units::UnitsT
     backend::Backend
@@ -269,6 +271,7 @@ function Simulation(
         field_splitting::AbstractBackgroundField = NoBackgroundField(),
         tau_g::Union{Nothing, Real} = nothing,
         mu0::Union{Nothing, Real} = nothing,
+        hall_di::Real = 0.0,
         compressible::Bool = false,
         compressible_scheme::Symbol = :hermite,
         boris_cA::Union{Nothing, Real} = nothing,
@@ -338,6 +341,12 @@ function Simulation(
         one(FT) / (cA_val * cA_val)
     else
         zero(FT)
+    end
+    hall_di_val = FT(hall_di)
+    hall_di_val >= zero(FT) || throw(ArgumentError("hall_di must be >= 0, got $hall_di_val"))
+    if hall_di_val > zero(FT)
+        mhd || throw(ArgumentError("hall_di > 0 requires mhd = true"))
+        C == 3 || throw(ArgumentError("hall_di > 0 requires n_comp == 3 (1D3C, 2D3C, or 3D3C) to represent out-of-plane Hall currents and quadrupolar B_z"))
     end
     lat = lattice === nothing ? (is_vec ? _default_vectorial_lattice(D, FT) : _default_hydro_lattice(D, FT)) : lattice
     lat_t = (C > D && !is_vec) ? (transverse_lattice === nothing ? _default_transverse_lattice(D, lat, FT) : transverse_lattice) : lat
@@ -562,6 +571,7 @@ function Simulation(
             sigma_hrr = sigma_val,
             inv_mu0 = inv_mu0_val,
             boris_inv_cA2 = boris_inv_cA2_val,
+            hall_di = hall_di_val,
             rho_floor = FT(rho_floor),
             p_floor = FT(p_floor),
             glm_ch2 = ch_val * ch_val,
@@ -662,6 +672,7 @@ function Simulation(
         field_splitting,
         tau_g_val,
         inv_mu0_val,
+        hall_di_val,
         cparams,
         units_resolved,
         backend,
@@ -1766,7 +1777,8 @@ function step!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, C, FT, HasM
             end
         end
 
-        if sim.collision isa HRRCollision
+        has_hall = HasMHD && sim.hall_di > zero(FT)
+        if sim.collision isa HRRCollision || has_hall
             @optional_timeit sim.timer "hrr_pull_moments_mhd" begin
                 if use_cpu_fast
                     hrr_pull_moments_mhd_cpu!(
@@ -1785,7 +1797,7 @@ function step!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, C, FT, HasM
             @optional_timeit sim.timer "hrr_grad_u" begin
                 if sim.dist !== nothing
                     @optional_timeit sim.timer "mpi_halo" begin
-                        if obs !== nothing
+                        if obs !== nothing || has_hall
                             _sync_macro_halos!(
                                 sim.dist, sim.backend, sim.use_ka_on_cpu,
                                 fields.rho, fields.u, fields.p, fields.T, fields.E_tot, fields.B, fields.psi,
@@ -1796,19 +1808,28 @@ function step!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, C, FT, HasM
                         end
                     end
                 end
-                apply_velocity_bcs!(
-                    fields.u, grid, sim.bcs, vc, sim.backend; use_ka = sim.use_ka_on_cpu
-                )
+                if sim.collision isa HRRCollision
+                    apply_velocity_bcs!(
+                        fields.u, grid, sim.bcs, vc, sim.backend; use_ka = sim.use_ka_on_cpu
+                    )
+                end
+                if has_hall
+                    apply_magnetic_field_bcs!(
+                        fields.B, grid, sim.bcs, vc, sim.backend; use_ka = sim.use_ka_on_cpu
+                    )
+                end
                 if obs !== nothing
                     apply_obstacle_macro_bcs!(
                         fields.rho, fields.u, fields.p, fields.T, fields.E_tot, fields.B, fields.psi,
                         obs, vc, vmhd, Val(false), sim.backend; use_ka = sim.use_ka_on_cpu,
                     )
                 end
-                if use_cpu_fast
-                    compute_grad_u_cpu!(sim.work.grad_u, fields.u, grid, vc, solid_mask)
-                else
-                    compute_grad_u_ka!(sim.backend, sim.work.grad_u, fields.u, grid, vc, solid_mask)
+                if sim.collision isa HRRCollision
+                    if use_cpu_fast
+                        compute_grad_u_cpu!(sim.work.grad_u, fields.u, grid, vc, solid_mask)
+                    else
+                        compute_grad_u_ka!(sim.backend, sim.work.grad_u, fields.u, grid, vc, solid_mask)
+                    end
                 end
             end
             @optional_timeit sim.timer "hrr_collide_mhd" begin
@@ -1817,14 +1838,14 @@ function step!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, C, FT, HasM
                         f_dst, phi1_dst, phi2_dst, g_dst,
                         fields.rho, fields.u, fields.p, fields.B, fields.B0, sim.work.grad_u,
                         grid, lat, lat_t, lat_m, sim.collision, tau_g, inv_mu0,
-                        sim.forcing, sim.forcing_scheme, sim.les, vc, vmhd, vsplit, solid_mask,
+                        sim.forcing, sim.forcing_scheme, sim.les, vc, vmhd, vsplit, solid_mask, sim.hall_di,
                     )
                 else
                     hrr_collide_mhd_ka!(
                         sim.backend, f_dst, phi1_dst, phi2_dst, g_dst,
                         fields.rho, fields.u, fields.p, fields.B, fields.B0, sim.work.grad_u,
                         grid, lat, lat_t, lat_m, sim.collision, tau_g, inv_mu0,
-                        sim.forcing, sim.forcing_scheme, sim.les, vc, vmhd, vsplit, solid_mask,
+                        sim.forcing, sim.forcing_scheme, sim.les, vc, vmhd, vsplit, solid_mask, sim.hall_di,
                     )
                 end
             end

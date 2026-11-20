@@ -19,7 +19,9 @@ export compute_stress_deviator,
     boris_project,
     vectorial_total_energy,
     vectorial_state_and_flux,
-    equilibrium_vectorial
+    equilibrium_vectorial,
+    compute_hall_drift,
+    compute_hall_poynting_flux
 
 """
     compute_stress_deviator(rho, u, p, B, B0, inv_mu0, cs2, ::Val{D}, ::Val{HasMHD}, ::Val{SplitB0}) -> SMatrix{D, D, FT}
@@ -784,6 +786,76 @@ and conserved component `m ∈ 1:C+2`.
         flux_proj = @_fma(FT(lat.c[β, i]), F[β, m], flux_proj)
     end
     @inbounds return lat.w[i] * @_fma(lat.inv_cs2, flux_proj, U[m])
+end
+
+"""
+    compute_hall_drift(grad_B::SMatrix{D, C, FT}, rho::FT, hall_di::FT, inv_mu0::FT) -> SVector{C, FT}
+
+Compute the Hall electron-ion drift velocity `u_Hall = -(d_i / ρ) J = -(d_i / (μ₀ ρ)) (∇ × B₁)`
+from the spatial gradient matrix `grad_B[β, α] = ∂_β B_{1,α}` in lattice units.
+Returns zero when `hall_di <= 0` or `C < 3`.
+"""
+@inline function compute_hall_drift(
+        grad_B::SMatrix{D, C, FT},
+        rho::FT,
+        hall_di::FT,
+        inv_mu0::FT,
+    ) where {D, C, FT <: AbstractFloat}
+    if !(hall_di > zero(FT)) || C < 3
+        return zero(SVector{C, FT})
+    end
+    scale = -(hall_di * inv_mu0) / rho
+    @inbounds if D == 1
+        return SVector{C, FT}(zero(FT), -scale * grad_B[1, 3], scale * grad_B[1, 2])
+    elseif D == 2
+        return SVector{C, FT}(
+            scale * grad_B[2, 3],
+            -scale * grad_B[1, 3],
+            scale * (grad_B[1, 2] - grad_B[2, 1]),
+        )
+    else
+        return SVector{C, FT}(
+            scale * (grad_B[2, 3] - grad_B[3, 2]),
+            scale * (grad_B[3, 1] - grad_B[1, 3]),
+            scale * (grad_B[1, 2] - grad_B[2, 1]),
+        )
+    end
+end
+
+"""
+    compute_hall_poynting_flux(u_hall, B_evol, B_tot, inv_mu0, ::Val{D}) -> SVector{D, FT}
+
+Compute the conservative Hall Poynting energy flux
+`S_Hall = (1/μ₀) [ (B_tot ⋅ B₁) u_Hall - (u_Hall ⋅ B₁) B_tot ]`
+associated with the Hall electric field `E_Hall = -u_Hall × B_tot = (d_i / ρ) J × B_tot`.
+"""
+@inline function compute_hall_poynting_flux(
+        u_hall::SVector{C, FT},
+        B_evol::SVector{C, FT},
+        B_tot::SVector{C, FT},
+        inv_mu0::FT,
+        ::Val{D},
+    ) where {D, C, FT <: AbstractFloat}
+    btot_dot_b1 = zero(FT)
+    uh_dot_b1 = zero(FT)
+    @inbounds for a in 1:C
+        btot_dot_b1 = @_fma(B_tot[a], B_evol[a], btot_dot_b1)
+        uh_dot_b1 = @_fma(u_hall[a], B_evol[a], uh_dot_b1)
+    end
+    @inbounds if D == 1
+        return SVector{1, FT}(inv_mu0 * @_fma(btot_dot_b1, u_hall[1], -uh_dot_b1 * B_tot[1]))
+    elseif D == 2
+        return SVector{2, FT}(
+            inv_mu0 * @_fma(btot_dot_b1, u_hall[1], -uh_dot_b1 * B_tot[1]),
+            inv_mu0 * @_fma(btot_dot_b1, u_hall[2], -uh_dot_b1 * B_tot[2]),
+        )
+    else
+        return SVector{3, FT}(
+            inv_mu0 * @_fma(btot_dot_b1, u_hall[1], -uh_dot_b1 * B_tot[1]),
+            inv_mu0 * @_fma(btot_dot_b1, u_hall[2], -uh_dot_b1 * B_tot[2]),
+            inv_mu0 * @_fma(btot_dot_b1, u_hall[3], -uh_dot_b1 * B_tot[3]),
+        )
+    end
 end
 
 end # module Equilibrium

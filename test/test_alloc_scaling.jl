@@ -571,6 +571,38 @@ end
             )
             init_fields!(sim_stage1_2d; rho = 1.0, u = (0.2, 0.0), p = 0.002, B = (0.0, 0.02))
             @test _measure_step_alloc(sim_stage1_2d) == 0
+
+            # Stage 3a: Hall MHD (isothermal BGK, compressible :hermite, and compressible :vectorial) 0 B
+            sim_hall_iso = Simulation(
+                CPU();
+                dim = 2, n_comp = 3, N = (12, 12), bounds = ((0.0, 12.0), (0.0, 12.0)),
+                collision = BGKCollision(; tau = 0.65), mhd = true, tau_g = 0.65,
+                hall_di = 1.5, field_splitting = UniformBackgroundField((0.05, 0.0, 0.0)),
+            )
+            init_fields!(sim_hall_iso; rho = 1.0, u = (0.02, 0.01, 0.0), B = (0.01, 0.02, 0.01))
+            @test _measure_step_alloc(sim_hall_iso) == 0
+
+            sim_hall_h = Simulation(
+                CPU();
+                dim = 2, n_comp = 3, N = (12, 12), bounds = ((0.0, 12.0), (0.0, 12.0)),
+                collision = HRRCollision(; tau = 0.65), mhd = true, tau_g = 0.65,
+                hall_di = 1.5, compressible = true, compressible_scheme = :hermite,
+                gamma = 5 / 3, glm = true, shock_sensor = false,
+                field_splitting = UniformBackgroundField((0.05, 0.0, 0.0)),
+            )
+            init_fields!(sim_hall_h; rho = 1.0, u = (0.02, 0.01, 0.0), p = 0.2, B = (0.01, 0.02, 0.01))
+            @test _measure_step_alloc(sim_hall_h) == 0
+
+            sim_hall_v = Simulation(
+                CPU();
+                dim = 2, n_comp = 3, N = (12, 12), bounds = ((0.0, 12.0), (0.0, 12.0)),
+                mhd = true, tau_g = 0.6, mu_visc = 0.002, tau_v = 0.6,
+                hall_di = 1.5, compressible = true, compressible_scheme = :vectorial,
+                gamma = 5 / 3, glm = true, shock_sensor = false,
+                field_splitting = UniformBackgroundField((0.05, 0.0, 0.0)),
+            )
+            init_fields!(sim_hall_v; rho = 1.0, u = (0.02, 0.01, 0.0), p = 0.2, B = (0.01, 0.02, 0.01))
+            @test _measure_step_alloc(sim_hall_v) == 0
         end
     end
 end

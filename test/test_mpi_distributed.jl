@@ -497,6 +497,39 @@ function _run_case_2d_stage1_driven_reservoir(be, comm, procs, nsteps::Int)
     return s
 end
 
+function _run_case_2d_stage3a_hall_mhd(be, comm, procs, nsteps::Int)
+    k = 2.0 * pi / 16.0
+    s = Simulation(
+        be;
+        dim = 2,
+        n_comp = 3,
+        N = (16, 16),
+        bounds = ((0.0, 16.0), (0.0, 16.0)),
+        mhd = true,
+        tau_g = 0.6,
+        mu_visc = 0.002,
+        tau_v = 0.6,
+        hall_di = 1.5,
+        compressible = true,
+        compressible_scheme = :vectorial,
+        gamma = 5 / 3,
+        glm = true,
+        shock_sensor = false,
+        field_splitting = UniformBackgroundField((0.05, 0.02, -0.01)),
+        comm = comm,
+        procs = procs,
+    )
+    init_fields!(
+        s;
+        rho = x -> 1.0 + 0.04 * sin(k * x[1]) * cos(k * x[2]),
+        u = x -> (0.02 * sin(k * x[2]), 0.02 * cos(k * x[1]), 0.015 * sin(k * x[1])),
+        p = 0.2,
+        B = x -> (0.02 * sin(k * x[2]), 0.02 * cos(k * x[1]), 0.01 * sin(k * x[1] + k * x[2])),
+    )
+    run_simulation!(s; nsteps = nsteps)
+    return s
+end
+
 if !MPI_TEST_HAS_MPI || MPI_TEST_NRANKS == 1
     @testset "Distributed Domain & Plimpton Sweep" begin
         @testset "Process Topology & CartesianPartition" begin
@@ -665,6 +698,14 @@ if !MPI_TEST_HAS_MPI || MPI_TEST_NRANKS == 1
                 sims_s1 = run_simulated_ranks(c -> _run_case_2d_stage1_driven_reservoir(be, c, procs, 8), make_simulated_comms(nr))
                 _compare_ranks_vs_serial(sims_s1, ref_s1)
             end
+
+            # 2D3C Stage 3a: Hall MHD (:vectorial + SplitB0 + GLM)
+            ref_h = _run_case_2d_stage3a_hall_mhd(be, nothing, nothing, 8)
+            for procs in ((1, 1), (2, 1), (1, 2), (2, 2))
+                nr = prod(procs)
+                sims_h = run_simulated_ranks(c -> _run_case_2d_stage3a_hall_mhd(be, c, procs, 8), make_simulated_comms(nr))
+                _compare_ranks_vs_serial(sims_h, ref_h)
+            end
         end
 
         if MPI_TEST_HAS_MPI
@@ -712,6 +753,7 @@ else
             ("3D3C Magnetized Sphere SplitB0", 3, compute_process_dims(nr, 3, (16, 12, 12)), p -> _run_case_3d_mag_sphere(be, p === nothing ? nothing : comm, p, 10)),
             ("3D3C Vectorial Boris Sphere SplitB0", 3, compute_process_dims(nr, 3, (16, 12, 12)), p -> _run_case_3d_vec_boris_sphere(be, p === nothing ? nothing : comm, p, 8)),
             ("2D2C Stage 1 Driven Inflow + Reservoir Shell", 2, compute_process_dims(nr, 2, (24, 18)), p -> _run_case_2d_stage1_driven_reservoir(be, p === nothing ? nothing : comm, p, 8)),
+            ("2D3C Stage 3a Hall MHD", 2, compute_process_dims(nr, 2, (16, 16)), p -> _run_case_2d_stage3a_hall_mhd(be, p === nothing ? nothing : comm, p, 8)),
         )
 
         for (label, _dim, procs_dist, runner) in cases

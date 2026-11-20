@@ -370,6 +370,17 @@ function main()
     init_fields!(sim_stage1; rho = 1.0, u = (0.2, 0.0), p = 0.002, B = (0.0, 0.02))
     JET.@test_opt target_modules = (LBM,) _run_step(sim_stage1)
 
+    sim_hall_v = Simulation(
+        CPU();
+        dim = 2, n_comp = 3, N = (12, 12), bounds = ((0.0, 12.0), (0.0, 12.0)),
+        mhd = true, tau_g = 0.6, mu_visc = 0.002, tau_v = 0.6,
+        hall_di = 1.5, compressible = true, compressible_scheme = :vectorial,
+        gamma = 5 / 3, glm = true, shock_sensor = false,
+        field_splitting = UniformBackgroundField((0.05, 0.0, 0.0)),
+    )
+    init_fields!(sim_hall_v; rho = 1.0, u = (0.02, 0.01, 0.0), p = 0.2, B = (0.01, 0.02, 0.01))
+    JET.@test_opt target_modules = (LBM,) _run_step(sim_hall_v)
+
     sim_dist = Simulation(
         CPU();
         dim = 2,

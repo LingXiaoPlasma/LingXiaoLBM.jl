@@ -43,6 +43,7 @@ export AbstractDomainBC,
     apply_magnetic_bcs!,
     apply_energy_bcs!,
     apply_velocity_bcs!,
+    apply_magnetic_field_bcs!,
     apply_compressible_macro_bcs!,
     apply_vectorial_hydro_bcs!
 
@@ -2199,6 +2200,238 @@ function apply_velocity_bcs!(
     _apply_vel_open_only!(bcs.faces[4], u, grid, 2, 2, vc, backend, use_ka)
     _apply_vel_open_only!(bcs.faces[5], u, grid, 3, 1, vc, backend, use_ka)
     _apply_vel_open_only!(bcs.faces[6], u, grid, 3, 2, vc, backend, use_ka)
+    if use_ka || !(backend isa CPU)
+        synchronize(backend)
+    end
+    return nothing
+end
+
+@inline _mag_macro_bc_proxy(bc::PeriodicBoundary, ::Type{FT}, ::Val{C}) where {FT, C} = bc
+@inline _mag_macro_bc_proxy(bc::InternalRankBoundary, ::Type{FT}, ::Val{C}) where {FT, C} = bc
+@inline _mag_macro_bc_proxy(bc::FreeSlipBoundary, ::Type{FT}, ::Val{C}) where {FT, C} = bc
+@inline _mag_macro_bc_proxy(bc::InsulatingWallBoundary{C, FT}, ::Type{FT}, ::Val{C}) where {FT, C} =
+    BounceBackBoundary{C, FT}(bc.B_wall)
+@inline _mag_macro_bc_proxy(bc::SupersonicInflowBoundary{C, FT, Nothing}, ::Type{FT}, ::Val{C}) where {FT, C} =
+    SupersonicInflowBoundary{C, FT, Nothing}(zero(FT), bc.B_in, zero(FT), bc.B_in, zero(FT), nothing)
+@inline _mag_macro_bc_proxy(::AbstractDomainBC, ::Type{FT}, ::Val{C}) where {FT, C} =
+    ExtrapolationOutflowBoundary{FT}(0, zero(FT))
+
+@inline function _set_cond_mag_cell!(B_arr, I_g::CartesianIndex{D}, I_b::CartesianIndex{D}, Bn_wall::FT, axis::Int, ::Val{C}) where {D, C, FT}
+    @inbounds for a in 1:C
+        bv = _get_u_comp(B_arr, I_b, a)
+        _set_u_comp!(B_arr, I_g, a, a == axis ? (FT(2) * Bn_wall - bv) : bv)
+    end
+    return nothing
+end
+
+@kernel function _cond_mag_face_1d_kernel!(B_arr, Bn_wall::FT, k_g::Int, k_b::Int, vc::Val{C}) where {FT, C}
+    idx = @index(Global, Linear)
+    if idx == 1
+        _set_cond_mag_cell!(B_arr, CartesianIndex(k_g), CartesianIndex(k_b), Bn_wall, 1, vc)
+    end
+end
+
+@kernel function _cond_mag_face_2d_kernel!(B_arr, Bn_wall::FT, h::Int, N_ax::Int, axis::Int, side::Int, vc::Val{C}) where {FT, C}
+    kt = @index(Global, Linear)
+    k_b = side == 1 ? (h + 1) : (h + N_ax)
+    k_g = side == 1 ? h : (h + N_ax + 1)
+    _set_cond_mag_cell!(B_arr, _make_ci_2d(axis, k_g, h + kt), _make_ci_2d(axis, k_b, h + kt), Bn_wall, axis, vc)
+end
+
+@kernel function _cond_mag_face_3d_kernel!(B_arr, Bn_wall::FT, h::Int, N_ax::Int, axis::Int, side::Int, vc::Val{C}) where {FT, C}
+    k1, k2 = @index(Global, NTuple)
+    k_b = side == 1 ? (h + 1) : (h + N_ax)
+    k_g = side == 1 ? h : (h + N_ax + 1)
+    _set_cond_mag_cell!(B_arr, _make_ci_3d(axis, k_g, h + k1, h + k2), _make_ci_3d(axis, k_b, h + k1, h + k2), Bn_wall, axis, vc)
+end
+
+@inline function _apply_face_mag_field_bc!(
+        bc::ConductingWallBoundary{C, FT}, B_arr, grid::UniformGrid{1, FT},
+        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
+    ) where {FT, C}
+    if bc.Bn_wall == zero(FT)
+        _apply_face_vel_bc!(FreeSlipBoundary(), B_arr, grid, axis, side, vc, backend, use_ka)
+        return nothing
+    end
+    h = grid.halo
+    Nx = grid.N[1]
+    k_b = side == 1 ? (h + 1) : (h + Nx)
+    k_g = side == 1 ? h : (h + Nx + 1)
+    if !use_ka && backend isa CPU && B_arr isa Array
+        _set_cond_mag_cell!(B_arr, CartesianIndex(k_g), CartesianIndex(k_b), bc.Bn_wall, 1, vc)
+    else
+        k = _cond_mag_face_1d_kernel!(backend)
+        k(B_arr, bc.Bn_wall, k_g, k_b, vc; ndrange = (1,))
+    end
+    return nothing
+end
+
+@inline function _apply_face_mag_field_bc!(
+        bc::ConductingWallBoundary{C, FT}, B_arr, grid::UniformGrid{2, FT},
+        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
+    ) where {FT, C}
+    if bc.Bn_wall == zero(FT)
+        _apply_face_vel_bc!(FreeSlipBoundary(), B_arr, grid, axis, side, vc, backend, use_ka)
+        return nothing
+    end
+    h = grid.halo
+    N_ax = grid.N[axis]
+    t_ax = axis == 1 ? 2 : 1
+    Nt = grid.N[t_ax]
+    k_b = side == 1 ? (h + 1) : (h + N_ax)
+    k_g = side == 1 ? h : (h + N_ax + 1)
+    if !use_ka && backend isa CPU && B_arr isa Array
+        args = (B_arr, bc.Bn_wall, h, k_g, k_b, axis)
+        @_cpu_batch for kt in 1:Nt
+            _set_cond_mag_cell!(
+                args[1], _make_ci_2d(args[6], args[4], args[3] + kt),
+                _make_ci_2d(args[6], args[5], args[3] + kt), args[2], args[6], vc,
+            )
+        end
+    else
+        k = _cond_mag_face_2d_kernel!(backend)
+        k(B_arr, bc.Bn_wall, h, N_ax, axis, side, vc; ndrange = (Nt,))
+    end
+    return nothing
+end
+
+@inline function _apply_face_mag_field_bc!(
+        bc::ConductingWallBoundary{C, FT}, B_arr, grid::UniformGrid{3, FT},
+        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
+    ) where {FT, C}
+    if bc.Bn_wall == zero(FT)
+        _apply_face_vel_bc!(FreeSlipBoundary(), B_arr, grid, axis, side, vc, backend, use_ka)
+        return nothing
+    end
+    h = grid.halo
+    N_ax = grid.N[axis]
+    t1, t2 = axis == 1 ? (2, 3) : (axis == 2 ? (1, 3) : (1, 2))
+    N1, N2 = grid.N[t1], grid.N[t2]
+    k_b = side == 1 ? (h + 1) : (h + N_ax)
+    k_g = side == 1 ? h : (h + N_ax + 1)
+    if !use_ka && backend isa CPU && B_arr isa Array
+        args = (B_arr, bc.Bn_wall, h, k_g, k_b, axis, N1)
+        @_cpu_batch for lin in 1:(N1 * N2)
+            k1 = mod1(lin, args[7])
+            k2 = fld1(lin, args[7])
+            _set_cond_mag_cell!(
+                args[1], _make_ci_3d(args[6], args[4], args[3] + k1, args[3] + k2),
+                _make_ci_3d(args[6], args[5], args[3] + k1, args[3] + k2), args[2], args[6], vc,
+            )
+        end
+    else
+        k = _cond_mag_face_3d_kernel!(backend)
+        k(B_arr, bc.Bn_wall, h, N_ax, axis, side, vc; ndrange = (N1, N2))
+    end
+    return nothing
+end
+
+@inline function _apply_face_mag_field_bc!(
+        bc::AbstractDomainBC, B_arr, grid::UniformGrid{D, FT},
+        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
+    ) where {D, FT, C}
+    proxy = _mag_macro_bc_proxy(bc, FT, vc)
+    _apply_face_vel_bc!(proxy, B_arr, grid, axis, side, vc, backend, use_ka)
+    return nothing
+end
+
+@inline _apply_mag_field_wall_only!(
+    bc::Union{WallBounceDomainBC, FreeSlipBoundary}, B_arr, grid, ax, side, vc, backend, use_ka
+) = _apply_face_mag_field_bc!(bc, B_arr, grid, ax, side, vc, backend, use_ka)
+@inline _apply_mag_field_wall_only!(::AbstractDomainBC, B_arr, grid, ax, side, vc, backend, use_ka) = nothing
+
+@inline _apply_mag_field_open_only!(
+    bc::Union{
+        RegularizedInflowBoundary,
+        RegularizedOutflowBoundary,
+        SupersonicInflowBoundary,
+        ExtrapolationOutflowBoundary,
+    },
+    B_arr, grid, ax, side, vc, backend, use_ka
+) = _apply_face_mag_field_bc!(bc, B_arr, grid, ax, side, vc, backend, use_ka)
+@inline _apply_mag_field_open_only!(::AbstractDomainBC, B_arr, grid, ax, side, vc, backend, use_ka) = nothing
+
+"""
+    apply_magnetic_field_bcs!(B_arr, grid, bcs, vc, backend; use_ka=false)
+
+Populate ghost-layer magnetic field values `B_arr` on all domain faces for centered
+finite-difference current density `J = (∇ × B₁) / μ₀` (Hall MHD) in isothermal runs.
+"""
+function apply_magnetic_field_bcs!(
+        B_arr::AbstractArray{FT},
+        grid::UniformGrid{1, FT},
+        bcs::DomainBoundaries{1},
+        vc::Val{C},
+        backend;
+        use_ka::Bool = false,
+    ) where {FT, C}
+    if bcs.faces[1] isa PeriodicBoundary
+        _apply_periodic_sweep!(B_arr, grid, C, backend, use_ka)
+    else
+        _apply_face_mag_field_bc!(bcs.faces[1], B_arr, grid, 1, 1, vc, backend, use_ka)
+        _apply_face_mag_field_bc!(bcs.faces[2], B_arr, grid, 1, 2, vc, backend, use_ka)
+    end
+    if use_ka || !(backend isa CPU)
+        synchronize(backend)
+    end
+    return nothing
+end
+
+function apply_magnetic_field_bcs!(
+        B_arr::AbstractArray{FT},
+        grid::UniformGrid{2, FT},
+        bcs::DomainBoundaries{2},
+        vc::Val{C},
+        backend;
+        use_ka::Bool = false,
+    ) where {FT, C}
+    per_x = bcs.faces[1] isa PeriodicBoundary
+    per_y = bcs.faces[3] isa PeriodicBoundary
+    if per_x || per_y
+        _apply_periodic_sweep!(B_arr, grid, C, backend, use_ka; per_x = per_x, per_y = per_y)
+    end
+    _apply_mag_field_wall_only!(bcs.faces[1], B_arr, grid, 1, 1, vc, backend, use_ka)
+    _apply_mag_field_wall_only!(bcs.faces[2], B_arr, grid, 1, 2, vc, backend, use_ka)
+    _apply_mag_field_wall_only!(bcs.faces[3], B_arr, grid, 2, 1, vc, backend, use_ka)
+    _apply_mag_field_wall_only!(bcs.faces[4], B_arr, grid, 2, 2, vc, backend, use_ka)
+    _apply_mag_field_open_only!(bcs.faces[1], B_arr, grid, 1, 1, vc, backend, use_ka)
+    _apply_mag_field_open_only!(bcs.faces[2], B_arr, grid, 1, 2, vc, backend, use_ka)
+    _apply_mag_field_open_only!(bcs.faces[3], B_arr, grid, 2, 1, vc, backend, use_ka)
+    _apply_mag_field_open_only!(bcs.faces[4], B_arr, grid, 2, 2, vc, backend, use_ka)
+    if use_ka || !(backend isa CPU)
+        synchronize(backend)
+    end
+    return nothing
+end
+
+function apply_magnetic_field_bcs!(
+        B_arr::AbstractArray{FT},
+        grid::UniformGrid{3, FT},
+        bcs::DomainBoundaries{3},
+        vc::Val{C},
+        backend;
+        use_ka::Bool = false,
+    ) where {FT, C}
+    per_x = bcs.faces[1] isa PeriodicBoundary
+    per_y = bcs.faces[3] isa PeriodicBoundary
+    per_z = bcs.faces[5] isa PeriodicBoundary
+    if per_x || per_y || per_z
+        _apply_periodic_sweep!(
+            B_arr, grid, C, backend, use_ka; per_x = per_x, per_y = per_y, per_z = per_z
+        )
+    end
+    _apply_mag_field_wall_only!(bcs.faces[1], B_arr, grid, 1, 1, vc, backend, use_ka)
+    _apply_mag_field_wall_only!(bcs.faces[2], B_arr, grid, 1, 2, vc, backend, use_ka)
+    _apply_mag_field_wall_only!(bcs.faces[3], B_arr, grid, 2, 1, vc, backend, use_ka)
+    _apply_mag_field_wall_only!(bcs.faces[4], B_arr, grid, 2, 2, vc, backend, use_ka)
+    _apply_mag_field_wall_only!(bcs.faces[5], B_arr, grid, 3, 1, vc, backend, use_ka)
+    _apply_mag_field_wall_only!(bcs.faces[6], B_arr, grid, 3, 2, vc, backend, use_ka)
+    _apply_mag_field_open_only!(bcs.faces[1], B_arr, grid, 1, 1, vc, backend, use_ka)
+    _apply_mag_field_open_only!(bcs.faces[2], B_arr, grid, 1, 2, vc, backend, use_ka)
+    _apply_mag_field_open_only!(bcs.faces[3], B_arr, grid, 2, 1, vc, backend, use_ka)
+    _apply_mag_field_open_only!(bcs.faces[4], B_arr, grid, 2, 2, vc, backend, use_ka)
+    _apply_mag_field_open_only!(bcs.faces[5], B_arr, grid, 3, 1, vc, backend, use_ka)
+    _apply_mag_field_open_only!(bcs.faces[6], B_arr, grid, 3, 2, vc, backend, use_ka)
     if use_ka || !(backend isa CPU)
         synchronize(backend)
     end

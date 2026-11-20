@@ -686,6 +686,57 @@ function _run_cuda_device_tests(cuda_mod)
             @test maximum(abs, compute_obstacle_force(sc) .- compute_obstacle_force(sg)) <= tol
         end
 
+        # 11. 2D3C Stage 3a: Hall MHD (:vectorial + SplitB0 + GLM + Checkpoint)
+        let
+            build11(be) = begin
+                s = Simulation(
+                    be;
+                    dim = 2,
+                    n_comp = 3,
+                    N = (16, 16),
+                    bounds = ((FT(0), FT(16)), (FT(0), FT(16))),
+                    mhd = true,
+                    tau_g = FT(0.6),
+                    mu_visc = FT(0.002),
+                    tau_v = FT(0.6),
+                    hall_di = FT(1.5),
+                    compressible = true,
+                    compressible_scheme = :vectorial,
+                    gamma = FT(5 / 3),
+                    glm = true,
+                    shock_sensor = false,
+                    field_splitting = UniformBackgroundField((FT(0.05), FT(0.02), FT(-0.01)); FT = FT),
+                    use_ka_on_cpu = true,
+                    FT = FT,
+                )
+                k = FT(2 * pi / 16)
+                init_fields!(
+                    s;
+                    rho = x -> FT(1) + FT(0.04) * sin(k * x[1]) * cos(k * x[2]),
+                    u = x -> (FT(0.02) * sin(k * x[2]), FT(0.02) * cos(k * x[1]), FT(0.015) * sin(k * x[1])),
+                    p = FT(0.2),
+                    B = x -> (FT(0.02) * sin(k * x[2]), FT(0.02) * cos(k * x[1]), FT(0.01) * sin(k * x[1] + k * x[2])),
+                )
+                s
+            end
+            sc = build11(cpu)
+            sg = build11(gpu)
+            run_simulation!(sc; nsteps = 8)
+            run_simulation!(sg; nsteps = 8)
+            LBM.device_synchronize(gpu)
+            _compare_sim_parity(sc, sg, tol)
+
+            mktempdir() do d
+                ckpt = save_checkpoint(sg, joinpath(d, "gpu_hall_ckpt_$(FT).jld2"))
+                sg_res = load_checkpoint(ckpt, gpu)
+                @test sg_res.hall_di == FT(1.5)
+                run_simulation!(sg; nsteps = 3)
+                run_simulation!(sg_res; nsteps = 3)
+                LBM.device_synchronize(gpu)
+                @test maximum(abs, Array(sg.state.fields.B) .- Array(sg_res.state.fields.B)) == zero(FT)
+            end
+        end
+
         GC.gc(true)
         cuda_mod.reclaim()
     end

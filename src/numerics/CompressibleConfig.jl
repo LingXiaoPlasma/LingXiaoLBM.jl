@@ -28,6 +28,7 @@ struct CompressibleParams{D, C, FT <: AbstractFloat, HasMHD, SplitB0, HasGLM, Ha
     sigma_hrr::FT
     inv_mu0::FT
     boris_inv_cA2::FT
+    hall_di::FT
     rho_floor::FT
     p_floor::FT
     glm_ch2::FT
@@ -62,6 +63,7 @@ function CompressibleParams{D, C, FT, HasMHD, SplitB0, HasGLM, HasSensor, IsVect
         sigma_hrr::FT,
         inv_mu0::FT,
         boris_inv_cA2::FT = zero(FT),
+        hall_di::FT = zero(FT),
         rho_floor::FT = FT(1.0e-8),
         p_floor::FT = FT(1.0e-8),
         glm_ch2::FT = zero(FT),
@@ -98,6 +100,7 @@ function CompressibleParams{D, C, FT, HasMHD, SplitB0, HasGLM, HasSensor, IsVect
         sigma_hrr,
         inv_mu0,
         boris_inv_cA2,
+        hall_di,
         rho_floor,
         p_floor,
         glm_ch2,

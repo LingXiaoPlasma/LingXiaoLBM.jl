@@ -5,11 +5,13 @@ using ..Collisions:
     AbstractCollisionModel,
     collide_cell,
     collide_magnetic,
-    collide_transverse
-using ..Equilibrium: compute_transverse_flux
+    collide_transverse,
+    needs_grad_u
+using ..Equilibrium: compute_hall_drift, compute_transverse_flux
 using ..Forcing: AbstractForcing, AbstractForcingScheme, eval_body_force
 using ..Grids: UniformGrid, interior_range
 using ..KernelsHydroCPU:
+    _fd_grad_u,
     _pull_pop,
     _read_grad_u,
     _read_pop,
@@ -120,6 +122,7 @@ end
         vmhd::Val{HasMHD},
         vsplit::Val{SplitB0},
         solid_mask = nothing,
+        hall_di::FT = zero(FT),
     ) where {D, Q, Qt, Qm, C, FT, HasMHD, SplitB0}
     if solid_mask !== nothing && @inbounds(solid_mask[I])
         return nothing
@@ -288,6 +291,7 @@ end
         vmhd::Val{HasMHD},
         vsplit::Val{SplitB0},
         solid_mask = nothing,
+        hall_di::FT = zero(FT),
     ) where {D, Q, Qt, Qm, C, FT, HasMHD, SplitB0}
     if solid_mask !== nothing && @inbounds(solid_mask[I])
         return nothing
@@ -298,7 +302,7 @@ end
     p = _read_scalar(p_arr, I)
     B_evol = HasMHD ? _read_vec(B_arr, I, vc, FT) : zero(SVector{C, FT})
     B0_vec = (HasMHD && SplitB0) ? _read_vec(B0_arr, I, vc, FT) : zero(SVector{C, FT})
-    g_u = _read_grad_u(grad_u, I, Val(D), vc, FT)
+    g_u = needs_grad_u(coll) ? _read_grad_u(grad_u, I, Val(D), vc, FT) : zero(SMatrix{D, C, FT})
     F_vec = eval_body_force(forcing, vc, FT)
 
     f_star = collide_cell(
@@ -340,7 +344,13 @@ end
     if HasMHD && g_dst !== nothing
         g_loc = _read_mag(g_dst, I, Val(Qm), vc, FT)
         B_tot = B_evol + B0_vec
-        g_star = collide_magnetic(tau_g, lat_m, g_loc, u_full, B_evol, B_tot)
+        u_ind = if hall_di > zero(FT)
+            grad_B = _fd_grad_u(B_arr, I, vc, FT)
+            u_full + compute_hall_drift(grad_B, rho, hall_di, inv_mu0)
+        else
+            u_full
+        end
+        g_star = collide_magnetic(tau_g, lat_m, g_loc, u_ind, B_evol, B_tot)
         _write_mag!(g_dst, I, g_star)
     end
 
@@ -638,17 +648,18 @@ function hrr_collide_mhd_cpu!(
         ::Val{HasMHD},
         ::Val{SplitB0},
         solid_mask = nothing,
+        hall_di::FT = zero(FT),
     ) where {Q, Qt, Qm, FT, C, HasMHD, SplitB0}
     xr = interior_range(grid, 1)
     mcfg = Val{(C, HasMHD, SplitB0)}()
     bufs = (f_dst, phi1_dst, phi2_dst, g_dst, rho_arr, u_arr, p_arr, B_arr, B0_arr, grad_u, solid_mask)
-    cfg = (lat, lat_t, lat_m, coll, tau_g, inv_mu0, forcing, scheme, les)
+    cfg = (lat, lat_t, lat_m, coll, tau_g, inv_mu0, forcing, scheme, les, hall_di)
     @_cpu_batch for ix in xr
         vc, vmhd, vsplit = _unwrap_mcfg(mcfg)
         _cell_hrr_collide_mhd!(
             bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8], bufs[9], bufs[10],
             CartesianIndex(ix), cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], cfg[6], cfg[7], cfg[8], cfg[9],
-            vc, vmhd, vsplit, bufs[11],
+            vc, vmhd, vsplit, bufs[11], cfg[10],
         )
     end
     return nothing
@@ -679,19 +690,20 @@ function hrr_collide_mhd_cpu!(
         ::Val{HasMHD},
         ::Val{SplitB0},
         solid_mask = nothing,
+        hall_di::FT = zero(FT),
     ) where {Q, Qt, Qm, FT, C, HasMHD, SplitB0}
     xr = interior_range(grid, 1)
     yr = interior_range(grid, 2)
     mcfg = Val{(C, HasMHD, SplitB0)}()
     bufs = (f_dst, phi1_dst, phi2_dst, g_dst, rho_arr, u_arr, p_arr, B_arr, B0_arr, grad_u, solid_mask)
-    cfg = (lat, lat_t, lat_m, coll, tau_g, inv_mu0, forcing, scheme, les)
+    cfg = (lat, lat_t, lat_m, coll, tau_g, inv_mu0, forcing, scheme, les, hall_di)
     @_cpu_batch for iy in yr
         vc, vmhd, vsplit = _unwrap_mcfg(mcfg)
         for ix in xr
             _cell_hrr_collide_mhd!(
                 bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8], bufs[9], bufs[10],
                 CartesianIndex(ix, iy), cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], cfg[6], cfg[7], cfg[8], cfg[9],
-                vc, vmhd, vsplit, bufs[11],
+                vc, vmhd, vsplit, bufs[11], cfg[10],
             )
         end
     end
@@ -723,6 +735,7 @@ function hrr_collide_mhd_cpu!(
         ::Val{HasMHD},
         ::Val{SplitB0},
         solid_mask = nothing,
+        hall_di::FT = zero(FT),
     ) where {Q, Qt, Qm, FT, C, HasMHD, SplitB0}
     xr = interior_range(grid, 1)
     Ny = grid.N[2]
@@ -730,7 +743,7 @@ function hrr_collide_mhd_cpu!(
     h = grid.halo
     mcfg = Val{(C, HasMHD, SplitB0)}()
     bufs = (f_dst, g_dst, rho_arr, u_arr, p_arr, B_arr, B0_arr, grad_u, solid_mask)
-    cfg = (lat, lat_m, coll, tau_g, inv_mu0, forcing, scheme, les)
+    cfg = (lat, lat_m, coll, tau_g, inv_mu0, forcing, scheme, les, hall_di)
     @_cpu_batch for lin_yz in 1:nyz
         vc, vmhd, vsplit = _unwrap_mcfg(mcfg)
         iy = h + mod1(lin_yz, Ny)
@@ -739,7 +752,7 @@ function hrr_collide_mhd_cpu!(
             _cell_hrr_collide_mhd!(
                 bufs[1], nothing, nothing, bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8],
                 CartesianIndex(ix, iy, iz), cfg[1], cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], cfg[6], cfg[7], cfg[8],
-                vc, vmhd, vsplit, bufs[9],
+                vc, vmhd, vsplit, bufs[9], cfg[9],
             )
         end
     end

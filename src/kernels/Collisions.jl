@@ -12,6 +12,8 @@ using ..Forcing:
 using ..TurbulenceLES: AbstractTurbulenceModel, NoTurbulenceModel, effective_tau
 using ..Equilibrium:
     compute_energy_flux_and_tensor,
+    compute_hall_drift,
+    compute_hall_poynting_flux,
     compute_stress_deviator,
     equilibrium_energy,
     equilibrium_hydro,
@@ -938,12 +940,20 @@ viscous heating, resistive Poynting flux, and body-force work.
         sigma_h::FT,
         ::Val{HasMHD},
         ::Val{SplitB0},
+        hall_di::FT = zero(FT),
     ) where {D, Q, C, FT <: AbstractFloat, HasMHD, SplitB0}
     cs2 = lat.cs2
     inv_cs2 = lat.inv_cs2
-    q_E, R_E_dev = compute_energy_flux_and_tensor(
+    q_E_base, R_E_dev = compute_energy_flux_and_tensor(
         E_tot_tilde, rho, u_tilde, p, B_evol, B0, inv_mu0, cs2, Val(D), Val(HasMHD), Val(SplitB0),
     )
+    q_E = if HasMHD && hall_di > zero(FT)
+        u_hall = compute_hall_drift(grad_B, rho, hall_di, inv_mu0)
+        B_tot = SplitB0 ? (B_evol + B0) : B_evol
+        q_E_base + compute_hall_poynting_flux(u_hall, B_evol, B_tot, inv_mu0, Val(D))
+    else
+        q_E_base
+    end
     h_eq = SVector{Q, FT}(
         ntuple(i -> equilibrium_energy(lat, i, E_tot_tilde, q_E, R_E_dev), Val(Q)),
     )

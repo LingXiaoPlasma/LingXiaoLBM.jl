@@ -11,7 +11,7 @@ using ..Collisions:
     collide_magnetic
 using ..CompressibleConfig: CompressibleParams
 using ..CubicDefect: _shift_axis_ci, compute_cubic_defect_tensor
-using ..Equilibrium: compute_transverse_flux
+using ..Equilibrium: compute_hall_drift, compute_transverse_flux
 using ..Forcing: AbstractForcing, eval_body_force
 using ..ShockSensor: evaluate_filter_weight, evaluate_shock_sensor
 using ..Grids: UniformGrid, interior_range
@@ -497,7 +497,7 @@ end
         grad_u, grad_T, grad_B, F_vec, forcing,
         cparams.inv_mu0, cparams.gamma, cparams.cp,
         tau_h_eff, mu_eff, zeta_eff, kappa_eff, eta_eff, sigma_h,
-        Val(HasMHD), Val(SplitB0),
+        Val(HasMHD), Val(SplitB0), cparams.hall_di,
     )
 
     if cparams.c_hyper > zero(FT)
@@ -590,6 +590,12 @@ end
     end
 
     if HasMHD && g_out !== nothing && g_in !== nothing
+        u_ind_tilde = if cparams.hall_di > zero(FT)
+            grad_B = _fd_grad_u(B_arr, I, vc, FT)
+            u_tilde + compute_hall_drift(grad_B, rho, cparams.hall_di, cparams.inv_mu0)
+        else
+            u_tilde
+        end
         if HasGLM
             d_half = sqrt(cparams.glm_damping)
             psi = _read_scalar(psi_arr, I)
@@ -597,12 +603,12 @@ end
             tau_psi_eff = cparams.tau_psi > zero(FT) ? cparams.tau_psi : tau_g_eff
             g_star = collide_magnetic_glm(
                 tau_g_eff, tau_psi_eff, d_half, cparams.glm_ch2,
-                lat_m, g_loc, u_tilde, B_evol, B_tot, psi, cparams.U0_ft, vc,
+                lat_m, g_loc, u_ind_tilde, B_evol, B_tot, psi, cparams.U0_ft, vc,
             )
             _write_mag!(g_out, I, g_star)
         else
             g_loc = _read_mag(g_in, I, Val(Qm), vc, FT)
-            g_star = collide_magnetic(tau_g_eff, lat_m, g_loc, u_tilde, B_evol, B_tot)
+            g_star = collide_magnetic(tau_g_eff, lat_m, g_loc, u_ind_tilde, B_evol, B_tot, cparams.U0_ft)
             _write_mag!(g_out, I, g_star)
         end
     end

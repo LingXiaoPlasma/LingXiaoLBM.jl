@@ -170,6 +170,7 @@ run_simulation!(sim; nsteps = 100)
 | **Cylinder Wake & Dipole Bow Shock** | Schäfer-Turek $C_D$ / $St$, Bouzidi curved walls, dipole bow shock | `test/test_cylinder_wake.jl`, `test/test_bouzidi_obstacles.jl`, `test/test_magnetized_obstacle.jl` |
 | **Vectorial High-Mach & Boris MHD** | $\text{Ma} = 6.0$ shocks, $M_\infty = 6\text{–}8$ dipole bow shocks, Ohmic heating & shear/acoustic damping | `test/test_vectorial_high_mach.jl` |
 | **Time-Varying Inflow & Inner Shell** | Driven `(x, t)` solar-wind/IMF turning, `:magnetosphere_inner` absorption & dipole hydrostatic balance | `test/test_stage1_magnetosphere_bcs.jl` |
+| **Local Hall MHD (`hall_di`)** | Exact whistler & ion-cyclotron dispersion (`< 0.5%`), energy conservation & quadrupolar $B_z$ reconnection | `test/test_hall_mhd.jl` |
 | **Harris Sheet Reconnection** | $X$-point $J_z$ peak, flux growth $\Phi(t)$, `2D2C` & `2D3C` guide field | `test/test_harris_reconnection.jl` |
 | **CUDA GPU Parity (`LBMCUDAExt`)** | `Float64` ($<10^{-12}$) & `Float32` ($<10^{-5}$), `allowscalar(false)` | `test/test_gpu_backend.jl` |
 | **MPI Plimpton Sweep (`LBMMPIExt`)** | 1-, 2-, 4-rank vs serial parity $L_\infty \le 10^{-14}$ (`89.8%`–`93.6%` eff. at 4 ranks) | `test/test_mpi_distributed.jl` |

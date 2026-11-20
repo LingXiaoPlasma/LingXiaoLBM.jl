@@ -95,6 +95,10 @@ using LBM
         include("test_stage1_magnetosphere_bcs.jl")
     end
 
+    @testset "Stage 3a: Local Hall MHD Drift" begin
+        include("test_hall_mhd.jl")
+    end
+
     @testset "GPU Extension & Precision Parity" begin
         include("test_gpu_backend.jl")
     end
