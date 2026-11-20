@@ -22,7 +22,7 @@ using ..Distributions:
     StateBundle
 using ..Grids: cell_coords, interior_ranges
 using ..Ionosphere: IonosphereCoupler
-using ..NestedRefinement: NestedLevel
+using ..NestedRefinement: NestedLevel, build_reflux_register
 using ..SimulationModule: DistributedSimContext, Simulation, _is_vectorial
 using ..Workspace: StepWorkspace
 
@@ -144,6 +144,7 @@ function _pack_sim_dict(
             "tau_ratio" => sim.fine.tau_ratio,
             "inv_tau_ratio" => sim.fine.inv_tau_ratio,
             "cf_mask" => sim.fine.cf_mask,
+            "has_reflux" => sim.fine.reflux !== nothing,
         )
 
     return Dict{String, Any}(
@@ -440,13 +441,18 @@ function _unpack_sim_dict(
     fine_ckpt = get(data, "fine_ckpt", nothing)
     fine_lvl = if fine_ckpt !== nothing
         f_sim = _unpack_sim_dict(fine_ckpt["sim"], backend; comm = comm, use_ka_on_cpu = use_ka_on_cpu)
+        p_ranges_f = fine_ckpt["parent_ranges"]::NTuple{D, UnitRange{Int}}
         cf_mask = get(fine_ckpt, "cf_mask", ntuple(_ -> true, Val(6)))::NTuple{6, Bool}
+        has_reflux = get(fine_ckpt, "has_reflux", false)::Bool
+        reflux_reg = has_reflux ?
+            build_reflux_register(p_ranges_f, lat, lat_m, C + 2, C, HasMHD, backend, FT) : nothing
         NestedLevel{D, typeof(f_sim), FT}(
             f_sim,
-            fine_ckpt["parent_ranges"]::NTuple{D, UnitRange{Int}},
+            p_ranges_f,
             fine_ckpt["tau_ratio"]::FT,
             fine_ckpt["inv_tau_ratio"]::FT,
             cf_mask,
+            reflux_reg,
         )
     else
         nothing

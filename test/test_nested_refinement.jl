@@ -411,29 +411,30 @@ using LBM
         end
     end
 
-    @testset "Stage 4b: Co-Located Multi-Rank MPI Across 2:1 Nested Levels" begin
-        function _nested_max_err(s_rank, s_ref)
-            part = s_rank.dist.partition
-            g = s_rank.grid
-            ref_h = s_ref.grid.halo
-            ir = interior_ranges(g)
-            ref_idx = ntuple(d -> (first(part.global_ranges[d]) + ref_h):(last(part.global_ranges[d]) + ref_h), length(g.N))
-            err = max(
-                Float64(maximum(abs, s_rank.state.fields.rho[ir...] .- s_ref.state.fields.rho[ref_idx...])),
-                Float64(maximum(abs, s_rank.state.fields.u[ir..., :] .- s_ref.state.fields.u[ref_idx..., :])),
-                Float64(maximum(abs, s_rank.state.fields.p[ir...] .- s_ref.state.fields.p[ref_idx...])),
-            )
-            if !isempty(s_ref.state.fields.B)
-                err = max(err, Float64(maximum(abs, s_rank.state.fields.B[ir..., :] .- s_ref.state.fields.B[ref_idx..., :])))
-            end
-            if s_ref.ionosphere !== nothing
-                err = max(err, Float64(maximum(abs, s_rank.ionosphere.Phi .- s_ref.ionosphere.Phi)))
-            end
-            if s_ref.fine !== nothing
-                err = max(err, _nested_max_err(s_rank.fine.sim, s_ref.fine.sim))
-            end
-            return err
+    function _nested_max_err(s_rank, s_ref)
+        part = s_rank.dist.partition
+        g = s_rank.grid
+        ref_h = s_ref.grid.halo
+        ir = interior_ranges(g)
+        ref_idx = ntuple(d -> (first(part.global_ranges[d]) + ref_h):(last(part.global_ranges[d]) + ref_h), length(g.N))
+        err = max(
+            Float64(maximum(abs, s_rank.state.fields.rho[ir...] .- s_ref.state.fields.rho[ref_idx...])),
+            Float64(maximum(abs, s_rank.state.fields.u[ir..., :] .- s_ref.state.fields.u[ref_idx..., :])),
+            Float64(maximum(abs, s_rank.state.fields.p[ir...] .- s_ref.state.fields.p[ref_idx...])),
+        )
+        if !isempty(s_ref.state.fields.B)
+            err = max(err, Float64(maximum(abs, s_rank.state.fields.B[ir..., :] .- s_ref.state.fields.B[ref_idx..., :])))
         end
+        if s_ref.ionosphere !== nothing
+            err = max(err, Float64(maximum(abs, s_rank.ionosphere.Phi .- s_ref.ionosphere.Phi)))
+        end
+        if s_ref.fine !== nothing
+            err = max(err, _nested_max_err(s_rank.fine.sim, s_ref.fine.sim))
+        end
+        return err
+    end
+
+    @testset "Stage 4b: Co-Located Multi-Rank MPI Across 2:1 Nested Levels" begin
 
         # 2D isothermal 2-level TGV across (2, 1) and (2, 2)
         function run_2d_nested_tgv(comm, procs)
@@ -552,5 +553,193 @@ using LBM
                 @test _nested_max_err(sr, ref_mi) <= 1.0e-12
             end
         end
+    end
+
+    @testset "Stage 4c: Conservative Coarse-Fine Flux Refluxing (:vectorial)" begin
+        function _total_B_flux(sim)
+            ir = interior_ranges(sim.grid)
+            B = Array(sim.state.fields.B)[ir..., :]
+            dV = Float64(sim.grid.dx)^length(sim.grid.N)
+            C = size(B, ndims(B))
+            return [sum(selectdim(B, ndims(B), a)) * dV for a in 1:C]
+        end
+
+        # 1) 1D3C :vectorial MHD pulse crossing 2:1 interface (reflux=true vs reflux=false)
+        function run_1d_mhd_pulse(reflux::Bool; use_ka::Bool = false)
+            s = Simulation(
+                CPU();
+                dim = 1, n_comp = 3, N = (32,), bounds = ((0.0, 1.0),),
+                mhd = true, tau_g = 0.6, compressible = true, compressible_scheme = :vectorial,
+                tau_v = 0.56, gamma = 5 / 3, shock_sensor = false, glm = false,
+                refinement = NestedRefinementConfig(NestedBox((11:22,)); reflux = reflux),
+                use_ka_on_cpu = use_ka,
+            )
+            init_fields!(
+                s;
+                rho = x -> 1.0 + 0.35 * exp(-((x[1] - 0.32) / 0.08)^2),
+                u = x -> (0.12 + 0.05 * exp(-((x[1] - 0.32) / 0.08)^2), 0.04 * sin(2 * pi * x[1]), -0.03 * cos(2 * pi * x[1])),
+                p = x -> 0.08 + 0.04 * exp(-((x[1] - 0.32) / 0.08)^2),
+                B = x -> (0.06, 0.05 * cos(2 * pi * x[1]), 0.04 * sin(2 * pi * x[1])),
+            )
+            m0 = compute_total_mass(s)
+            p0 = compute_total_momentum(s)
+            e0 = compute_total_energy(s)
+            b0 = _total_B_flux(s)
+            run_simulation!(s; nsteps = 20)
+            return (
+                sim = s,
+                dm = abs(compute_total_mass(s) - m0),
+                dp = maximum(abs, compute_total_momentum(s) .- p0),
+                de = abs(compute_total_energy(s) - e0),
+                db = maximum(abs, _total_B_flux(s) .- b0),
+            )
+        end
+
+        r_on = run_1d_mhd_pulse(true)
+        r_off = run_1d_mhd_pulse(false)
+        r_ka = run_1d_mhd_pulse(true; use_ka = true)
+        @test r_on.sim.work.floor_hits[1] == 0
+        @test r_on.sim.fine.sim.work.floor_hits[1] == 0
+        @test r_on.dm <= 1.0e-13
+        @test r_on.dp <= 1.0e-13
+        @test r_on.de <= 1.0e-13
+        @test r_on.db <= 1.0e-13
+        @test r_off.dm > 1.0e-6 # non-refluxed drifts measurably when shock/pulse crosses CF interface
+        @test r_off.de > 1.0e-7
+        ir1 = interior_ranges(r_on.sim.grid)
+        @test maximum(abs, r_on.sim.state.fields.rho[ir1...] .- r_ka.sim.state.fields.rho[ir1...]) <= 1.0e-13
+        @test maximum(abs, r_on.sim.state.fields.B[ir1..., :] .- r_ka.sim.state.fields.B[ir1..., :]) <= 1.0e-13
+
+        # 2) 2D2C :vectorial blast wave crossing 2:1 interface: 2-level + 3-level + MPI (2, 2) + KA parity
+        function run_2d_blast(boxes; comm = nothing, procs = nothing, use_ka::Bool = false, nsteps::Int = 10)
+            s = Simulation(
+                CPU();
+                dim = 2, n_comp = 2, N = (24, 24), bounds = ((0.0, 1.0), (0.0, 1.0)),
+                compressible = true, compressible_scheme = :vectorial,
+                tau_v = 0.56, gamma = 5 / 3, shock_sensor = false,
+                refinement = NestedRefinementConfig(boxes; reflux = true),
+                comm = comm, procs = procs, use_ka_on_cpu = use_ka,
+            )
+            init_fields!(
+                s;
+                rho = x -> 1.0 + 0.3 * exp(-((x[1] - 0.35)^2 + (x[2] - 0.5)^2) / 0.015),
+                u = x -> (0.06, -0.04),
+                p = x -> 0.08 + 0.05 * exp(-((x[1] - 0.35)^2 + (x[2] - 0.5)^2) / 0.015),
+            )
+            m0 = compute_total_mass(s)
+            p0 = compute_total_momentum(s)
+            e0 = compute_total_energy(s)
+            run_simulation!(s; nsteps = nsteps)
+            return (
+                sim = s,
+                dm = abs(compute_total_mass(s) - m0),
+                dp = maximum(abs, compute_total_momentum(s) .- p0),
+                de = abs(compute_total_energy(s) - e0),
+            )
+        end
+
+        b2 = run_2d_blast([NestedBox((7:18, 7:18))])
+        b2_ka = run_2d_blast([NestedBox((7:18, 7:18))]; use_ka = true)
+        @test b2.dm <= 1.0e-13
+        @test b2.dp <= 1.0e-13
+        @test b2.de <= 1.0e-13
+        ir2 = interior_ranges(b2.sim.grid)
+        @test maximum(abs, b2.sim.state.fields.rho[ir2...] .- b2_ka.sim.state.fields.rho[ir2...]) <= 1.0e-13
+
+        # 2D MPI (2, 2) reflux parity vs serial
+        sims_b2_mpi = run_simulated_ranks(make_simulated_comms(4)) do c
+            run_2d_blast([NestedBox((7:18, 7:18))]; comm = c, procs = (2, 2))
+        end
+        for sr in sims_b2_mpi
+            @test sr.dm <= 1.0e-13
+            @test sr.de <= 1.0e-13
+            @test _nested_max_err(sr.sim, b2.sim) <= 1.0e-13
+        end
+
+        # 3-level (4:1) 2D2C :vectorial exact composite conservation across all 3 levels
+        b3l = run_2d_blast([NestedBox((7:18, 7:18)), NestedBox((7:18, 7:18))]; nsteps = 6)
+        @test num_levels(b3l.sim) == 3
+        @test b3l.dm <= 1.0e-13
+        @test b3l.dp <= 1.0e-13
+        @test b3l.de <= 1.0e-13
+
+        # 3) 3D3C :vectorial MHD pulse crossing 2:1 interface + JLD2 checkpoint parity
+        s3 = Simulation(
+            CPU();
+            dim = 3, n_comp = 3, N = (12, 12, 12), bounds = ((0.0, 1.0), (0.0, 1.0), (0.0, 1.0)),
+            mhd = true, tau_g = 0.6, compressible = true, compressible_scheme = :vectorial,
+            tau_v = 0.56, gamma = 5 / 3, shock_sensor = false, glm = false,
+            refinement = NestedRefinementConfig(NestedBox((4:9, 4:9, 4:9)); reflux = true),
+        )
+        init_fields!(
+            s3;
+            rho = x -> 1.0 + 0.25 * exp(-((x[1] - 0.35)^2 + (x[2] - 0.5)^2 + (x[3] - 0.5)^2) / 0.03),
+            u = (0.06, 0.03, -0.02),
+            p = x -> 0.06 + 0.03 * exp(-((x[1] - 0.35)^2 + (x[2] - 0.5)^2 + (x[3] - 0.5)^2) / 0.03),
+            B = x -> (0.04, 0.03 * sin(2 * pi * x[1]), 0.03 * cos(2 * pi * x[2])),
+        )
+        m30 = compute_total_mass(s3)
+        p30 = compute_total_momentum(s3)
+        e30 = compute_total_energy(s3)
+        b30 = _total_B_flux(s3)
+        run_simulation!(s3; nsteps = 4)
+        @test abs(compute_total_mass(s3) - m30) <= 1.0e-13
+        @test maximum(abs, compute_total_momentum(s3) .- p30) <= 1.0e-13
+        @test abs(compute_total_energy(s3) - e30) <= 1.0e-13
+        @test maximum(abs, _total_B_flux(s3) .- b30) <= 1.0e-13
+
+        mktempdir() do tmpd
+            ck = joinpath(tmpd, "reflux3d.jld2")
+            save_checkpoint(s3, ck)
+            s3_rl = load_checkpoint(ck, CPU())
+            @test s3_rl.fine.reflux !== nothing
+            run_simulation!(s3; nsteps = 2)
+            run_simulation!(s3_rl; nsteps = 2)
+            @test maximum(abs, s3.state.fields.rho .- s3_rl.state.fields.rho) == 0.0
+            @test maximum(abs, s3.state.fields.B .- s3_rl.state.fields.B) == 0.0
+        end
+
+        # 4) Regression checks from adversarial review:
+        #    (a) SplitB0 restrict_to_coarse! must include B0 when recovering coarse p/T
+        s_b0 = Simulation(
+            CPU();
+            dim = 2, n_comp = 2, N = (16, 16), bounds = ((0.0, 1.0), (0.0, 1.0)),
+            mhd = true, field_splitting = UniformBackgroundField((0.0, 2.0)),
+            compressible = true, compressible_scheme = :vectorial, tau_v = 0.6, gamma = 5 / 3,
+            refinement = NestedRefinementConfig(NestedBox((5:12, 5:12)); reflux = true),
+        )
+        init_fields!(s_b0; rho = 1.0, u = (0.0, 0.0), p = 0.1, B = (0.0, 0.0))
+        @test maximum(abs, s_b0.state.fields.p[interior_ranges(s_b0.grid)...] .- 0.1) <= 1.0e-13
+
+        #    (b) ConstantBodyForce reflux must subtract 0.5*F shift on c_ext (no spurious +0.5*F/rho jump)
+        s_frc_on = Simulation(
+            CPU();
+            dim = 2, n_comp = 2, N = (16, 16), bounds = ((0.0, 1.0), (0.0, 1.0)),
+            forcing = ConstantBodyForce((0.005, 0.0)),
+            compressible = true, compressible_scheme = :vectorial, tau_v = 0.6, gamma = 5 / 3,
+            refinement = NestedRefinementConfig(NestedBox((5:12, 5:12)); reflux = true),
+        )
+        s_frc_off = Simulation(
+            CPU();
+            dim = 2, n_comp = 2, N = (16, 16), bounds = ((0.0, 1.0), (0.0, 1.0)),
+            forcing = ConstantBodyForce((0.005, 0.0)),
+            compressible = true, compressible_scheme = :vectorial, tau_v = 0.6, gamma = 5 / 3,
+            refinement = NestedRefinementConfig(NestedBox((5:12, 5:12)); reflux = false),
+        )
+        init_fields!(s_frc_on; rho = 1.0, u = (0.0, 0.0), p = 0.2)
+        init_fields!(s_frc_off; rho = 1.0, u = (0.0, 0.0), p = 0.2)
+        run_simulation!(s_frc_on; nsteps = 5)
+        run_simulation!(s_frc_off; nsteps = 5)
+        u_x_on = s_frc_on.state.fields.u[interior_ranges(s_frc_on.grid)..., 1]
+        u_x_off = s_frc_off.state.fields.u[interior_ranges(s_frc_off.grid)..., 1]
+        @test abs(u_x_on[4, 8] - u_x_off[4, 8]) <= 5.0e-4 # no +0.5*F = +0.0025 jump at c_ext
+
+        #    (c) Non-axial custom lattice (D2Q9) with reflux=true throws ArgumentError
+        @test_throws ArgumentError Simulation(
+            CPU();
+            dim = 2, n_comp = 2, N = (16, 16), lattice = D2Q9(),
+            compressible = true, compressible_scheme = :vectorial,
+            refinement = NestedRefinementConfig(NestedBox((5:12, 5:12)); reflux = true),
+        )
     end
 end

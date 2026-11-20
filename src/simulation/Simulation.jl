@@ -114,8 +114,12 @@ using ..Lattices: D1Q3, D1Q3_mag, D2Q5, D2Q9, D3Q7, D3Q19, VelocitySet
 using ..NestedRefinement:
     NestedLevel,
     NestedRefinementConfig,
+    build_reflux_register,
     finest_level,
     prolongate_ghost_halo!,
+    reflux_apply_coarse!,
+    reflux_record_coarse!,
+    reflux_record_fine!,
     rescale_collision_2to1,
     rescale_forcing_2to1,
     resolve_nested_ranges,
@@ -828,7 +832,8 @@ function Simulation(
                 tau_g_fine === nothing ? units.tau_g : tau_g_fine,
             )
         bcs_fine = DomainBoundaries(D; faces = ntuple(_ -> InternalRankBoundary(), 2 * D))
-        sub_ref = length(refinement.boxes) > 1 ? NestedRefinementConfig(refinement.boxes[2:end]) : nothing
+        sub_ref = length(refinement.boxes) > 1 ?
+            NestedRefinementConfig(refinement.boxes[2:end]; reflux = refinement.reflux) : nothing
         fine_sim = Simulation(
             backend;
             dim = D,
@@ -890,7 +895,9 @@ function Simulation(
             _is_nested_child = true,
         )
         t_rat = is_vec ? one(FT) : (tau_f_fine / (FT(2) * tau_f_val))
-        NestedLevel{D, typeof(fine_sim), FT}(fine_sim, p_ranges, t_rat, one(FT) / t_rat, cf_mask)
+        reflux_reg = (is_vec && refinement.reflux) ?
+            build_reflux_register(p_ranges, lat, lat_m, C + 2, C, mhd, backend, FT) : nothing
+        NestedLevel{D, typeof(fine_sim), FT}(fine_sim, p_ranges, t_rat, one(FT) / t_rat, cf_mask, reflux_reg)
     else
         nothing
     end
@@ -1916,12 +1923,16 @@ function step!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, C, FT, HasM
     end
     _sync_nested_parent_halos!(sim)
     prolongate_ghost_halo!(sim.fine, sim, zero(FT))
+    reflux_record_coarse!(sim, sim.fine)
+    reflux_record_fine!(sim.fine)
     _step_single_level!(sim)
     step!(sim.fine.sim)
     _sync_nested_parent_halos!(sim)
     prolongate_ghost_halo!(sim.fine, sim, FT(0.5))
+    reflux_record_fine!(sim.fine)
     step!(sim.fine.sim)
     restrict_to_coarse!(sim, sim.fine)
+    reflux_apply_coarse!(sim, sim.fine)
     _sync_nested_parent_halos!(sim)
     return sim
 end
