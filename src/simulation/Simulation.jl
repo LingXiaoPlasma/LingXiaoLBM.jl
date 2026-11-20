@@ -46,7 +46,8 @@ using ..DistributedDomain:
     comm_size,
     create_ghost_exchange,
     exchange_bool_halos!,
-    exchange_halos!
+    exchange_halos!,
+    global_reduce
 using ..Distributions:
     active_dst, active_src, allocate_state_bundle
 using ..Equilibrium:
@@ -402,7 +403,7 @@ function Simulation(
     end
 
     halo_req = max(lat.halo, lat_t.halo, lat_m.halo) + (compressible ? maximum(abs, U0_vec) : 0)
-    if (is_dist && nr > 1 && _has_obstacles(obstacles)) || ionosphere !== nothing
+    if (is_dist && nr > 1 && (_has_obstacles(obstacles) || refinement !== nothing)) || ionosphere !== nothing
         halo_req = max(halo_req, 2)
     end
     N_tup = N isa Integer ? ntuple(_ -> Int(N), D) : NTuple{D, Int}(Int.(N))
@@ -528,9 +529,6 @@ function Simulation(
         refinement isa NestedRefinementConfig{D} || throw(
             ArgumentError("refinement must be NestedRefinementConfig{$D}, got $(typeof(refinement))."),
         )
-        is_dist && throw(
-            ArgumentError("NestedRefinementConfig does not support multi-rank MPI yet; run with comm=nothing, partition=nothing."),
-        )
         any(!=(0), U0_vec) && throw(
             ArgumentError("NestedRefinementConfig requires U0 == 0; nonzero Galilean shift U0=$U0_vec is incompatible with stationary nested interfaces."),
         )
@@ -559,25 +557,33 @@ function Simulation(
         throw(ArgumentError("Internal obstacles require U0 == 0; nonzero Galilean shift U0=$U0_vec is incompatible with fixed geometry."))
     end
     if _is_nested_child && obs_bundle !== nothing
-        # Ensure obstacles lie strictly inside the finest nested patch (at least 2 cells from patch boundary)
+        # Ensure obstacles lie strictly inside the finest nested patch (at least 2 cells from every coarse-fine interface)
         h_mask = Array(obs_bundle.solid_mask)
-        has_solid = any(h_mask)
+        has_solid_local = any(h_mask)
+        has_solid = comm !== nothing ? (global_reduce(has_solid_local ? 1 : 0, +, comm) > 0) : has_solid_local
         has_solid || throw(
             ArgumentError("Obstacles specified with NestedRefinementConfig do not intersect the finest nested level bounds $(grid.bounds)."),
         )
         hg = grid.halo
+        bad_margin_local = false
         for ci in CartesianIndices(interior_ranges(grid))
             @inbounds if h_mask[ci]
                 for d in 1:D
                     k_int = ci[d] - hg
-                    if k_int <= 2 || k_int >= grid.N[d] - 1
-                        throw(
-                            ArgumentError("Obstacles with NestedRefinementConfig must lie strictly inside the finest nested level with >= 2 cells margin from every coarse-fine interface."),
-                        )
+                    check_lo = (part === nothing) || (part.neighbors[2 * d - 1] == -1)
+                    check_hi = (part === nothing) || (part.neighbors[2 * d] == -1)
+                    if (check_lo && k_int <= 2) || (check_hi && k_int >= grid.N[d] - 1)
+                        bad_margin_local = true
+                        break
                     end
                 end
+                bad_margin_local && break
             end
         end
+        bad_margin = comm !== nothing ? (global_reduce(bad_margin_local ? 1 : 0, +, comm) > 0) : bad_margin_local
+        bad_margin && throw(
+            ArgumentError("Obstacles with NestedRefinementConfig must lie strictly inside the finest nested level with >= 2 cells margin from every coarse-fine interface."),
+        )
     end
     iono_coupler = if iono_local !== nothing
         (D == 3 && C == 3 && mhd && compressible && is_vec) || throw(
@@ -739,12 +745,65 @@ function Simulation(
     fine_level = if has_fine
         box1 = refinement.boxes[1]
         margin_req = max(2, grid.halo)
-        p_ranges = resolve_nested_ranges(box1, grid; margin = margin_req)
-        N_fine = ntuple(d -> 2 * length(p_ranges[d]), Val(D))
-        bounds_fine = ntuple(Val(D)) do d
-            ox = grid.origin[d]
-            dx_c = grid.dx
-            (ox + FT(first(p_ranges[d]) - 1) * dx_c, ox + FT(last(p_ranges[d])) * dx_c)
+        if part !== nothing
+            global_parent_grid = UniformGrid(
+                part.global_N; halo = grid.halo, origin = part.global_origin, dx = grid.dx, FT = FT
+            )
+            global_p_ranges = resolve_nested_ranges(box1, global_parent_grid; margin = margin_req)
+            local_min_ov = typemax(Int)
+            for d in 1:D
+                lo_g = max(first(global_p_ranges[d]), first(part.global_ranges[d]))
+                hi_g = min(last(global_p_ranges[d]), last(part.global_ranges[d]))
+                local_min_ov = min(local_min_ov, hi_g - lo_g + 1)
+            end
+            min_ov = comm !== nothing ? global_reduce(local_min_ov, min, comm) : local_min_ov
+            min_ov >= margin_req || throw(
+                ArgumentError(
+                    "NestedBox (global coarse cells $global_p_ranges) overlaps at least one MPI rank slice by $min_ov cells (< required $margin_req). " *
+                        "Co-located MPI nested refinement requires every rank slice along split axes to overlap the NestedBox by at least $margin_req coarse cells.",
+                ),
+            )
+            p_ranges = ntuple(Val(D)) do d
+                lo_g = max(first(global_p_ranges[d]), first(part.global_ranges[d]))
+                hi_g = min(last(global_p_ranges[d]), last(part.global_ranges[d]))
+                (lo_g - part.index_offset[d]):(hi_g - part.index_offset[d])
+            end
+            fine_global_ranges = ntuple(Val(D)) do d
+                lo_g = max(first(global_p_ranges[d]), first(part.global_ranges[d]))
+                hi_g = min(last(global_p_ranges[d]), last(part.global_ranges[d]))
+                g0 = first(global_p_ranges[d])
+                (2 * (lo_g - g0) + 1):(2 * (hi_g - g0 + 1))
+            end
+            N_fine = ntuple(d -> 2 * length(global_p_ranges[d]), Val(D))
+            bounds_fine = ntuple(Val(D)) do d
+                ox = part.global_origin[d]
+                dx_c = grid.dx
+                (ox + FT(first(global_p_ranges[d]) - 1) * dx_c, ox + FT(last(global_p_ranges[d])) * dx_c)
+            end
+            part_fine = CartesianPartition(
+                part.rank,
+                part.procs,
+                N_fine;
+                halo = grid.halo,
+                bounds = bounds_fine,
+                periodic = ntuple(_ -> false, Val(D)),
+                local_ranges = fine_global_ranges,
+                FT = FT,
+            )
+            cf_mask = ntuple(Val(6)) do f
+                d = (f + 1) ÷ 2
+                d <= D && part_fine.neighbors[f] == -1
+            end
+        else
+            p_ranges = resolve_nested_ranges(box1, grid; margin = margin_req)
+            N_fine = ntuple(d -> 2 * length(p_ranges[d]), Val(D))
+            bounds_fine = ntuple(Val(D)) do d
+                ox = grid.origin[d]
+                dx_c = grid.dx
+                (ox + FT(first(p_ranges[d]) - 1) * dx_c, ox + FT(last(p_ranges[d])) * dx_c)
+            end
+            part_fine = nothing
+            cf_mask = ntuple(_ -> true, Val(6))
         end
         coll_fine = rescale_collision_2to1(coll)
         tau_f_fine = collision_tau(coll_fine)
@@ -821,6 +880,8 @@ function Simulation(
             c_filter = c_filter,
             tau_max = tau_max_fine,
             units = units_fine,
+            comm = comm,
+            partition = part_fine,
             use_ka_on_cpu = use_ka_on_cpu,
             enable_timer = enable_timer,
             FT = FT,
@@ -829,7 +890,7 @@ function Simulation(
             _is_nested_child = true,
         )
         t_rat = is_vec ? one(FT) : (tau_f_fine / (FT(2) * tau_f_val))
-        NestedLevel{D, typeof(fine_sim), FT}(fine_sim, p_ranges, t_rat, one(FT) / t_rat)
+        NestedLevel{D, typeof(fine_sim), FT}(fine_sim, p_ranges, t_rat, one(FT) / t_rat, cf_mask)
     else
         nothing
     end
@@ -1431,6 +1492,7 @@ function init_fields!(
     if sim.fine !== nothing
         init_fields!(sim.fine.sim; rho = rho, u = u, p = p, T = T, B = B, psi = psi)
         restrict_to_coarse!(sim, sim.fine)
+        _sync_nested_parent_halos!(sim)
         prolongate_ghost_halo!(sim.fine, sim, zero(FT))
     end
     return sim
@@ -1819,6 +1881,27 @@ function _step_vectorial!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, 
     return nothing
 end
 
+function _sync_nested_parent_halos!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, C, FT, HasMHD, SplitB0}
+    sim.dist === nothing && return nothing
+    is_comp = sim.comp_params !== nothing
+    is_vec = is_comp && _is_vectorial(sim.comp_params)
+    f_src = active_src(sim.state.f, sim.parity)
+    phi1_src = (C - D >= 1 && !is_vec && sim.state.phi !== nothing) ? active_src(sim.state.phi[1], sim.parity) : nothing
+    phi2_src = (C - D >= 2 && !is_vec && sim.state.phi !== nothing) ? active_src(sim.state.phi[2], sim.parity) : nothing
+    h_src = (is_comp && !is_vec && sim.state.h !== nothing) ? active_src(sim.state.h, sim.parity) : nothing
+    g_src = HasMHD ? active_src(sim.state.g, sim.parity) : nothing
+    fields = sim.state.fields
+    @optional_timeit sim.timer "mpi_halo" begin
+        _sync_pop_halos!(sim.dist, sim.backend, sim.use_ka_on_cpu, f_src, phi1_src, phi2_src, h_src, g_src)
+        _sync_macro_halos!(
+            sim.dist, sim.backend, sim.use_ka_on_cpu,
+            fields.rho, fields.u, fields.p, fields.T, fields.E_tot, fields.B, fields.psi,
+            Val(is_comp), Val(HasMHD),
+        )
+    end
+    return nothing
+end
+
 """
     step!(sim::Simulation{D, C, FT, HasMHD, SplitB0})
 
@@ -1831,12 +1914,15 @@ function step!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, C, FT, HasM
     if sim.fine === nothing
         return _step_single_level!(sim)
     end
+    _sync_nested_parent_halos!(sim)
     prolongate_ghost_halo!(sim.fine, sim, zero(FT))
     _step_single_level!(sim)
     step!(sim.fine.sim)
+    _sync_nested_parent_halos!(sim)
     prolongate_ghost_halo!(sim.fine, sim, FT(0.5))
     step!(sim.fine.sim)
     restrict_to_coarse!(sim, sim.fine)
+    _sync_nested_parent_halos!(sim)
     return sim
 end
 

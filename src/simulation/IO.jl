@@ -135,6 +135,7 @@ function _pack_sim_dict(
             "parent_ranges" => sim.fine.parent_ranges,
             "tau_ratio" => sim.fine.tau_ratio,
             "inv_tau_ratio" => sim.fine.inv_tau_ratio,
+            "cf_mask" => sim.fine.cf_mask,
         )
 
     return Dict{String, Any}(
@@ -333,11 +334,13 @@ function _unpack_sim_dict(
     fine_ckpt = get(data, "fine_ckpt", nothing)
     fine_lvl = if fine_ckpt !== nothing
         f_sim = _unpack_sim_dict(fine_ckpt["sim"], backend; use_ka_on_cpu = use_ka_on_cpu)
+        cf_mask = get(fine_ckpt, "cf_mask", ntuple(_ -> true, Val(6)))::NTuple{6, Bool}
         NestedLevel{D, typeof(f_sim), FT}(
             f_sim,
             fine_ckpt["parent_ranges"]::NTuple{D, UnitRange{Int}},
             fine_ckpt["tau_ratio"]::FT,
             fine_ckpt["inv_tau_ratio"]::FT,
+            cf_mask,
         )
     else
         nothing

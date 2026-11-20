@@ -143,6 +143,7 @@ function CartesianPartition(
         bounds::Union{Nothing, NTuple{D, Tuple{Real, Real}}} = nothing,
         dx::Union{Nothing, Real} = nothing,
         periodic::NTuple{D, Bool} = ntuple(_ -> true, Val(D)),
+        local_ranges::Union{Nothing, NTuple{D, UnitRange{Int}}} = nothing,
         FT::Type{<:AbstractFloat} = Float64,
     ) where {D}
     1 <= D <= 3 || throw(ArgumentError("Spatial dimension D must be 1, 2, or 3, got $D"))
@@ -166,9 +167,17 @@ function CartesianPartition(
         (rk % procs[1], (rk ÷ procs[1]) % procs[2], rk ÷ (procs[1] * procs[2]))
     end
 
-    g_ranges = ntuple(d -> _split_range_1d(gN[d], procs[d], coords[d]), Val(D))
+    g_ranges = local_ranges === nothing ?
+        ntuple(d -> _split_range_1d(gN[d], procs[d], coords[d]), Val(D)) :
+        local_ranges
     locN = ntuple(d -> length(g_ranges[d]), Val(D))
     for d in 1:D
+        r_d = g_ranges[d]
+        (locN[d] >= 1 && first(r_d) >= 1 && last(r_d) <= gN[d]) || throw(
+            ArgumentError(
+                "local_ranges[$d]=$r_d must be non-empty and within 1:$(gN[d])",
+            ),
+        )
         if procs[d] > 1 && locN[d] < h
             throw(
                 ArgumentError(
@@ -348,7 +357,7 @@ function run_simulated_ranks(fn, comms::AbstractVector{SimulatedMPIComm})
     isempty(comms) && throw(ArgumentError("comms must be non-empty"))
     tasks = Task[
         let c = comm
-                @async fn(c)
+            @async fn(c)
         end for comm in comms
     ]
     return fetch.(tasks)

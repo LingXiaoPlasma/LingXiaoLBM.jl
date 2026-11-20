@@ -3,6 +3,7 @@ module NestedRefinement
 using KernelAbstractions: @Const, @index, @kernel, CPU, KernelAbstractions, synchronize
 using StaticArrays: SMatrix, SVector
 using ..Collisions: BGKCollision, HRRCollision, MRTCollision, TRTCollision, collision_tau
+using ..DistributedDomain: exchange_halos!
 using ..Distributions:
     MacroscopicFields,
     PopulationBuffer,
@@ -99,6 +100,13 @@ struct NestedLevel{D, SimT, FT <: AbstractFloat}
     parent_ranges::NTuple{D, UnitRange{Int}}
     tau_ratio::FT
     inv_tau_ratio::FT
+    cf_mask::NTuple{6, Bool}
+end
+
+function NestedLevel{D, SimT, FT}(
+        sim::SimT, parent_ranges::NTuple{D, UnitRange{Int}}, tau_ratio::FT, inv_tau_ratio::FT
+    ) where {D, SimT, FT <: AbstractFloat}
+    return NestedLevel{D, SimT, FT}(sim, parent_ranges, tau_ratio, inv_tau_ratio, ntuple(_ -> true, 6))
 end
 
 """
@@ -224,13 +232,26 @@ end
     end
 end
 
-@inline function _is_ghost_cell(idx::NTuple{D, Int}, h_f::Int, N_f::NTuple{D, Int}) where {D}
+@inline function _is_cf_ghost_cell(
+        idx::NTuple{D, Int}, h_f::Int, N_f::NTuple{D, Int}, cf_mask::NTuple{6, Bool}
+    ) where {D}
+    on_cf = false
     @inbounds for d in 1:D
-        if idx[d] <= h_f || idx[d] > h_f + N_f[d]
-            return true
+        if idx[d] <= h_f
+            if cf_mask[2 * d - 1]
+                on_cf = true
+            elseif idx[d] < h_f
+                return false
+            end
+        elseif idx[d] > h_f + N_f[d]
+            if cf_mask[2 * d]
+                on_cf = true
+            elseif idx[d] > h_f + N_f[d] + 1
+                return false
+            end
         end
     end
-    return false
+    return on_cf
 end
 
 # ------------------------------------------------------------------------------
@@ -516,9 +537,10 @@ end
 @kernel function _prolongate_pop_kernel!(
         dst, @Const(f_old), @Const(c_new), alpha_t::FT,
         h_f::Int, N_f::NTuple{D, Int}, h_c::Int, starts::NTuple{D, Int}, n_last::Int,
+        cf_mask::NTuple{6, Bool},
     ) where {D, FT}
     idx = @index(Global, NTuple)
-    if _is_ghost_cell(idx, h_f, N_f)
+    if _is_cf_ghost_cell(idx, h_f, N_f, cf_mask)
         _prolongate_pop_cell!(dst, f_old, c_new, alpha_t, idx, h_f, h_c, starts, n_last)
     end
 end
@@ -527,9 +549,10 @@ end
         dst, @Const(f_old), @Const(c_rho), @Const(c_u), alpha_t::FT,
         lat::VelocitySet{D, Q, FT}, tau_f::FT, F_f::SVector{D, FT}, use_force::Bool,
         h_f::Int, N_f::NTuple{D, Int}, h_c::Int, starts::NTuple{D, Int},
+        cf_mask::NTuple{6, Bool},
     ) where {D, Q, FT}
     idx = @index(Global, NTuple)
-    if _is_ghost_cell(idx, h_f, N_f)
+    if _is_cf_ghost_cell(idx, h_f, N_f, cf_mask)
         _reconstruct_iso_prolong_cell!(
             dst, f_old, alpha_t, c_rho, c_u, lat, tau_f, F_f, use_force, idx, h_f, h_c, starts,
         )
@@ -539,9 +562,10 @@ end
 @kernel function _prolongate_mag_kernel!(
         dst, @Const(f_old), @Const(c_new), alpha_t::FT,
         h_f::Int, N_f::NTuple{D, Int}, h_c::Int, starts::NTuple{D, Int}, n1::Int, n2::Int,
+        cf_mask::NTuple{6, Bool},
     ) where {D, FT}
     idx = @index(Global, NTuple)
-    if _is_ghost_cell(idx, h_f, N_f)
+    if _is_cf_ghost_cell(idx, h_f, N_f, cf_mask)
         _prolongate_mag_cell!(dst, f_old, c_new, alpha_t, idx, h_f, h_c, starts, n1, n2)
     end
 end
@@ -549,9 +573,10 @@ end
 @kernel function _prolongate_scalar_kernel!(
         dst, @Const(c_arr), alpha_t::FT,
         h_f::Int, N_f::NTuple{D, Int}, h_c::Int, starts::NTuple{D, Int},
+        cf_mask::NTuple{6, Bool},
     ) where {D, FT}
     idx = @index(Global, NTuple)
-    if _is_ghost_cell(idx, h_f, N_f)
+    if _is_cf_ghost_cell(idx, h_f, N_f, cf_mask)
         _prolongate_scalar_cell!(dst, c_arr, alpha_t, idx, h_f, h_c, starts)
     end
 end
@@ -559,29 +584,30 @@ end
 @kernel function _prolongate_vec_kernel!(
         dst, @Const(c_arr), alpha_t::FT,
         h_f::Int, N_f::NTuple{D, Int}, h_c::Int, starts::NTuple{D, Int}, n_c::Int,
+        cf_mask::NTuple{6, Bool},
     ) where {D, FT}
     idx = @index(Global, NTuple)
-    if _is_ghost_cell(idx, h_f, N_f)
+    if _is_cf_ghost_cell(idx, h_f, N_f, cf_mask)
         _prolongate_vec_cell!(dst, c_arr, alpha_t, idx, h_f, h_c, starts, n_c)
     end
 end
 
 function _launch_prolongate_pop!(
         dst, f_old, c_new, alpha_t::FT, grid_f::UniformGrid{D, FT}, h_c::Int, starts::NTuple{D, Int},
-        n_last::Int, backend, use_ka::Bool,
+        n_last::Int, cf_mask::NTuple{6, Bool}, backend, use_ka::Bool,
     ) where {D, FT}
     h_f = grid_f.halo
     N_f = grid_f.N
     if !use_ka && backend isa CPU && dst isa Array
         for ci in CartesianIndices(grid_f.N_tot)
             idx = Tuple(ci)
-            if _is_ghost_cell(idx, h_f, N_f)
+            if _is_cf_ghost_cell(idx, h_f, N_f, cf_mask)
                 _prolongate_pop_cell!(dst, f_old, c_new, alpha_t, idx, h_f, h_c, starts, n_last)
             end
         end
     else
         _prolongate_pop_kernel!(backend)(
-            dst, f_old, c_new, alpha_t, h_f, N_f, h_c, starts, n_last; ndrange = grid_f.N_tot,
+            dst, f_old, c_new, alpha_t, h_f, N_f, h_c, starts, n_last, cf_mask; ndrange = grid_f.N_tot,
         )
         synchronize(backend)
     end
@@ -591,14 +617,15 @@ end
 function _launch_prolongate_pop_iso!(
         dst, f_old, c_rho, c_u, alpha_t::FT, lat::VelocitySet{D, Q, FT},
         tau_f::FT, F_f::SVector{D, FT}, use_force::Bool,
-        grid_f::UniformGrid{D, FT}, h_c::Int, starts::NTuple{D, Int}, backend, use_ka::Bool,
+        grid_f::UniformGrid{D, FT}, h_c::Int, starts::NTuple{D, Int},
+        cf_mask::NTuple{6, Bool}, backend, use_ka::Bool,
     ) where {D, Q, FT}
     h_f = grid_f.halo
     N_f = grid_f.N
     if !use_ka && backend isa CPU && dst isa Array
         for ci in CartesianIndices(grid_f.N_tot)
             idx = Tuple(ci)
-            if _is_ghost_cell(idx, h_f, N_f)
+            if _is_cf_ghost_cell(idx, h_f, N_f, cf_mask)
                 _reconstruct_iso_prolong_cell!(
                     dst, f_old, alpha_t, c_rho, c_u, lat, tau_f, F_f, use_force, idx, h_f, h_c, starts,
                 )
@@ -606,7 +633,7 @@ function _launch_prolongate_pop_iso!(
         end
     else
         _prolongate_pop_iso_kernel!(backend)(
-            dst, f_old, c_rho, c_u, alpha_t, lat, tau_f, F_f, use_force, h_f, N_f, h_c, starts;
+            dst, f_old, c_rho, c_u, alpha_t, lat, tau_f, F_f, use_force, h_f, N_f, h_c, starts, cf_mask;
             ndrange = grid_f.N_tot,
         )
         synchronize(backend)
@@ -616,20 +643,20 @@ end
 
 function _launch_prolongate_mag!(
         dst, f_old, c_new, alpha_t::FT, grid_f::UniformGrid{D, FT}, h_c::Int, starts::NTuple{D, Int},
-        n1::Int, n2::Int, backend, use_ka::Bool,
+        n1::Int, n2::Int, cf_mask::NTuple{6, Bool}, backend, use_ka::Bool,
     ) where {D, FT}
     h_f = grid_f.halo
     N_f = grid_f.N
     if !use_ka && backend isa CPU && dst isa Array
         for ci in CartesianIndices(grid_f.N_tot)
             idx = Tuple(ci)
-            if _is_ghost_cell(idx, h_f, N_f)
+            if _is_cf_ghost_cell(idx, h_f, N_f, cf_mask)
                 _prolongate_mag_cell!(dst, f_old, c_new, alpha_t, idx, h_f, h_c, starts, n1, n2)
             end
         end
     else
         _prolongate_mag_kernel!(backend)(
-            dst, f_old, c_new, alpha_t, h_f, N_f, h_c, starts, n1, n2; ndrange = grid_f.N_tot,
+            dst, f_old, c_new, alpha_t, h_f, N_f, h_c, starts, n1, n2, cf_mask; ndrange = grid_f.N_tot,
         )
         synchronize(backend)
     end
@@ -638,7 +665,7 @@ end
 
 function _launch_prolongate_scalar!(
         dst, c_arr, alpha_t::FT, grid_f::UniformGrid{D, FT}, h_c::Int, starts::NTuple{D, Int},
-        backend, use_ka::Bool,
+        cf_mask::NTuple{6, Bool}, backend, use_ka::Bool,
     ) where {D, FT}
     length(dst) == 0 && return nothing
     h_f = grid_f.halo
@@ -646,13 +673,13 @@ function _launch_prolongate_scalar!(
     if !use_ka && backend isa CPU && dst isa Array
         for ci in CartesianIndices(grid_f.N_tot)
             idx = Tuple(ci)
-            if _is_ghost_cell(idx, h_f, N_f)
+            if _is_cf_ghost_cell(idx, h_f, N_f, cf_mask)
                 _prolongate_scalar_cell!(dst, c_arr, alpha_t, idx, h_f, h_c, starts)
             end
         end
     else
         _prolongate_scalar_kernel!(backend)(
-            dst, c_arr, alpha_t, h_f, N_f, h_c, starts; ndrange = grid_f.N_tot,
+            dst, c_arr, alpha_t, h_f, N_f, h_c, starts, cf_mask; ndrange = grid_f.N_tot,
         )
         synchronize(backend)
     end
@@ -661,7 +688,7 @@ end
 
 function _launch_prolongate_vec!(
         dst, c_arr, alpha_t::FT, grid_f::UniformGrid{D, FT}, h_c::Int, starts::NTuple{D, Int},
-        n_c::Int, backend, use_ka::Bool,
+        n_c::Int, cf_mask::NTuple{6, Bool}, backend, use_ka::Bool,
     ) where {D, FT}
     length(dst) == 0 && return nothing
     h_f = grid_f.halo
@@ -669,13 +696,13 @@ function _launch_prolongate_vec!(
     if !use_ka && backend isa CPU && dst isa Array
         for ci in CartesianIndices(grid_f.N_tot)
             idx = Tuple(ci)
-            if _is_ghost_cell(idx, h_f, N_f)
+            if _is_cf_ghost_cell(idx, h_f, N_f, cf_mask)
                 _prolongate_vec_cell!(dst, c_arr, alpha_t, idx, h_f, h_c, starts, n_c)
             end
         end
     else
         _prolongate_vec_kernel!(backend)(
-            dst, c_arr, alpha_t, h_f, N_f, h_c, starts, n_c; ndrange = grid_f.N_tot,
+            dst, c_arr, alpha_t, h_f, N_f, h_c, starts, n_c, cf_mask; ndrange = grid_f.N_tot,
         )
         synchronize(backend)
     end
@@ -704,6 +731,7 @@ function prolongate_ghost_halo!(
     grid_f = fine_sim.grid
     h_c = coarse_sim.grid.halo
     starts = ntuple(d -> first(fine_level.parent_ranges[d]), Val(D))
+    cf_mask = fine_level.cf_mask
     be = fine_sim.backend
     use_ka = fine_sim.use_ka_on_cpu
     p_c = coarse_sim.parity
@@ -724,18 +752,18 @@ function prolongate_ghost_halo!(
             F_f = eval_body_force(fine_sim.forcing, Val(D), FT)
             _launch_prolongate_pop_iso!(
                 f_dst, f_old, cf.rho, cf.u, alpha_t, fine_sim.lattice,
-                tau_f, F_f, use_force, grid_f, h_c, starts, be, use_ka,
+                tau_f, F_f, use_force, grid_f, h_c, starts, cf_mask, be, use_ka,
             )
         else
             _launch_prolongate_pop!(
-                f_dst, f_old, c_new_f, alpha_t, grid_f, h_c, starts, Q, be, use_ka,
+                f_dst, f_old, c_new_f, alpha_t, grid_f, h_c, starts, Q, cf_mask, be, use_ka,
             )
         end
     else
         n1 = size(f_dst, D + 1)
         n2 = size(f_dst, D + 2)
         _launch_prolongate_mag!(
-            f_dst, f_old, c_new_f, alpha_t, grid_f, h_c, starts, n1, n2, be, use_ka,
+            f_dst, f_old, c_new_f, alpha_t, grid_f, h_c, starts, n1, n2, cf_mask, be, use_ka,
         )
     end
 
@@ -747,7 +775,7 @@ function prolongate_ghost_halo!(
             p_dst = active_src(phi_f_buf, p_f)
             p_old = active_dst(phi_f_buf, p_f)
             _launch_prolongate_pop!(
-                p_dst, p_old, c_new_p, alpha_t, grid_f, h_c, starts, size(p_dst, D + 1), be, use_ka,
+                p_dst, p_old, c_new_p, alpha_t, grid_f, h_c, starts, size(p_dst, D + 1), cf_mask, be, use_ka,
             )
         end
     end
@@ -757,7 +785,7 @@ function prolongate_ghost_halo!(
         h_dst = active_src(fine_sim.state.h, p_f)
         h_old = active_dst(fine_sim.state.h, p_f)
         _launch_prolongate_pop!(
-            h_dst, h_old, c_new_h, alpha_t, grid_f, h_c, starts, size(h_dst, D + 1), be, use_ka,
+            h_dst, h_old, c_new_h, alpha_t, grid_f, h_c, starts, size(h_dst, D + 1), cf_mask, be, use_ka,
         )
     end
 
@@ -767,18 +795,18 @@ function prolongate_ghost_halo!(
         g_old = active_dst(fine_sim.state.g, p_f)
         _launch_prolongate_mag!(
             g_dst, g_old, c_new_g, alpha_t, grid_f, h_c, starts,
-            size(g_dst, D + 1), size(g_dst, D + 2), be, use_ka,
+            size(g_dst, D + 1), size(g_dst, D + 2), cf_mask, be, use_ka,
         )
     end
 
     C = size(ff.u, D + 1)
-    _launch_prolongate_scalar!(ff.rho, cf.rho, alpha_t, grid_f, h_c, starts, be, use_ka)
-    _launch_prolongate_vec!(ff.u, cf.u, alpha_t, grid_f, h_c, starts, C, be, use_ka)
-    _launch_prolongate_scalar!(ff.p, cf.p, alpha_t, grid_f, h_c, starts, be, use_ka)
-    _launch_prolongate_scalar!(ff.T, cf.T, alpha_t, grid_f, h_c, starts, be, use_ka)
-    _launch_prolongate_scalar!(ff.E_tot, cf.E_tot, alpha_t, grid_f, h_c, starts, be, use_ka)
-    _launch_prolongate_vec!(ff.B, cf.B, alpha_t, grid_f, h_c, starts, C, be, use_ka)
-    _launch_prolongate_scalar!(ff.psi, cf.psi, alpha_t, grid_f, h_c, starts, be, use_ka)
+    _launch_prolongate_scalar!(ff.rho, cf.rho, alpha_t, grid_f, h_c, starts, cf_mask, be, use_ka)
+    _launch_prolongate_vec!(ff.u, cf.u, alpha_t, grid_f, h_c, starts, C, cf_mask, be, use_ka)
+    _launch_prolongate_scalar!(ff.p, cf.p, alpha_t, grid_f, h_c, starts, cf_mask, be, use_ka)
+    _launch_prolongate_scalar!(ff.T, cf.T, alpha_t, grid_f, h_c, starts, cf_mask, be, use_ka)
+    _launch_prolongate_scalar!(ff.E_tot, cf.E_tot, alpha_t, grid_f, h_c, starts, cf_mask, be, use_ka)
+    _launch_prolongate_vec!(ff.B, cf.B, alpha_t, grid_f, h_c, starts, C, cf_mask, be, use_ka)
+    _launch_prolongate_scalar!(ff.psi, cf.psi, alpha_t, grid_f, h_c, starts, cf_mask, be, use_ka)
     return nothing
 end
 
@@ -1099,6 +1127,12 @@ function restrict_to_coarse!(
     f_f = active_src(fine_sim.state.f, p_f)
     if coarse_sim.state.f isa PopulationBuffer
         if !is_comp && !has_mhd
+            if coarse_sim.dist !== nothing
+                exchange_halos!(
+                    cf.u, coarse_sim.dist.exchange, coarse_sim.dist.partition, coarse_sim.dist.comm, be;
+                    use_ka = use_ka, tag_base = 610,
+                )
+            end
             tau_c = collision_tau(coarse_sim.collision)
             use_force = has_forcing(coarse_sim.forcing)
             F_c = eval_body_force(coarse_sim.forcing, Val(D), FT)

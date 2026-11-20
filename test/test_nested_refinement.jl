@@ -17,13 +17,21 @@ using LBM
         @test_throws ArgumentError Simulation(
             ; dim = 2, N = (16, 16), refinement = NestedRefinementConfig(NestedBox((5:12,))),
         )
-        # Incompatible with MPI (Stage 4b)
-        @test_throws ArgumentError Simulation(
-            ;
-            dim = 2, N = (16, 16),
-            refinement = NestedRefinementConfig(NestedBox((5:12, 5:12))),
-            comm = SimulatedMPIComm(0, 1), procs = (1, 1),
-        )
+        # Co-located MPI nested refinement requires every rank slice along split axes to overlap NestedBox by >= margin
+        err_ov = try
+            run_simulated_ranks(make_simulated_comms(2)) do c
+                Simulation(
+                    ;
+                    dim = 2, N = (16, 16),
+                    refinement = NestedRefinementConfig(NestedBox((3:8, 5:12))),
+                    comm = c, procs = (2, 1),
+                )
+            end
+            nothing
+        catch e
+            e
+        end
+        @test err_ov isa TaskFailedException && err_ov.task.exception isa ArgumentError
         # Incompatible with nonzero Galilean shift U0
         @test_throws ArgumentError Simulation(
             ;
@@ -400,6 +408,149 @@ using LBM
             run_simulation!(s_re; nsteps = 2)
             @test maximum(abs, finest_level(s_re).ionosphere.Phi .- finest_level(s_cpu).ionosphere.Phi) <= 1.0e-14
             @test maximum(abs, finest_level(s_re).state.fields.B[ir_f..., :] .- finest_level(s_cpu).state.fields.B[ir_f..., :]) <= 1.0e-14
+        end
+    end
+
+    @testset "Stage 4b: Co-Located Multi-Rank MPI Across 2:1 Nested Levels" begin
+        function _nested_max_err(s_rank, s_ref)
+            part = s_rank.dist.partition
+            g = s_rank.grid
+            ref_h = s_ref.grid.halo
+            ir = interior_ranges(g)
+            ref_idx = ntuple(d -> (first(part.global_ranges[d]) + ref_h):(last(part.global_ranges[d]) + ref_h), length(g.N))
+            err = max(
+                Float64(maximum(abs, s_rank.state.fields.rho[ir...] .- s_ref.state.fields.rho[ref_idx...])),
+                Float64(maximum(abs, s_rank.state.fields.u[ir..., :] .- s_ref.state.fields.u[ref_idx..., :])),
+                Float64(maximum(abs, s_rank.state.fields.p[ir...] .- s_ref.state.fields.p[ref_idx...])),
+            )
+            if !isempty(s_ref.state.fields.B)
+                err = max(err, Float64(maximum(abs, s_rank.state.fields.B[ir..., :] .- s_ref.state.fields.B[ref_idx..., :])))
+            end
+            if s_ref.ionosphere !== nothing
+                err = max(err, Float64(maximum(abs, s_rank.ionosphere.Phi .- s_ref.ionosphere.Phi)))
+            end
+            if s_ref.fine !== nothing
+                err = max(err, _nested_max_err(s_rank.fine.sim, s_ref.fine.sim))
+            end
+            return err
+        end
+
+        # 2D isothermal 2-level TGV across (2, 1) and (2, 2)
+        function run_2d_nested_tgv(comm, procs)
+            L = 2.0 * pi
+            s = Simulation(
+                CPU();
+                dim = 2, n_comp = 2, N = (24, 24),
+                bounds = ((0.0, L), (0.0, L)),
+                collision = HRRCollision(; tau = 0.8),
+                refinement = NestedRefinementConfig(NestedBox((7:18, 7:18))),
+                comm = comm, procs = procs,
+            )
+            init_fields!(
+                s;
+                rho = x -> 1.0 - 0.0004 * (cos(2 * x[1]) + cos(2 * x[2])) * 0.75,
+                u = x -> (-0.02 * cos(x[1]) * sin(x[2]), 0.02 * sin(x[1]) * cos(x[2])),
+            )
+            run_simulation!(s; nsteps = 8)
+            return s
+        end
+        ref_2d = run_2d_nested_tgv(nothing, nothing)
+        for procs in ((2, 1), (2, 2))
+            sims_d = run_simulated_ranks(c -> run_2d_nested_tgv(c, procs), make_simulated_comms(prod(procs)))
+            for sr in sims_d
+                @test _nested_max_err(sr, ref_2d) <= 1.0e-13
+            end
+        end
+
+        # 3-level (4:1) 2D isothermal nested hierarchy across (2, 1)
+        function run_3lvl_nested(comm, procs)
+            L = 2.0 * pi
+            s = Simulation(
+                CPU();
+                dim = 2, n_comp = 2, N = (24, 24),
+                bounds = ((0.0, L), (0.0, L)),
+                collision = HRRCollision(; tau = 0.8),
+                refinement = NestedRefinementConfig(
+                    [
+                        NestedBox((7:18, 7:18)),
+                        NestedBox((7:18, 7:18)),
+                    ]
+                ),
+                comm = comm, procs = procs,
+            )
+            init_fields!(
+                s;
+                rho = 1.0,
+                u = x -> (-0.015 * cos(x[1]) * sin(x[2]), 0.015 * sin(x[1]) * cos(x[2])),
+            )
+            run_simulation!(s; nsteps = 4)
+            return s
+        end
+        ref_3l = run_3lvl_nested(nothing, nothing)
+        sims_3l = run_simulated_ranks(c -> run_3lvl_nested(c, (2, 1)), make_simulated_comms(2))
+        for sr in sims_3l
+            @test num_levels(sr) == 3
+            @test _nested_max_err(sr, ref_3l) <= 1.0e-13
+        end
+
+        # 3D3C nested :vectorial + DipoleField + SphereObstacle + IonosphereModel straddling rank seams
+        function run_3d_nested_mi(comm, procs)
+            r_sph = 0.25
+            r_cav = 0.55
+            p_inf = 0.004
+            dip = DipoleField((0.0, 0.0, -0.35 * r_sph^3), (0.0, 0.0, 0.0); r_min = 0.08)
+            obs = SphereObstacle(
+                (0.0, 0.0, 0.0), r_sph;
+                hydro_bc = :magnetosphere_inner, rho_wall = 1.0, p_wall = 0.008, magnetic_bc = :conducting,
+            )
+            iono = IonosphereModel(
+                ; r_iono = 0.125, r_sample = 0.42, n_theta = 16, n_phi = 32,
+                sigma_P = 5.0, sigma_H = (th, ph) -> 2.0 * cos(th),
+                couple_every = 2, u_max = 0.08, dirichlet_equator = true, tol = 1.0e-11,
+            )
+            bcs = DomainBoundaries(
+                3;
+                faces = (
+                    SupersonicInflowBoundary(1.0, (0.15, 0.0, 0.0), p_inf; dim = 3, B_in = (0.0, 0.0, -0.02)),
+                    ExtrapolationOutflowBoundary(),
+                    ExtrapolationOutflowBoundary(),
+                    ExtrapolationOutflowBoundary(),
+                    ExtrapolationOutflowBoundary(),
+                    ExtrapolationOutflowBoundary(),
+                ),
+            )
+            sim = Simulation(
+                CPU();
+                dim = 3, n_comp = 3, N = (16, 12, 12),
+                bounds = ((-2.0, 2.0), (-1.5, 1.5), (-1.5, 1.5)),
+                bcs = bcs, mhd = true, tau_g = 0.55, mu_visc = 0.002,
+                compressible = true, compressible_scheme = :vectorial,
+                boris_cA = 0.25, tau_v = 0.53, gamma = 5.0 / 3.0,
+                glm = true, shock_sensor = true,
+                field_splitting = dip, obstacles = obs, ionosphere = iono,
+                refinement = NestedRefinementConfig(NestedBox((5:12, 4:9, 4:9))),
+                comm = comm, procs = procs,
+            )
+            init_fields!(
+                sim;
+                rho = 1.0,
+                u = x -> begin
+                    r = hypot(x[1], x[2], x[3])
+                    fac = clamp((r - r_sph) / (r_cav - r_sph), 0.0, 1.0)^2
+                    return (0.15 * fac, 0.0, 0.0)
+                end,
+                p = p_inf,
+                B = (0.0, 0.0, -0.02),
+            )
+            run_simulation!(sim; nsteps = 4)
+            return sim
+        end
+        ref_mi = run_3d_nested_mi(nothing, nothing)
+        for procs in ((2, 1, 1), (2, 2, 1))
+            sims_mi = run_simulated_ranks(c -> run_3d_nested_mi(c, procs), make_simulated_comms(prod(procs)))
+            for sr in sims_mi
+                @test _nested_max_err(sr, ref_mi) <= 1.0e-12
+            end
         end
     end
 end

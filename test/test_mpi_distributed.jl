@@ -63,6 +63,12 @@ function _compare_local_vs_serial(sim_rank::Simulation{D, C, FT, HasMHD}, sim_re
             max_err = max(max_err, Float64(maximum(abs, _local_interior_slice(sim_rank.state.fields.psi, g) .- Array(sim_ref.state.fields.psi)[ref_idx...])))
         end
     end
+    if sim_ref.ionosphere !== nothing
+        max_err = max(max_err, Float64(maximum(abs, sim_rank.ionosphere.Phi .- sim_ref.ionosphere.Phi)))
+    end
+    if sim_ref.fine !== nothing
+        max_err = max(max_err, _compare_local_vs_serial(sim_rank.fine.sim, sim_ref.fine.sim, sim_rank.fine.sim.dist.partition))
+    end
     return max_err
 end
 
@@ -71,7 +77,7 @@ function _compare_ranks_vs_serial(sims::Vector, sim_ref::Simulation; tol::Float6
         part = sim_r.dist.partition
         @test _compare_local_vs_serial(sim_r, sim_ref, part) <= tol
     end
-    has_obs = sim_ref.obstacles !== nothing
+    has_obs = finest_level(sim_ref).obstacles !== nothing
     has_torque = has_obs && ndims(sim_ref.state.fields.rho) >= 2
     comms = SimulatedMPIComm[s.dist.comm for s in sims if s.dist.comm isa SimulatedMPIComm]
     d0 = if length(comms) == length(sims) && length(sims) > 1
@@ -584,6 +590,77 @@ function _run_case_3d_stage3b_ionosphere_mi(be, comm, procs, nsteps::Int)
     return s
 end
 
+function _run_case_2d_stage4b_nested_tgv(be, comm, procs, nsteps::Int)
+    L = 2.0 * pi
+    s = Simulation(
+        be;
+        dim = 2, n_comp = 2, N = (24, 24),
+        bounds = ((0.0, L), (0.0, L)),
+        collision = HRRCollision(; tau = 0.8),
+        refinement = NestedRefinementConfig(NestedBox((7:18, 7:18))),
+        comm = comm, procs = procs,
+    )
+    init_fields!(
+        s;
+        rho = x -> 1.0 - 0.0004 * (cos(2 * x[1]) + cos(2 * x[2])) * 0.75,
+        u = x -> (-0.02 * cos(x[1]) * sin(x[2]), 0.02 * sin(x[1]) * cos(x[2])),
+    )
+    run_simulation!(s; nsteps = nsteps)
+    return s
+end
+
+function _run_case_3d_stage4b_nested_mi(be, comm, procs, nsteps::Int)
+    r_sph = 0.25
+    r_cav = 0.55
+    p_inf = 0.004
+    dip = DipoleField((0.0, 0.0, -0.35 * r_sph^3), (0.0, 0.0, 0.0); r_min = 0.08)
+    obs = SphereObstacle(
+        (0.0, 0.0, 0.0), r_sph;
+        hydro_bc = :magnetosphere_inner, rho_wall = 1.0, p_wall = 0.008, magnetic_bc = :conducting,
+    )
+    iono = IonosphereModel(
+        ; r_iono = 0.125, r_sample = 0.42, n_theta = 16, n_phi = 32,
+        sigma_P = 5.0, sigma_H = (th, ph) -> 2.0 * cos(th),
+        couple_every = 2, u_max = 0.08, dirichlet_equator = true, tol = 1.0e-11,
+    )
+    bcs = DomainBoundaries(
+        3;
+        faces = (
+            SupersonicInflowBoundary(1.0, (0.15, 0.0, 0.0), p_inf; dim = 3, B_in = (0.0, 0.0, -0.02)),
+            ExtrapolationOutflowBoundary(),
+            ExtrapolationOutflowBoundary(),
+            ExtrapolationOutflowBoundary(),
+            ExtrapolationOutflowBoundary(),
+            ExtrapolationOutflowBoundary(),
+        ),
+    )
+    s = Simulation(
+        be;
+        dim = 3, n_comp = 3, N = (16, 12, 12),
+        bounds = ((-2.0, 2.0), (-1.5, 1.5), (-1.5, 1.5)),
+        bcs = bcs, mhd = true, tau_g = 0.55, mu_visc = 0.002,
+        compressible = true, compressible_scheme = :vectorial,
+        boris_cA = 0.25, tau_v = 0.53, gamma = 5.0 / 3.0,
+        glm = true, shock_sensor = true,
+        field_splitting = dip, obstacles = obs, ionosphere = iono,
+        refinement = NestedRefinementConfig(NestedBox((5:12, 4:9, 4:9))),
+        comm = comm, procs = procs,
+    )
+    init_fields!(
+        s;
+        rho = 1.0,
+        u = x -> begin
+            r = hypot(x[1], x[2], x[3])
+            fac = clamp((r - r_sph) / (r_cav - r_sph), 0.0, 1.0)^2
+            return (0.15 * fac, 0.0, 0.0)
+        end,
+        p = p_inf,
+        B = (0.0, 0.0, -0.02),
+    )
+    run_simulation!(s; nsteps = nsteps)
+    return s
+end
+
 if !MPI_TEST_HAS_MPI || MPI_TEST_NRANKS == 1
     @testset "Distributed Domain & Plimpton Sweep" begin
         @testset "Process Topology & CartesianPartition" begin
@@ -768,6 +845,21 @@ if !MPI_TEST_HAS_MPI || MPI_TEST_NRANKS == 1
                 sims_mi = run_simulated_ranks(c -> _run_case_3d_stage3b_ionosphere_mi(be, c, procs, 6), make_simulated_comms(nr))
                 _compare_ranks_vs_serial(sims_mi, ref_mi; tol = 1.0e-12)
             end
+
+            # Stage 4b: Co-Located Multi-Rank MPI Across 2:1 Nested Levels
+            ref_ntgv = _run_case_2d_stage4b_nested_tgv(be, nothing, nothing, 6)
+            for procs in ((1, 1), (2, 1), (2, 2))
+                nr = prod(procs)
+                sims_ntgv = run_simulated_ranks(c -> _run_case_2d_stage4b_nested_tgv(be, c, procs, 6), make_simulated_comms(nr))
+                _compare_ranks_vs_serial(sims_ntgv, ref_ntgv; tol = 1.0e-13)
+            end
+
+            ref_nmi = _run_case_3d_stage4b_nested_mi(be, nothing, nothing, 4)
+            for procs in ((1, 1, 1), (2, 1, 1), (2, 2, 1))
+                nr = prod(procs)
+                sims_nmi = run_simulated_ranks(c -> _run_case_3d_stage4b_nested_mi(be, c, procs, 4), make_simulated_comms(nr))
+                _compare_ranks_vs_serial(sims_nmi, ref_nmi; tol = 1.0e-12)
+            end
         end
 
         if MPI_TEST_HAS_MPI
@@ -817,6 +909,8 @@ else
             ("2D2C Stage 1 Driven Inflow + Reservoir Shell", 2, compute_process_dims(nr, 2, (24, 18)), p -> _run_case_2d_stage1_driven_reservoir(be, p === nothing ? nothing : comm, p, 8)),
             ("2D3C Stage 3a Hall MHD", 2, compute_process_dims(nr, 2, (16, 16)), p -> _run_case_2d_stage3a_hall_mhd(be, p === nothing ? nothing : comm, p, 8)),
             ("3D3C Stage 3b Ionosphere M-I Coupling", 3, compute_process_dims(nr, 3, (16, 12, 12)), p -> _run_case_3d_stage3b_ionosphere_mi(be, p === nothing ? nothing : comm, p, 6)),
+            ("2D2C Stage 4b Nested TGV", 2, compute_process_dims(nr, 2, (24, 24)), p -> _run_case_2d_stage4b_nested_tgv(be, p === nothing ? nothing : comm, p, 6)),
+            ("3D3C Stage 4b Nested Ionosphere M-I Coupling", 3, nr == 4 ? (2, 2, 1) : compute_process_dims(nr, 3, (16, 12, 12)), p -> _run_case_3d_stage4b_nested_mi(be, p === nothing ? nothing : comm, p, 4)),
         )
 
         for (label, _dim, procs_dist, runner) in cases
@@ -825,14 +919,14 @@ else
                 s_mpi = runner(procs_dist === nothing ? :dist : procs_dist)
                 loc_err = _compare_local_vs_serial(s_mpi, s_ref, s_mpi.dist.partition)
                 glob_err = global_reduce(loc_err, max, comm)
-                tol_case = s_ref.ionosphere === nothing ? 1.0e-14 : 1.0e-12
+                tol_case = finest_level(s_ref).ionosphere !== nothing ? 1.0e-12 : (s_ref.fine !== nothing ? 1.0e-13 : 1.0e-14)
                 @test glob_err <= tol_case
                 m_ref = compute_total_mass(s_ref)
                 e_ref = compute_total_energy(s_ref)
                 @test abs(compute_total_mass(s_mpi) - m_ref) <= 1.0e-14 * max(1.0, abs(m_ref))
                 @test abs(compute_total_energy(s_mpi) - e_ref) <= 1.0e-14 * max(1.0, abs(e_ref))
                 @test abs(compute_divergence_B(s_mpi).linf - compute_divergence_B(s_ref).linf) <= 1.0e-14
-                if s_ref.obstacles !== nothing
+                if finest_level(s_ref).obstacles !== nothing
                     f_ref = compute_obstacle_force(s_ref)
                     t_ref = compute_obstacle_torque(s_ref)
                     @test maximum(abs, compute_obstacle_force(s_mpi) .- f_ref) <= 1.0e-14 * max(1.0, maximum(abs, f_ref))
