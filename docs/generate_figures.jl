@@ -1318,6 +1318,223 @@ function generate_hall_reconnection()
     return nothing
 end
 
+function generate_magnetosphere_mi_coupling_3d()
+    r_sph = 0.25
+    r_cav = 0.65
+    rho_inf = 1.0
+    u_inf = 0.15
+    p_inf = 0.0009
+    p_wall = 0.015
+    Bz_imf = -0.018
+    B_surf = 1.0
+
+    dip = DipoleField((0.0, 0.0, -B_surf * r_sph^3), (0.0, 0.0, 0.0); r_min = 0.08)
+    obs = SphereObstacle(
+        (0.0, 0.0, 0.0), r_sph;
+        hydro_bc = :magnetosphere_inner,
+        rho_wall = 1.0,
+        p_wall = p_wall,
+        magnetic_bc = :conducting,
+    )
+    iono = IonosphereModel(
+        ;
+        r_iono = 0.125,
+        r_sample = 0.4,
+        n_theta = 32,
+        n_phi = 64,
+        sigma_P = 5.0,
+        sigma_H = (th, ph) -> 2.0 * cos(th),
+        couple_every = 2,
+        u_max = 0.08,
+        dirichlet_equator = true,
+        tol = 1.0e-11,
+    )
+    bcs = DomainBoundaries(
+        3;
+        faces = (
+            SupersonicInflowBoundary(rho_inf, (u_inf, 0.0, 0.0), p_inf; dim = 3, B_in = (0.0, 0.0, Bz_imf)),
+            ExtrapolationOutflowBoundary(),
+            ExtrapolationOutflowBoundary(),
+            ExtrapolationOutflowBoundary(),
+            ExtrapolationOutflowBoundary(),
+            ExtrapolationOutflowBoundary(),
+        ),
+    )
+
+    N = (64, 48, 48)
+    sim = Simulation(
+        CPU();
+        dim = 3,
+        n_comp = 3,
+        N = N,
+        bounds = ((-1.6, 2.4), (-1.5, 1.5), (-1.5, 1.5)),
+        bcs = bcs,
+        mhd = true,
+        tau_g = 0.54,
+        mu_visc = 0.002,
+        compressible = true,
+        compressible_scheme = :vectorial,
+        boris_cA = 0.22,
+        tau_v = 0.535,
+        gamma = 5.0 / 3.0,
+        glm = true,
+        shock_sensor = true,
+        field_splitting = dip,
+        obstacles = obs,
+        ionosphere = iono,
+    )
+
+    init_fields!(
+        sim;
+        rho = rho_inf,
+        u = x -> begin
+            r = hypot(x[1], x[2], x[3])
+            fac = clamp((r - r_sph) / (r_cav - r_sph), 0.0, 1.0)^2
+            return (u_inf * fac, 0.0, 0.0)
+        end,
+        p = x -> begin
+            r = hypot(x[1], x[2], x[3])
+            fac = clamp((r - r_sph) / (r_cav - r_sph), 0.0, 1.0)^2
+            return p_wall * (1.0 - fac) + p_inf * fac
+        end,
+        B = (0.0, 0.0, Bz_imf),
+    )
+
+    nsteps = 180
+    ts = Int[]
+    cpcp_n = Float64[]
+    cpcp_s = Float64[]
+    for k in 1:nsteps
+        step!(sim)
+        if k % 4 == 0
+            cval = compute_cross_polar_cap_potential(sim)
+            push!(ts, k)
+            push!(cpcp_n, Float64(cval.north))
+            push!(cpcp_s, Float64(cval.south))
+        end
+    end
+
+    ir = interior_ranges(sim.grid)
+    Nx, Ny, Nz = N
+    iy_mid = Ny ÷ 2
+    xs = [cell_coord(sim.grid, 1, ix) for ix in 1:Nx]
+    zs = [cell_coord(sim.grid, 3, iz) for iz in 1:Nz]
+    dx = sim.grid.dx
+
+    rho_xz = Matrix{Float64}(undef, Nx, Nz)
+    Bx_xz = Matrix{Float64}(undef, Nx, Nz)
+    Bz_xz = Matrix{Float64}(undef, Nx, Nz)
+    for iz in 1:Nz, ix in 1:Nx
+        r = hypot(xs[ix], zs[iz])
+        if r < r_sph
+            rho_xz[ix, iz] = NaN
+            Bx_xz[ix, iz] = 0.0
+            Bz_xz[ix, iz] = 0.0
+        else
+            rho_xz[ix, iz] = sim.state.fields.rho[ir[1][ix], ir[2][iy_mid], ir[3][iz]]
+            Bx_xz[ix, iz] = sim.state.fields.B[ir[1][ix], ir[2][iy_mid], ir[3][iz], 1] +
+                sim.state.fields.B0[ir[1][ix], ir[2][iy_mid], ir[3][iz], 1]
+            Bz_xz[ix, iz] = sim.state.fields.B[ir[1][ix], ir[2][iy_mid], ir[3][iz], 3] +
+                sim.state.fields.B0[ir[1][ix], ir[2][iy_mid], ir[3][iz], 3]
+        end
+    end
+
+    # In-plane magnetic flux function Ay in meridional y=0 plane (dAy/dz = Bx, dAy/dx = -Bz)
+    Ay_xz = zeros(Float64, Nx, Nz)
+    for ix in 2:Nx
+        Ay_xz[ix, 1] = Ay_xz[ix - 1, 1] - 0.5 * (Bz_xz[ix, 1] + Bz_xz[ix - 1, 1]) * dx
+    end
+    for iz in 2:Nz, ix in 1:Nx
+        Ay_xz[ix, iz] = Ay_xz[ix, iz - 1] + 0.5 * (Bx_xz[ix, iz] + Bx_xz[ix, iz - 1]) * dx
+    end
+    for iz in 1:Nz, ix in 1:Nx
+        if hypot(xs[ix], zs[iz]) < r_sph * 1.05
+            Ay_xz[ix, iz] = NaN
+        end
+    end
+
+    # Northern polar cap dial projection (colatitude theta <= 48 deg)
+    # Noon (sunward -x, phi=pi) at top (+Y), Dawn (-y, phi=-pi/2) on right (+X), Dusk (+y, phi=+pi/2) on left (-X)
+    c = sim.ionosphere
+    rmax_deg = 48.0
+    n_dial = 160
+    xd = range(-rmax_deg, rmax_deg; length = n_dial)
+    yd = range(-rmax_deg, rmax_deg; length = n_dial)
+    phi_dial = fill(NaN, n_dial, n_dial)
+    for j in 1:n_dial, i in 1:n_dial
+        r_deg = hypot(xd[i], yd[j])
+        if r_deg <= rmax_deg
+            th = deg2rad(r_deg)
+            ph = atan(-xd[i], -yd[j])
+            phi_dial[i, j] = LBM.Ionosphere._bilinear_iono(c.Phi, th, ph, c.dtheta, c.dphi, c.n_theta, c.n_phi)
+        end
+    end
+    phi_lim = max(maximum(abs, Iterators.filter(isfinite, phi_dial)), 1.0e-6)
+
+    fig = Figure(; size = (1560, 380), fontsize = 13)
+
+    # Panel 1: Meridional density + magnetic field lines
+    ax1 = Axis(
+        fig[1, 1];
+        title = L"3D Meridional Slice ($y=0$, $M_\infty \approx 3.9$, $B_{z,\text{IMF}} < 0$)",
+        titlesize = 14,
+        xlabel = L"x",
+        ylabel = L"z",
+        aspect = DataAspect(),
+    )
+    hm1 = heatmap!(ax1, xs, zs, rho_xz; colormap = :inferno, colorrange = (0.6, max(2.2, maximum(Iterators.filter(isfinite, rho_xz)))))
+    contour!(ax1, xs, zs, Ay_xz; levels = 18, color = (:white, 0.55), linewidth = 0.9)
+    ang = range(0, 2pi; length = 120)
+    poly!(ax1, Point2f.(r_sph .* cos.(ang), r_sph .* sin.(ang)); color = :gray15, strokecolor = :white, strokewidth = 1.4)
+    lines!(ax1, 0.4 .* cos.(ang), 0.4 .* sin.(ang); color = (:cyan, 0.8), linestyle = :dash, linewidth = 1.1)
+    Colorbar(fig[1, 2], hm1; label = L"\rho / \rho_\infty", width = 14)
+
+    # Panel 2: Northern Polar Cap Ionospheric Potential Phi
+    ax2 = Axis(
+        fig[1, 3];
+        title = L"Northern Ionosphere Potential $\Phi(\theta, \phi)$",
+        titlesize = 14,
+        aspect = DataAspect(),
+        limits = ((-70, 70), (-60, 60)),
+    )
+    hidedecorations!(ax2)
+    hidespines!(ax2)
+    hm2 = heatmap!(ax2, xd, yd, phi_dial .* 1.0e3; colormap = :RdBu, colorrange = (-phi_lim * 1.0e3, phi_lim * 1.0e3))
+    contour!(ax2, xd, yd, phi_dial .* 1.0e3; levels = 10, color = (:black, 0.55), linewidth = 0.9)
+    for rdeg in (15.0, 30.0, 45.0)
+        lines!(ax2, rdeg .* cos.(ang), rdeg .* sin.(ang); color = (:gray30, 0.65), linestyle = :dot, linewidth = 0.9)
+    end
+    lines!(ax2, rmax_deg .* cos.(ang), rmax_deg .* sin.(ang); color = :black, linewidth = 1.2)
+    text!(ax2, 0.0, 50.5; text = "Noon (12 MLT)", align = (:center, :bottom), fontsize = 11)
+    text!(ax2, 0.0, -50.5; text = "Midnight (00)", align = (:center, :top), fontsize = 11)
+    text!(ax2, 50.5, 0.0; text = "Dawn\n(06)", align = (:left, :center), fontsize = 10)
+    text!(ax2, -50.5, 0.0; text = "Dusk\n(18)", align = (:right, :center), fontsize = 10)
+    Colorbar(fig[1, 4], hm2; label = L"\Phi\ (\times 10^{-3})", width = 14)
+
+    # Panel 3: Cross-Polar-Cap Potential history
+    ax3 = Axis(
+        fig[1, 5];
+        title = "Cross-Polar-Cap Potential (CPCP)",
+        titlesize = 14,
+        xlabel = "Lattice Time Steps",
+        ylabel = L"\Delta\Phi_{\text{CPCP}}\ (\times 10^{-3})",
+    )
+    lines!(ax3, ts, cpcp_n .* 1.0e3; color = :crimson, linewidth = 2.4, label = "Northern Polar Cap")
+    lines!(ax3, ts, cpcp_s .* 1.0e3; color = :royalblue, linestyle = :dash, linewidth = 2.2, label = "Southern Polar Cap")
+    axislegend(ax3; position = :rb, labelsize = 12, backgroundcolor = (:white, 0.88))
+
+    colsize!(fig.layout, 1, Aspect(1, 4.0 / 3.0))
+    colsize!(fig.layout, 3, Aspect(1, 70.0 / 60.0))
+    colgap!(fig.layout, 1, 8)
+    colgap!(fig.layout, 2, 18)
+    colgap!(fig.layout, 3, 8)
+    colgap!(fig.layout, 4, 22)
+
+    _save_fig(fig, "fig_magnetosphere_mi_coupling_3d")
+    GC.gc()
+    return nothing
+end
+
 function main()
     println("Generating documentation figures into ", relpath(FIGURES_DIR, REPO_ROOT), " ...")
     figures = Dict{String, Any}()
@@ -1407,8 +1624,16 @@ function main()
         "generate_hall_reconnection()",
     )
 
+    generate_magnetosphere_mi_coupling_3d()
+    record_figure!(
+        figures,
+        "fig_magnetosphere_mi_coupling_3d",
+        ["docs/generate_figures.jl", "examples/magnetosphere_mi_coupling_3d.jl"],
+        "generate_magnetosphere_mi_coupling_3d()",
+    )
+
     write_manifest!(figures; generated_by = "docs/generate_figures.jl")
-    println("Done generating all 10 documentation figures.")
+    println("Done generating all 11 documentation figures.")
     return nothing
 end
 

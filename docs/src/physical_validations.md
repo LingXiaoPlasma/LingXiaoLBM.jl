@@ -104,3 +104,10 @@ rec = compute_reconnection_rate(sim; x_point = (0.0, 0.0))
 - **Verification:** Spontaneously generates the textbook 4-quadrant antisymmetric out-of-plane Hall magnetic field $B_z(x, y)$ around the X-point separatrix ($\max |B_z| / B_0 \approx 4.2\%$ vs $0.0$ in resistive MHD) and accelerates reconnected magnetic flux growth $\Delta\Phi(t)$ with `floor_hits == 0` (`test/test_hall_mhd.jl`, `examples/hall_reconnection_2d.jl`).
 
 ![2D3C Hall-GEM Magnetic Reconnection and Quadrupolar Hall Field](assets/figures/fig_hall_reconnection_2d.png)
+
+## 13. 3D3C Supersonic Magnetosphere–Ionosphere Coupling Showcase
+
+- **Setup:** `3D3C` supersonic southward-IMF solar wind ($M_\infty \approx 3.9$, $M_A = 8.3$, `64 × 48 × 48`, `compressible_scheme = :vectorial`, `boris_cA = 0.22`, `tau_v = 0.535`, `tau_g = 0.54`, `glm = true`, `shock_sensor = true`) past a `z`-aligned Earth-like `DipoleField` ($m_z < 0$, $B_{\text{surf}} = 1.0$) surrounding an absorbing `:magnetosphere_inner` `SphereObstacle` (`r = 0.25`, `p_wall = 0.015`) coupled two-way to a `32 × 64` 2D spherical [`IonosphereModel`](@ref) ($\Sigma_P = 5.0$, $\Sigma_H(\theta) = 2.0\cos\theta$, sampling $J_\parallel$ on `r_sample = 0.40` cleanly inside the magnetosphere and mapping $\mathbf{E} \times \mathbf{B}_0 / |\mathbf{B}_0|^2$ convection back onto the inner shell every 2 steps).
+- **Verification:** Forms a crisp 3D detached bow shock and compressed dipole magnetosphere with `floor_hits == 0`, drives a two-cell dawn–dusk polar-cap electrostatic potential $\Phi(\theta, \phi)$ rotated by the non-uniform Hall conductance, and maintains symmetric northern/southern cross-polar-cap potential evolution (`test/test_ionosphere_mi.jl`, `examples/magnetosphere_mi_coupling_3d.jl`).
+
+![3D3C Supersonic Magnetosphere-Ionosphere Coupling Showcase](assets/figures/fig_magnetosphere_mi_coupling_3d.png)
