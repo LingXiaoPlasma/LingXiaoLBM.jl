@@ -99,6 +99,10 @@ using LBM
         include("test_hall_mhd.jl")
     end
 
+    @testset "Stage 3b: 2D Spherical Ionospheric Potential Solver & M-I Coupling" begin
+        include("test_ionosphere_mi.jl")
+    end
+
     @testset "GPU Extension & Precision Parity" begin
         include("test_gpu_backend.jl")
     end

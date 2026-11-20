@@ -381,6 +381,27 @@ function main()
     init_fields!(sim_hall_v; rho = 1.0, u = (0.02, 0.01, 0.0), p = 0.2, B = (0.01, 0.02, 0.01))
     JET.@test_opt target_modules = (LBM,) _run_step(sim_hall_v)
 
+    sim_mi3 = Simulation(
+        CPU();
+        dim = 3, n_comp = 3, N = (12, 12, 12),
+        bounds = ((-1.0, 1.0), (-1.0, 1.0), (-1.0, 1.0)),
+        mhd = true, tau_g = 0.56, mu_visc = 0.004, tau_v = 0.56,
+        compressible = true, compressible_scheme = :vectorial,
+        boris_cA = 0.35, gamma = 5 / 3, glm = true, shock_sensor = true,
+        field_splitting = DipoleField((0.0, 0.0, -0.35 * 0.25^3), (0.0, 0.0, 0.0); r_min = 0.08),
+        obstacles = SphereObstacle(
+            (0.0, 0.0, 0.0), 0.25;
+            hydro_bc = :magnetosphere_inner, rho_wall = 1.0, p_wall = 0.004,
+            magnetic_bc = :conducting,
+        ),
+        ionosphere = IonosphereModel(
+            ; r_iono = 0.125, r_sample = 0.45, n_theta = 12, n_phi = 24,
+            sigma_P = 5.0, sigma_H = 1.0, couple_every = 1,
+        ),
+    )
+    init_fields!(sim_mi3; rho = 1.0, u = (0.15, 0.0, 0.0), p = 0.004, B = (0.0, 0.0, -0.02))
+    JET.@test_opt target_modules = (LBM,) _run_step(sim_mi3)
+
     sim_dist = Simulation(
         CPU();
         dim = 2,

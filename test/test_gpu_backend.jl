@@ -737,6 +737,70 @@ function _run_cuda_device_tests(cuda_mod)
             end
         end
 
+        # 12. 3D3C Stage 3b: Ionosphere M-I Potential Solver + :magnetosphere_inner SphereObstacle
+        let
+            build12(be) = begin
+                r_sph = FT(0.25)
+                r_cav = FT(0.55)
+                p_inf = FT(0.004)
+                dip = DipoleField((FT(0), FT(0), -FT(0.35) * r_sph^3), (FT(0), FT(0), FT(0)); r_min = FT(0.08), FT = FT)
+                obs = SphereObstacle(
+                    (FT(0), FT(0), FT(0)), r_sph;
+                    hydro_bc = :magnetosphere_inner, rho_wall = FT(1.0), p_wall = p_inf,
+                    magnetic_bc = :conducting, FT = FT,
+                )
+                iono = IonosphereModel(;
+                    r_iono = 0.125, n_theta = 16, n_phi = 32,
+                    sigma_P = 5.0, sigma_H = 1.5, couple_every = 2, u_max = 0.08,
+                    tol = FT === Float32 ? 1.0e-5 : 1.0e-10,
+                )
+                bcs = DomainBoundaries(
+                    3;
+                    faces = (
+                        SupersonicInflowBoundary(
+                            FT(1), (FT(0.16), FT(0), FT(0)), p_inf;
+                            B_in = (FT(0), FT(0), -FT(0.025)), dim = 3, n_comp = 3, FT = FT,
+                        ),
+                        ExtrapolationOutflowBoundary(; FT = FT),
+                        ExtrapolationOutflowBoundary(; FT = FT),
+                        ExtrapolationOutflowBoundary(; FT = FT),
+                        ExtrapolationOutflowBoundary(; FT = FT),
+                        ExtrapolationOutflowBoundary(; FT = FT),
+                    ),
+                )
+                s = Simulation(
+                    be;
+                    dim = 3, n_comp = 3, N = (16, 12, 12),
+                    bounds = ((FT(-1), FT(1)), (FT(-0.75), FT(0.75)), (FT(-0.75), FT(0.75))),
+                    bcs = bcs, mhd = true, tau_g = FT(0.55), mu_visc = FT(0.002),
+                    compressible = true, compressible_scheme = :vectorial,
+                    boris_cA = FT(0.25), tau_v = FT(0.53), gamma = FT(5 / 3),
+                    glm = true, shock_sensor = true,
+                    field_splitting = dip, obstacles = obs, ionosphere = iono,
+                    use_ka_on_cpu = true, FT = FT,
+                )
+                init_fields!(
+                    s;
+                    rho = FT(1),
+                    u = x -> begin
+                        r = hypot(x[1], x[2], x[3])
+                        fac = clamp((r - r_sph) / (r_cav - r_sph), FT(0), FT(1))^2
+                        return (FT(0.16) * fac, FT(0), FT(0))
+                    end,
+                    p = p_inf,
+                    B = (FT(0), FT(0), -FT(0.025)),
+                )
+                s
+            end
+            sc = build12(cpu)
+            sg = build12(gpu)
+            run_simulation!(sc; nsteps = 6)
+            run_simulation!(sg; nsteps = 6)
+            LBM.device_synchronize(gpu)
+            _compare_sim_parity(sc, sg, tol)
+            @test maximum(abs, sc.ionosphere.Phi .- sg.ionosphere.Phi) <= tol
+        end
+
         GC.gc(true)
         cuda_mod.reclaim()
     end

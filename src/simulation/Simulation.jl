@@ -61,7 +61,14 @@ using ..Equilibrium:
     hermite3_compressible_equilibrium_term,
     vectorial_state_and_flux
 using ..FieldSplitting:
-    AbstractBackgroundField, NoBackgroundField, evaluate_B0, has_field_splitting, populate_B0!
+    AbstractBackgroundField, DipoleField, NoBackgroundField, evaluate_B0, has_field_splitting, populate_B0!
+using ..Ionosphere:
+    Ionosphere,
+    IonosphereModel,
+    build_ionosphere_coupler,
+    compute_cross_polar_cap_potential,
+    update_ionosphere!
+using ..Obstacles: SphereObstacle
 using ..Forcing:
     AbstractForcing, AbstractForcingScheme, GuoForcing, NoForcing
 using ..Grids: UniformGrid, interior_ranges
@@ -162,6 +169,7 @@ mutable struct Simulation{
         Work,
         CompParams,
         Dist,
+        Iono,
     }
     grid::Grid
     lattice::Lat
@@ -183,6 +191,7 @@ mutable struct Simulation{
     backend::Backend
     work::Work
     dist::Dist
+    ionosphere::Iono
     use_ka_on_cpu::Bool
     parity::Bool
     t::FT
@@ -267,6 +276,7 @@ function Simulation(
         bcs::Union{Nothing, DomainBoundaries} = nothing,
         obstacles = (),
         obstacle_mode::Symbol = :bouzidi_linear,
+        ionosphere::Union{Nothing, IonosphereModel} = nothing,
         mhd::Bool = false,
         field_splitting::AbstractBackgroundField = NoBackgroundField(),
         tau_g::Union{Nothing, Real} = nothing,
@@ -378,7 +388,7 @@ function Simulation(
     end
 
     halo_req = max(lat.halo, lat_t.halo, lat_m.halo) + (compressible ? maximum(abs, U0_vec) : 0)
-    if is_dist && nr > 1 && _has_obstacles(obstacles)
+    if (is_dist && nr > 1 && _has_obstacles(obstacles)) || ionosphere !== nothing
         halo_req = max(halo_req, 2)
     end
     N_tup = N isa Integer ? ntuple(_ -> Int(N), D) : NTuple{D, Int}(Int.(N))
@@ -519,6 +529,48 @@ function Simulation(
     if obs_bundle !== nothing && any(!=(0), U0_vec)
         throw(ArgumentError("Internal obstacles require U0 == 0; nonzero Galilean shift U0=$U0_vec is incompatible with fixed geometry."))
     end
+    iono_coupler = if ionosphere !== nothing
+        (D == 3 && C == 3 && mhd && compressible && is_vec) || throw(
+            ArgumentError("IonosphereModel requires dim=3, n_comp=3, mhd=true, compressible=true, and compressible_scheme=:vectorial."),
+        )
+        field_splitting isa DipoleField || throw(
+            ArgumentError("IonosphereModel requires field_splitting::DipoleField, got $(typeof(field_splitting))."),
+        )
+        obs_bundle !== nothing || throw(
+            ArgumentError("IonosphereModel requires a SphereObstacle with hydro_bc = :magnetosphere_inner."),
+        )
+        n_res = count(o -> hasproperty(o, :hydro_bc) && o.hydro_bc === :magnetosphere_inner, obs_bundle.obstacles)
+        n_res == 1 || throw(
+            ArgumentError("IonosphereModel requires exactly one :magnetosphere_inner SphereObstacle, got $n_res."),
+        )
+        sph_idx = findfirst(o -> o isa SphereObstacle && o.hydro_bc === :magnetosphere_inner, obs_bundle.obstacles)
+        sph_idx !== nothing || throw(
+            ArgumentError("IonosphereModel requires a SphereObstacle with hydro_bc = :magnetosphere_inner."),
+        )
+        sph_obs = obs_bundle.obstacles[sph_idx]::SphereObstacle
+        dip = field_splitting::DipoleField
+        (iszero(dip.moment[1]) && iszero(dip.moment[2]) && !iszero(dip.moment[3])) || throw(
+            ArgumentError("IonosphereModel requires a z-aligned DipoleField moment (0, 0, m_z) with m_z != 0, got $(dip.moment)."),
+        )
+        (dip.center[1] == sph_obs.center[1] && dip.center[2] == sph_obs.center[2] && dip.center[3] == sph_obs.center[3]) || throw(
+            ArgumentError("IonosphereModel requires DipoleField center $(dip.center) to match SphereObstacle center $(sph_obs.center)."),
+        )
+        (all(iszero, sph_obs.velocity) && all(iszero, sph_obs.omega)) || throw(
+            ArgumentError("IonosphereModel requires a stationary SphereObstacle (velocity == 0 and omega == 0)."),
+        )
+        coupler = build_ionosphere_coupler(
+            ionosphere, obs_bundle, grid, backend;
+            r_inner = sph_obs.radius,
+            center = (sph_obs.center[1], sph_obs.center[2], sph_obs.center[3]),
+            FT = FT,
+        )
+        coupler.r_sample * coupler.r_sample > dip.r_min_sq || throw(
+            ArgumentError("IonosphereModel requires r_sample ($(coupler.r_sample)) > DipoleField.r_min ($(sqrt(dip.r_min_sq)))."),
+        )
+        coupler
+    else
+        nothing
+    end
 
     cparams = if compressible
         gamma_val = FT(gamma)
@@ -657,6 +709,7 @@ function Simulation(
         typeof(work),
         typeof(cparams),
         typeof(dist_ctx),
+        typeof(iono_coupler),
     }(
         grid,
         lat,
@@ -678,6 +731,7 @@ function Simulation(
         backend,
         work,
         dist_ctx,
+        iono_coupler,
         use_ka_on_cpu,
         false,
         zero(FT),
@@ -1187,6 +1241,9 @@ function init_fields!(
         apply_velocity_bcs!(fields.u, grid, sim.bcs, Val(C), sim.backend; use_ka = sim.use_ka_on_cpu)
     end
     if obs !== nothing
+        if sim.ionosphere !== nothing
+            Ionosphere.reset_ionosphere!(sim.ionosphere, obs, sim.backend)
+        end
         apply_obstacle_macro_bcs!(
             fields.rho, fields.u, fields.p, fields.T, fields.E_tot, fields.B, fields.psi,
             obs, Val(C), Val(HasMHD), Val(is_comp), sim.backend; use_ka = sim.use_ka_on_cpu,
@@ -1349,6 +1406,13 @@ function _step_compressible!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
             fields.rho, fields.u, fields.p, fields.T, fields.B, fields.psi,
             grid, sim.bcs, cparams, vc, sim.backend; use_ka = sim.use_ka_on_cpu,
         )
+        if sim.ionosphere !== nothing && (sim.step % sim.ionosphere.couple_every == 0)
+            comm_eff = sim.dist === nothing ? nothing : sim.dist.comm
+            update_ionosphere!(
+                sim.ionosphere, fields.B, sim.field_splitting, obs, grid,
+                cparams.inv_mu0, comm_eff, sim.backend; use_ka = sim.use_ka_on_cpu,
+            )
+        end
         if obs !== nothing
             apply_obstacle_macro_bcs!(
                 fields.rho, fields.u, fields.p, fields.T, fields.E_tot, fields.B, fields.psi,
@@ -1562,6 +1626,13 @@ function _step_vectorial!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, 
             fields.rho, fields.u, fields.p, fields.T, fields.B, fields.psi,
             grid, sim.bcs, cparams, vc, sim.backend; use_ka = sim.use_ka_on_cpu,
         )
+        if sim.ionosphere !== nothing && (sim.step % sim.ionosphere.couple_every == 0)
+            comm_eff = sim.dist === nothing ? nothing : sim.dist.comm
+            update_ionosphere!(
+                sim.ionosphere, fields.B, sim.field_splitting, obs, grid,
+                cparams.inv_mu0, comm_eff, sim.backend; use_ka = sim.use_ka_on_cpu,
+            )
+        end
         if obs !== nothing
             apply_obstacle_macro_bcs!(
                 fields.rho, fields.u, fields.p, fields.T, fields.E_tot, fields.B, fields.psi,
@@ -1959,5 +2030,10 @@ function TimerOutputs.print_timer(io::IO, sim::Simulation; kwargs...)
     return nothing
 end
 TimerOutputs.print_timer(sim::Simulation; kwargs...) = TimerOutputs.print_timer(stdout, sim; kwargs...)
+
+function Ionosphere.compute_cross_polar_cap_potential(sim::Simulation)
+    sim.ionosphere !== nothing || throw(ArgumentError("Simulation has no IonosphereModel attached."))
+    return compute_cross_polar_cap_potential(sim.ionosphere)
+end
 
 end # module SimulationModule

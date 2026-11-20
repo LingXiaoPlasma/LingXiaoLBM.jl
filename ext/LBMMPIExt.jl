@@ -7,6 +7,7 @@ import LBM.DistributedDomain:
     comm_rank,
     comm_size,
     global_reduce,
+    global_reduce!,
     mpi_barrier,
     mpi_exchange_axis_begin!,
     mpi_exchange_axis_end!,
@@ -25,6 +26,11 @@ function global_reduce(value::SVector{C, FT}, op, comm::MPI.Comm) where {C, FT <
     end
     MPI.Allreduce!(buf, op, comm)
     return SVector{C, FT}(ntuple(c -> @inbounds(buf[c]), Val(C)))
+end
+
+function global_reduce!(buf::Array{FT}, op, comm::MPI.Comm) where {FT <: Real}
+    MPI.Allreduce!(buf, op, comm)
+    return buf
 end
 
 function mpi_exchange_axis_begin!(

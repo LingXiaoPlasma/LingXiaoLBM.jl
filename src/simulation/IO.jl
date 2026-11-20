@@ -13,6 +13,7 @@ using ..Distributions:
     PopulationBuffer,
     StateBundle
 using ..Grids: cell_coords, interior_ranges
+using ..Ionosphere: IonosphereCoupler
 using ..SimulationModule: Simulation
 using ..Workspace: StepWorkspace
 
@@ -32,6 +33,46 @@ function _to_backend_array(backend, host_arr::AbstractArray)
     dev = KernelAbstractions.allocate(backend, eltype(host_arr), size(host_arr)...)
     copyto!(dev, host_arr)
     return dev
+end
+
+function _iono_to_host(c::IonosphereCoupler{FT}) where {FT}
+    h_d_Jr = _as_host(c.d_Jr)
+    return IonosphereCoupler{FT, typeof(h_d_Jr)}(
+        c.n_theta, c.n_phi, c.dtheta, c.dphi,
+        c.r_iono, c.r_inner, c.r_sample, c.center,
+        c.couple_every, c.u_max, c.dirichlet_equator, c.tol, c.max_iter, c.sigma_ref,
+        copy(c.sin_th), copy(c.cos_th), copy(c.sin_th_face), copy(c.area_weight), c.total_area,
+        copy(c.active), copy(c.s_tt_th), copy(c.s_tp_th), copy(c.s_tp_ph), copy(c.s_pp_ph),
+        copy(c.inv_diag),
+        copy(c.h_Jr), copy(h_d_Jr), copy(c.Phi), copy(c.E_theta), copy(c.E_phi),
+        copy(c.rhs_v), copy(c.x_v), copy(c.r_v), copy(c.r0_v), copy(c.p_v),
+        copy(c.v_v), copy(c.s_v), copy(c.t_v), copy(c.y_v), copy(c.z_v),
+        copy(c.h_links_wall_u), copy(c.h_smap_wall_u),
+        copy(c.h_links_hydro_kind), copy(c.h_links_cut_pos),
+        copy(c.h_smap_hydro_kind), copy(c.h_smap_pos),
+        c.last_iters, c.last_rel_res,
+    )
+end
+
+function _iono_to_backend(c::IonosphereCoupler{FT}, obs, backend) where {FT}
+    d_Jr = _to_backend_array(backend, c.h_Jr)
+    h_links_wall_u = (obs !== nothing && backend isa CPU) ? (obs.links_f.wall_u::Matrix{FT}) : copy(c.h_links_wall_u)
+    h_smap_wall_u = (obs !== nothing && backend isa CPU) ? (obs.solid_bmap.wall_u::Matrix{FT}) : copy(c.h_smap_wall_u)
+    return IonosphereCoupler{FT, typeof(d_Jr)}(
+        c.n_theta, c.n_phi, c.dtheta, c.dphi,
+        c.r_iono, c.r_inner, c.r_sample, c.center,
+        c.couple_every, c.u_max, c.dirichlet_equator, c.tol, c.max_iter, c.sigma_ref,
+        copy(c.sin_th), copy(c.cos_th), copy(c.sin_th_face), copy(c.area_weight), c.total_area,
+        copy(c.active), copy(c.s_tt_th), copy(c.s_tp_th), copy(c.s_tp_ph), copy(c.s_pp_ph),
+        copy(c.inv_diag),
+        copy(c.h_Jr), d_Jr, copy(c.Phi), copy(c.E_theta), copy(c.E_phi),
+        copy(c.rhs_v), copy(c.x_v), copy(c.r_v), copy(c.r0_v), copy(c.p_v),
+        copy(c.v_v), copy(c.s_v), copy(c.t_v), copy(c.y_v), copy(c.z_v),
+        h_links_wall_u, h_smap_wall_u,
+        copy(c.h_links_hydro_kind), copy(c.h_links_cut_pos),
+        copy(c.h_smap_hydro_kind), copy(c.h_smap_pos),
+        c.last_iters, c.last_rel_res,
+    )
 end
 
 """
@@ -108,6 +149,7 @@ function save_checkpoint(
     field_splitting = sim.field_splitting
     comp_params = sim.comp_params
     units = sim.units
+    iono_host = sim.ionosphere === nothing ? nothing : _iono_to_host(sim.ionosphere)
 
     jldsave(
         out_path;
@@ -125,6 +167,7 @@ function save_checkpoint(
         field_splitting,
         comp_params,
         units,
+        iono_host,
         f_a,
         f_b,
         phi_pairs,
@@ -269,6 +312,8 @@ function load_checkpoint(
     )
 
     timer = (params["enable_timer"]::Bool) ? TimerOutput() : nothing
+    iono_host = get(data, "iono_host", nothing)
+    iono = iono_host === nothing ? nothing : _iono_to_backend(iono_host, obs, backend)
 
     return Simulation{
         D,
@@ -293,6 +338,7 @@ function load_checkpoint(
         typeof(work),
         typeof(cparams),
         Nothing,
+        typeof(iono),
     }(
         grid,
         lat,
@@ -314,6 +360,7 @@ function load_checkpoint(
         backend,
         work,
         nothing,
+        iono,
         use_ka,
         params["parity"]::Bool,
         params["t"]::FT,

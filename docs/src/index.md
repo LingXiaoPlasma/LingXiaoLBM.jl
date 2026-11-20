@@ -152,7 +152,7 @@ run_simulation!(sim; nsteps = 100)
 | [Numerical Verification](numerical_verification.md) | Isotropy, convergence, `0 B` allocation gate, reference fingerprints, reproduction table |
 | [Physical Validations](physical_validations.md) | 10 canonical fluid and plasma validation benchmarks |
 | [Computational Performance](performance.md) | Roof-line analysis, CPU 1T/4T, RTX 5070 GPU, and MS-MPI scaling |
-| [API Reference](api.md) | Complete `@autodocs` documentation for all 25 submodules |
+| [API Reference](api.md) | Complete `@autodocs` documentation for all 26 submodules |
 
 ## Verification & Benchmarks
 
@@ -171,8 +171,9 @@ run_simulation!(sim; nsteps = 100)
 | **Vectorial High-Mach & Boris MHD** | $\text{Ma} = 6.0$ shocks, $M_\infty = 6\text{–}8$ dipole bow shocks, Ohmic heating & shear/acoustic damping | `test/test_vectorial_high_mach.jl` |
 | **Time-Varying Inflow & Inner Shell** | Driven `(x, t)` solar-wind/IMF turning, `:magnetosphere_inner` absorption & dipole hydrostatic balance | `test/test_stage1_magnetosphere_bcs.jl` |
 | **Local Hall MHD (`hall_di`)** | Exact whistler & ion-cyclotron dispersion (`< 0.5%`), energy conservation & quadrupolar $B_z$ reconnection | `test/test_hall_mhd.jl` |
+| **Ionosphere M–I Coupling** | 2nd-order spherical elliptic solver ($Y_1^1$, Hall rotation), $\mathbf{E}\times\mathbf{B}_0$ mapping & 3D3C CPCP | `test/test_ionosphere_mi.jl` |
 | **Harris Sheet Reconnection** | $X$-point $J_z$ peak, flux growth $\Phi(t)$, `2D2C` & `2D3C` guide field | `test/test_harris_reconnection.jl` |
 | **CUDA GPU Parity (`LBMCUDAExt`)** | `Float64` ($<10^{-12}$) & `Float32` ($<10^{-5}$), `allowscalar(false)` | `test/test_gpu_backend.jl` |
 | **MPI Plimpton Sweep (`LBMMPIExt`)** | 1-, 2-, 4-rank vs serial parity $L_\infty \le 10^{-14}$ (`89.8%`–`93.6%` eff. at 4 ranks) | `test/test_mpi_distributed.jl` |
 | **Steady-State Allocations & Locks** | `0 B` CPU heap allocations (`test_alloc_scaling.jl`) & SHA fingerprints | `test/test_alloc_scaling.jl`, `test/reference_fingerprints.jl` |
-| **Docs & Provenance** | 100% exported docstrings (`225/225`), SHA-256 figure manifest | `test/test_docs.jl`, `docs/check_figures.jl` |
+| **Docs & Provenance** | 100% exported docstrings (`231/231`), SHA-256 figure manifest | `test/test_docs.jl`, `docs/check_figures.jl` |

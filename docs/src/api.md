@@ -26,7 +26,7 @@ Private = false
 ## Boundary Conditions & Immersed Obstacles
 
 ```@autodocs
-Modules = [LBM.Boundaries, LBM.Obstacles, LBM.Bouzidi]
+Modules = [LBM.Boundaries, LBM.Obstacles, LBM.Bouzidi, LBM.Ionosphere]
 Private = false
 ```
 

@@ -423,6 +423,21 @@ export BoundaryLinkList,
     compute_obstacle_force,
     compute_obstacle_torque
 
+include("physics/Ionosphere.jl")
+using .Ionosphere:
+    IonosphereModel,
+    IonosphereCoupler,
+    build_ionosphere_coupler,
+    solve_ionosphere_potential!,
+    update_ionosphere!,
+    compute_cross_polar_cap_potential
+export IonosphereModel,
+    IonosphereCoupler,
+    build_ionosphere_coupler,
+    solve_ionosphere_potential!,
+    update_ionosphere!,
+    compute_cross_polar_cap_potential
+
 include("numerics/CubicDefect.jl")
 using .CubicDefect: delta_Q_diag, compute_cubic_defect_tensor
 export delta_Q_diag, compute_cubic_defect_tensor

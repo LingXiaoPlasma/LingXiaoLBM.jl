@@ -530,6 +530,60 @@ function _run_case_2d_stage3a_hall_mhd(be, comm, procs, nsteps::Int)
     return s
 end
 
+function _run_case_3d_stage3b_ionosphere_mi(be, comm, procs, nsteps::Int)
+    r_sph = 0.25
+    r_cav = 0.55
+    p_inf = 0.004
+    dip = DipoleField((0.0, 0.0, -0.35 * r_sph^3), (0.0, 0.0, 0.0); r_min = 0.08)
+    obs = SphereObstacle(
+        (0.0, 0.0, 0.0), r_sph;
+        hydro_bc = :magnetosphere_inner, rho_wall = 1.0, p_wall = p_inf,
+        magnetic_bc = :conducting,
+    )
+    iono = IonosphereModel(;
+        r_iono = 0.125, n_theta = 16, n_phi = 32,
+        sigma_P = 5.0, sigma_H = 1.5, couple_every = 2, u_max = 0.08, tol = 1.0e-10,
+    )
+    bcs = DomainBoundaries(
+        3;
+        faces = (
+            SupersonicInflowBoundary(
+                1.0, (0.16, 0.0, 0.0), p_inf;
+                B_in = (0.0, 0.0, -0.025), dim = 3, n_comp = 3,
+            ),
+            ExtrapolationOutflowBoundary(),
+            ExtrapolationOutflowBoundary(),
+            ExtrapolationOutflowBoundary(),
+            ExtrapolationOutflowBoundary(),
+            ExtrapolationOutflowBoundary(),
+        ),
+    )
+    s = Simulation(
+        be;
+        dim = 3, n_comp = 3, N = (16, 12, 12),
+        bounds = ((-1.0, 1.0), (-0.75, 0.75), (-0.75, 0.75)),
+        bcs = bcs, mhd = true, tau_g = 0.55, mu_visc = 0.002,
+        compressible = true, compressible_scheme = :vectorial,
+        boris_cA = 0.25, tau_v = 0.53, gamma = 5 / 3,
+        glm = true, shock_sensor = true,
+        field_splitting = dip, obstacles = obs, ionosphere = iono,
+        comm = comm, procs = procs,
+    )
+    init_fields!(
+        s;
+        rho = 1.0,
+        u = x -> begin
+            r = hypot(x[1], x[2], x[3])
+            fac = clamp((r - r_sph) / (r_cav - r_sph), 0.0, 1.0)^2
+            return (0.16 * fac, 0.0, 0.0)
+        end,
+        p = p_inf,
+        B = (0.0, 0.0, -0.025),
+    )
+    run_simulation!(s; nsteps = nsteps)
+    return s
+end
+
 if !MPI_TEST_HAS_MPI || MPI_TEST_NRANKS == 1
     @testset "Distributed Domain & Plimpton Sweep" begin
         @testset "Process Topology & CartesianPartition" begin
@@ -706,6 +760,14 @@ if !MPI_TEST_HAS_MPI || MPI_TEST_NRANKS == 1
                 sims_h = run_simulated_ranks(c -> _run_case_2d_stage3a_hall_mhd(be, c, procs, 8), make_simulated_comms(nr))
                 _compare_ranks_vs_serial(sims_h, ref_h)
             end
+
+            # 3D3C Stage 3b: Ionosphere M-I Coupling Straddling Rank Seams
+            ref_mi = _run_case_3d_stage3b_ionosphere_mi(be, nothing, nothing, 6)
+            for procs in ((1, 1, 1), (2, 1, 1), (2, 2, 1))
+                nr = prod(procs)
+                sims_mi = run_simulated_ranks(c -> _run_case_3d_stage3b_ionosphere_mi(be, c, procs, 6), make_simulated_comms(nr))
+                _compare_ranks_vs_serial(sims_mi, ref_mi; tol = 1.0e-12)
+            end
         end
 
         if MPI_TEST_HAS_MPI
@@ -754,6 +816,7 @@ else
             ("3D3C Vectorial Boris Sphere SplitB0", 3, compute_process_dims(nr, 3, (16, 12, 12)), p -> _run_case_3d_vec_boris_sphere(be, p === nothing ? nothing : comm, p, 8)),
             ("2D2C Stage 1 Driven Inflow + Reservoir Shell", 2, compute_process_dims(nr, 2, (24, 18)), p -> _run_case_2d_stage1_driven_reservoir(be, p === nothing ? nothing : comm, p, 8)),
             ("2D3C Stage 3a Hall MHD", 2, compute_process_dims(nr, 2, (16, 16)), p -> _run_case_2d_stage3a_hall_mhd(be, p === nothing ? nothing : comm, p, 8)),
+            ("3D3C Stage 3b Ionosphere M-I Coupling", 3, compute_process_dims(nr, 3, (16, 12, 12)), p -> _run_case_3d_stage3b_ionosphere_mi(be, p === nothing ? nothing : comm, p, 6)),
         )
 
         for (label, _dim, procs_dist, runner) in cases
@@ -762,7 +825,8 @@ else
                 s_mpi = runner(procs_dist === nothing ? :dist : procs_dist)
                 loc_err = _compare_local_vs_serial(s_mpi, s_ref, s_mpi.dist.partition)
                 glob_err = global_reduce(loc_err, max, comm)
-                @test glob_err <= 1.0e-14
+                tol_case = s_ref.ionosphere === nothing ? 1.0e-14 : 1.0e-12
+                @test glob_err <= tol_case
                 m_ref = compute_total_mass(s_ref)
                 e_ref = compute_total_energy(s_ref)
                 @test abs(compute_total_mass(s_mpi) - m_ref) <= 1.0e-14 * max(1.0, abs(m_ref))

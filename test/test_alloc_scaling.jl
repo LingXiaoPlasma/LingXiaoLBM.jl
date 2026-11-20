@@ -603,6 +603,27 @@ end
             )
             init_fields!(sim_hall_v; rho = 1.0, u = (0.02, 0.01, 0.0), p = 0.2, B = (0.01, 0.02, 0.01))
             @test _measure_step_alloc(sim_hall_v) == 0
+
+            # Stage 3b: 3D3C Ionosphere M-I Coupling (couple_every = 1) 0 B
+            obs3_mi = SphereObstacle(
+                (0.0, 0.0, 0.0), 0.25;
+                hydro_bc = :magnetosphere_inner, rho_wall = 1.0, p_wall = 0.004,
+                magnetic_bc = :conducting,
+            )
+            iono_mi = IonosphereModel(; r_iono = 0.125, n_theta = 16, n_phi = 32, sigma_P = 5.0, sigma_H = 1.5, couple_every = 1)
+            sim_mi3 = Simulation(
+                CPU();
+                dim = 3, n_comp = 3, N = (16, 12, 12),
+                bounds = ((-1.0, 1.0), (-0.75, 0.75), (-0.75, 0.75)),
+                bcs = bcs3, mhd = true, tau_g = 0.55, mu_visc = 0.002,
+                compressible = true, compressible_scheme = :vectorial,
+                boris_cA = 0.25, tau_v = 0.53, gamma = 5 / 3,
+                glm = true, shock_sensor = true,
+                field_splitting = DipoleField((0.0, 0.0, -0.35 * 0.25^3), (0.0, 0.0, 0.0); r_min = 0.08),
+                obstacles = obs3_mi, ionosphere = iono_mi,
+            )
+            init_fields!(sim_mi3; rho = 1.0, u = (0.16, 0.0, 0.0), p = 0.004, B = (0.0, 0.0, -0.025))
+            @test _measure_step_alloc(sim_mi3) == 0
         end
     end
 end

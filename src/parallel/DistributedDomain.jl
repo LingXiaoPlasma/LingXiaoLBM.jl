@@ -17,6 +17,7 @@ export CartesianPartition,
     comm_size,
     mpi_barrier,
     global_reduce,
+    global_reduce!,
     pack_halo_axis!,
     unpack_halo_axis!,
     exchange_halos!,
@@ -252,6 +253,16 @@ Returns `value` unchanged when `comm === nothing` or single-rank.
 @inline global_reduce(value, comm) = global_reduce(value, +, comm)
 
 """
+    global_reduce!(buf::Array{FT}, op, comm) -> buf
+
+In-place elementwise global reduction across all MPI ranks (`MPI.Allreduce!` under
+`LBMMPIExt`, deterministic in-process reduction under `SimulatedMPIComm`, and a zero-cost
+no-op when `comm === nothing`).
+"""
+@inline global_reduce!(buf::Array, ::Any, ::Nothing) = buf
+@inline global_reduce!(buf::Array, comm) = global_reduce!(buf, +, comm)
+
+"""
     mpi_exchange_axis_begin!(ex, buf, n_comp::Int, axis::Int, comm)
 
 Initiate asynchronous halo exchange along spatial `axis` for buffer `buf` with `n_comp`
@@ -420,6 +431,32 @@ function global_reduce(value::T, op, comm::SimulatedMPIComm) where {T}
         end
     end
     return _bytes_to_val(T, take!(cl.reduce_out[comm.rank + 1]))
+end
+
+function global_reduce!(buf::Array{FT}, op, comm::SimulatedMPIComm) where {FT <: Real}
+    comm.size == 1 && return buf
+    cl = comm.cluster
+    n = length(buf)
+    raw = Vector{UInt8}(undef, n * sizeof(FT))
+    copyto!(reinterpret(FT, raw), vec(buf))
+    put!(cl.reduce_in[comm.rank + 1], raw)
+    if comm.rank == 0
+        acc = copy(reinterpret(FT, take!(cl.reduce_in[1])))
+        for r in 2:(comm.size)
+            other = reinterpret(FT, take!(cl.reduce_in[r]))
+            @inbounds for i in 1:n
+                acc[i] = op(acc[i], other[i])
+            end
+        end
+        out_raw = Vector{UInt8}(undef, n * sizeof(FT))
+        copyto!(reinterpret(FT, out_raw), acc)
+        for r in 1:(comm.size)
+            put!(cl.reduce_out[r], out_raw)
+        end
+    end
+    res_raw = take!(cl.reduce_out[comm.rank + 1])
+    copyto!(vec(buf), reinterpret(FT, res_raw))
+    return buf
 end
 
 """
