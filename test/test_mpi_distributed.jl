@@ -432,6 +432,71 @@ function _run_case_3d_vec_boris_sphere(be, comm, procs, nsteps)
     return s
 end
 
+function _run_case_2d_stage1_driven_reservoir(be, comm, procs, nsteps::Int)
+    r_cyl = 0.22
+    r_cav = 0.5
+    c_cyl = (0.0, 0.0)
+    p_inf = 0.002
+    dip = LineDipole2D((0.0, -0.4 * r_cyl^2), c_cyl; r_min = 0.08)
+    obs = CylinderObstacle(
+        c_cyl, r_cyl;
+        hydro_bc = :magnetosphere_inner, rho_wall = 1.0, p_wall = p_inf,
+        magnetic_bc = :conducting,
+    )
+    bcs = DomainBoundaries(
+        2;
+        faces = (
+            SupersonicInflowBoundary(
+                (x, t) -> begin
+                    ramp = 0.5 * (1.0 + tanh((t - 3.0) / 2.0))
+                    rho_t = 1.0 + 0.15 * ramp * (1.0 + 0.05 * sin(2.0 * pi * x[2]))
+                    By_t = 0.02 * (1.0 - 2.0 * ramp)
+                    return (rho = rho_t, u = (0.2, 0.0), p = p_inf, B = (0.0, By_t))
+                end;
+                dim = 2, n_comp = 2,
+            ),
+            ExtrapolationOutflowBoundary(),
+            ExtrapolationOutflowBoundary(),
+            ExtrapolationOutflowBoundary(),
+        ),
+    )
+    s = Simulation(
+        be;
+        dim = 2,
+        n_comp = 2,
+        N = (24, 18),
+        bounds = ((-1.0, 1.0), (-0.75, 0.75)),
+        bcs = bcs,
+        mhd = true,
+        tau_g = 0.54,
+        mu_visc = 0.002,
+        compressible = true,
+        compressible_scheme = :vectorial,
+        boris_cA = 0.35,
+        tau_v = 0.52,
+        gamma = 5 / 3,
+        shock_sensor = true,
+        glm = true,
+        field_splitting = dip,
+        obstacles = obs,
+        comm = comm,
+        procs = procs,
+    )
+    init_fields!(
+        s;
+        rho = 1.0,
+        u = x -> begin
+            r = hypot(x[1] - c_cyl[1], x[2] - c_cyl[2])
+            fac = clamp((r - r_cyl) / (r_cav - r_cyl), 0.0, 1.0)^2
+            return (0.2 * fac, 0.0)
+        end,
+        p = p_inf,
+        B = (0.0, 0.02),
+    )
+    run_simulation!(s; nsteps = nsteps)
+    return s
+end
+
 if !MPI_TEST_HAS_MPI || MPI_TEST_NRANKS == 1
     @testset "Distributed Domain & Plimpton Sweep" begin
         @testset "Process Topology & CartesianPartition" begin
@@ -592,6 +657,14 @@ if !MPI_TEST_HAS_MPI || MPI_TEST_NRANKS == 1
                 sims_vsph = run_simulated_ranks(c -> _run_case_3d_vec_boris_sphere(be, c, procs, 8), make_simulated_comms(nr))
                 _compare_ranks_vs_serial(sims_vsph, ref_vsph)
             end
+
+            # 2D2C Stage 1: Time-Varying Inflow + :magnetosphere_inner Reservoir BC Straddling Rank Seams
+            ref_s1 = _run_case_2d_stage1_driven_reservoir(be, nothing, nothing, 8)
+            for procs in ((1, 1), (2, 1), (1, 2), (2, 2))
+                nr = prod(procs)
+                sims_s1 = run_simulated_ranks(c -> _run_case_2d_stage1_driven_reservoir(be, c, procs, 8), make_simulated_comms(nr))
+                _compare_ranks_vs_serial(sims_s1, ref_s1)
+            end
         end
 
         if MPI_TEST_HAS_MPI
@@ -638,6 +711,7 @@ else
             ("3D3C Taylor-Green", 3, compute_process_dims(nr, 3, (12, 12, 12)), p -> _run_case_3d_tgv(be, p === nothing ? nothing : comm, p, 10)),
             ("3D3C Magnetized Sphere SplitB0", 3, compute_process_dims(nr, 3, (16, 12, 12)), p -> _run_case_3d_mag_sphere(be, p === nothing ? nothing : comm, p, 10)),
             ("3D3C Vectorial Boris Sphere SplitB0", 3, compute_process_dims(nr, 3, (16, 12, 12)), p -> _run_case_3d_vec_boris_sphere(be, p === nothing ? nothing : comm, p, 8)),
+            ("2D2C Stage 1 Driven Inflow + Reservoir Shell", 2, compute_process_dims(nr, 2, (24, 18)), p -> _run_case_2d_stage1_driven_reservoir(be, p === nothing ? nothing : comm, p, 8)),
         )
 
         for (label, _dim, procs_dist, runner) in cases

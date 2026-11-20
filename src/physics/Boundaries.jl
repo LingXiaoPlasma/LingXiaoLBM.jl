@@ -36,6 +36,7 @@ export AbstractDomainBC,
     ConductingWallBoundary,
     DomainBoundaries,
     materialize_bcs,
+    update_inflow_bcs!,
     apply_population_bcs!,
     apply_compressible_population_bcs!,
     apply_transverse_bcs!,
@@ -235,18 +236,73 @@ end
 @inline _bc_to_svec(v::AbstractVector{<:Real}, ::Val{C}, ::Type{FT}) where {C, FT} =
     SVector{C, FT}(ntuple(a -> a <= length(v) ? FT(@inbounds(v[a])) : zero(FT), Val(C)))
 
+struct InflowDevView{D, C, FT <: AbstractFloat, DevS, DevV}
+    rho::DevS
+    u::DevV
+    p::DevS
+    B::DevV
+    psi::DevS
+end
+
+function Adapt.adapt_structure(to, v::InflowDevView{D, C, FT}) where {D, C, FT}
+    rho = Adapt.adapt(to, v.rho)
+    u = Adapt.adapt(to, v.u)
+    p = Adapt.adapt(to, v.p)
+    B = Adapt.adapt(to, v.B)
+    psi = Adapt.adapt(to, v.psi)
+    return InflowDevView{D, C, FT, typeof(rho), typeof(u)}(rho, u, p, B, psi)
+end
+
+struct InflowFaceBuffer{D, C, FT <: AbstractFloat, Prof, HostS, HostV, DevS, DevV}
+    profile::Prof
+    h_rho::HostS
+    h_u::HostV
+    h_p::HostS
+    h_B::HostV
+    h_psi::HostS
+    dev_view::InflowDevView{D, C, FT, DevS, DevV}
+    axis::Int
+    side::Int
+    x_fixed::FT
+end
+
+function Adapt.adapt_structure(to, buf::InflowFaceBuffer{D, C, FT, Prof}) where {D, C, FT, Prof}
+    dv = Adapt.adapt(to, buf.dev_view)
+    return InflowFaceBuffer{
+        D, C, FT, Prof, typeof(buf.h_rho), typeof(buf.h_u), typeof(dv.rho), typeof(dv.u),
+    }(
+        buf.profile, buf.h_rho, buf.h_u, buf.h_p, buf.h_B, buf.h_psi,
+        dv, buf.axis, buf.side, buf.x_fixed,
+    )
+end
+
 """
-    SupersonicInflowBoundary(rho_in, u_in, p_in; B_in=nothing, psi_in=0.0, n_comp=..., FT=Float64)
+    SupersonicInflowBoundary(rho_in, u_in, p_in; B_in=nothing, psi_in=0.0, dim=2, n_comp=..., FT=Float64)
+    SupersonicInflowBoundary(profile::Function; dim=2, n_comp=dim, FT=Float64)
 
 Prescribe exact equilibrium populations `(f_eq, ϕ_eq, h_eq, g_eq)` and macroscopic fields
 across all ghost layers on a supersonic inflow face.
+
+When constructed with a callable `profile(x, t)` returning either a `NamedTuple`
+`(; rho, u, p[, B, psi])` or a `Tuple` `(rho, u, p[, B[, psi]])`, the inflow state is
+evaluated per face cell at simulation time `t` into pre-allocated host/device buffers via
+[`update_inflow_bcs!`](@ref) before each step (zero steady-state CPU heap allocations and
+scalar-free GPU execution).
 """
-struct SupersonicInflowBoundary{C, FT <: AbstractFloat} <: AbstractDomainBC
+struct SupersonicInflowBoundary{C, FT <: AbstractFloat, Prof} <: AbstractDomainBC
     rho_in::FT
     u_in::SVector{C, FT}
     p_in::FT
     B_in::SVector{C, FT}
     psi_in::FT
+    profile::Prof
+end
+
+function Adapt.adapt_structure(to, bc::SupersonicInflowBoundary{C, FT, <:InflowFaceBuffer}) where {C, FT}
+    prof = Adapt.adapt(to, bc.profile)
+    return SupersonicInflowBoundary{C, FT, typeof(prof)}(
+        bc.rho_in, bc.u_in, bc.p_in, bc.B_in, bc.psi_in, prof,
+    )
 end
 
 function SupersonicInflowBoundary(
@@ -260,13 +316,84 @@ function SupersonicInflowBoundary(
         FT::Type{<:AbstractFloat} = Float64,
     )
     C = Int(n_comp)
-    return SupersonicInflowBoundary{C, FT}(
+    return SupersonicInflowBoundary{C, FT, Nothing}(
         FT(rho_in),
         _bc_to_svec(u_in, Val(C), FT),
         FT(p_in),
         _bc_to_svec(B_in, Val(C), FT),
         FT(psi_in),
+        nothing,
     )
+end
+
+function SupersonicInflowBoundary(
+        profile::F;
+        dim::Integer = 2,
+        n_comp::Integer = dim,
+        FT::Type{<:AbstractFloat} = Float64,
+    ) where {F <: Function}
+    C = Int(n_comp)
+    z = zero(SVector{C, FT})
+    return SupersonicInflowBoundary{C, FT, F}(zero(FT), z, zero(FT), z, zero(FT), profile)
+end
+
+@inline function _coerce_inflow_state(raw::NamedTuple, vc::Val{C}, ::Type{FT}) where {C, FT <: AbstractFloat}
+    rho = FT(raw.rho)
+    p = FT(raw.p)
+    rho > zero(FT) || throw(ArgumentError("Time-varying SupersonicInflowBoundary rho must be > 0, got $rho"))
+    p > zero(FT) || throw(ArgumentError("Time-varying SupersonicInflowBoundary p must be > 0, got $p"))
+    u = _bc_to_svec(raw.u, vc, FT)
+    B = hasproperty(raw, :B) ? _bc_to_svec(raw.B, vc, FT) : zero(SVector{C, FT})
+    psi = hasproperty(raw, :psi) ? FT(raw.psi) : zero(FT)
+    return (rho, u, p, B, psi)
+end
+
+@inline function _coerce_inflow_state(raw::Tuple, vc::Val{C}, ::Type{FT}) where {C, FT <: AbstractFloat}
+    n = length(raw)
+    (3 <= n <= 5) || throw(
+        ArgumentError("Time-varying SupersonicInflowBoundary tuple must have 3 to 5 elements (rho, u, p[, B[, psi]]), got $n"),
+    )
+    rho = FT(raw[1])
+    p = FT(raw[3])
+    rho > zero(FT) || throw(ArgumentError("Time-varying SupersonicInflowBoundary rho must be > 0, got $rho"))
+    p > zero(FT) || throw(ArgumentError("Time-varying SupersonicInflowBoundary p must be > 0, got $p"))
+    u = _bc_to_svec(raw[2], vc, FT)
+    B = n >= 4 ? _bc_to_svec(raw[4], vc, FT) : zero(SVector{C, FT})
+    psi = n >= 5 ? FT(raw[5]) : zero(FT)
+    return (rho, u, p, B, psi)
+end
+
+@inline function _inflow_at(v::InflowDevView{1, C, FT}, ::Int, ::Int, ::Val{C}) where {C, FT}
+    @inbounds begin
+        rho = v.rho[1]
+        u = SVector{C, FT}(ntuple(a -> v.u[1, a], Val(C)))
+        p = v.p[1]
+        B = SVector{C, FT}(ntuple(a -> v.B[1, a], Val(C)))
+        psi = v.psi[1]
+        return (rho, u, p, B, psi)
+    end
+end
+
+@inline function _inflow_at(v::InflowDevView{2, C, FT}, k1::Int, ::Int, ::Val{C}) where {C, FT}
+    @inbounds begin
+        rho = v.rho[k1]
+        u = SVector{C, FT}(ntuple(a -> v.u[k1, a], Val(C)))
+        p = v.p[k1]
+        B = SVector{C, FT}(ntuple(a -> v.B[k1, a], Val(C)))
+        psi = v.psi[k1]
+        return (rho, u, p, B, psi)
+    end
+end
+
+@inline function _inflow_at(v::InflowDevView{3, C, FT}, k1::Int, k2::Int, ::Val{C}) where {C, FT}
+    @inbounds begin
+        rho = v.rho[k1, k2]
+        u = SVector{C, FT}(ntuple(a -> v.u[k1, k2, a], Val(C)))
+        p = v.p[k1, k2]
+        B = SVector{C, FT}(ntuple(a -> v.B[k1, k2, a], Val(C)))
+        psi = v.psi[k1, k2]
+        return (rho, u, p, B, psi)
+    end
 end
 
 """
@@ -523,15 +650,190 @@ function _materialize_face(
 end
 
 function _materialize_face(
-        bc::SupersonicInflowBoundary{C0, FT0}, ::UniformGrid{D, FT}, ::Int, ::Int, vc::Val{C}, backend
+        bc::SupersonicInflowBoundary{C0, FT0, Nothing}, ::UniformGrid{D, FT}, ::Int, ::Int, vc::Val{C}, backend
     ) where {C0, FT0, D, FT, C}
-    return SupersonicInflowBoundary{C, FT}(
+    return SupersonicInflowBoundary{C, FT, Nothing}(
         FT(bc.rho_in),
         _coerce_wall_svec(bc.u_in, vc, FT, "SupersonicInflowBoundary"),
         FT(bc.p_in),
         _coerce_wall_svec(bc.B_in, vc, FT, "SupersonicInflowBoundary"),
         FT(bc.psi_in),
+        nothing,
     )
+end
+
+function _update_inflow_face!(
+        buf::InflowFaceBuffer{1, C, FT}, grid::UniformGrid{1, FT}, t::FT, vc::Val{C}, backend
+    ) where {C, FT}
+    rho, u, p, B, psi = _coerce_inflow_state(buf.profile(SVector{1, FT}(buf.x_fixed), t), vc, FT)
+    @inbounds begin
+        buf.h_rho[1] = rho
+        buf.h_p[1] = p
+        buf.h_psi[1] = psi
+        for a in 1:C
+            buf.h_u[1, a] = u[a]
+            buf.h_B[1, a] = B[a]
+        end
+    end
+    if !(backend isa CPU)
+        copyto!(buf.dev_view.rho, buf.h_rho)
+        copyto!(buf.dev_view.u, buf.h_u)
+        copyto!(buf.dev_view.p, buf.h_p)
+        copyto!(buf.dev_view.B, buf.h_B)
+        copyto!(buf.dev_view.psi, buf.h_psi)
+    end
+    return nothing
+end
+
+function _update_inflow_face!(
+        buf::InflowFaceBuffer{2, C, FT}, grid::UniformGrid{2, FT}, t::FT, vc::Val{C}, backend
+    ) where {C, FT}
+    axis = buf.axis
+    t_ax = axis == 1 ? 2 : 1
+    h = grid.halo
+    Nt_tot = grid.N_tot[t_ax]
+    xf = buf.x_fixed
+    @inbounds for kt in 1:Nt_tot
+        xt = cell_coord(grid, t_ax, kt - h)
+        coord = axis == 1 ? SVector{2, FT}(xf, xt) : SVector{2, FT}(xt, xf)
+        rho, u, p, B, psi = _coerce_inflow_state(buf.profile(coord, t), vc, FT)
+        buf.h_rho[kt] = rho
+        buf.h_p[kt] = p
+        buf.h_psi[kt] = psi
+        for a in 1:C
+            buf.h_u[kt, a] = u[a]
+            buf.h_B[kt, a] = B[a]
+        end
+    end
+    if !(backend isa CPU)
+        copyto!(buf.dev_view.rho, buf.h_rho)
+        copyto!(buf.dev_view.u, buf.h_u)
+        copyto!(buf.dev_view.p, buf.h_p)
+        copyto!(buf.dev_view.B, buf.h_B)
+        copyto!(buf.dev_view.psi, buf.h_psi)
+    end
+    return nothing
+end
+
+function _update_inflow_face!(
+        buf::InflowFaceBuffer{3, C, FT}, grid::UniformGrid{3, FT}, t::FT, vc::Val{C}, backend
+    ) where {C, FT}
+    axis = buf.axis
+    t1, t2 = axis == 1 ? (2, 3) : (axis == 2 ? (1, 3) : (1, 2))
+    h = grid.halo
+    N1_tot, N2_tot = grid.N_tot[t1], grid.N_tot[t2]
+    xf = buf.x_fixed
+    @inbounds for k2 in 1:N2_tot, k1 in 1:N1_tot
+        c1 = cell_coord(grid, t1, k1 - h)
+        c2 = cell_coord(grid, t2, k2 - h)
+        coord = if axis == 1
+            SVector{3, FT}(xf, c1, c2)
+        elseif axis == 2
+            SVector{3, FT}(c1, xf, c2)
+        else
+            SVector{3, FT}(c1, c2, xf)
+        end
+        rho, u, p, B, psi = _coerce_inflow_state(buf.profile(coord, t), vc, FT)
+        buf.h_rho[k1, k2] = rho
+        buf.h_p[k1, k2] = p
+        buf.h_psi[k1, k2] = psi
+        for a in 1:C
+            buf.h_u[k1, k2, a] = u[a]
+            buf.h_B[k1, k2, a] = B[a]
+        end
+    end
+    if !(backend isa CPU)
+        copyto!(buf.dev_view.rho, buf.h_rho)
+        copyto!(buf.dev_view.u, buf.h_u)
+        copyto!(buf.dev_view.p, buf.h_p)
+        copyto!(buf.dev_view.B, buf.h_B)
+        copyto!(buf.dev_view.psi, buf.h_psi)
+    end
+    return nothing
+end
+
+function _materialize_face(
+        bc::SupersonicInflowBoundary{C0, FT0, <:Function},
+        grid::UniformGrid{D, FT},
+        axis::Int,
+        side::Int,
+        vc::Val{C},
+        backend,
+    ) where {C0, FT0, D, FT, C}
+    x_fixed = side == 1 ? grid.bounds[axis][1] : grid.bounds[axis][2]
+    s_dims = if D == 1
+        (1,)
+    elseif D == 2
+        t_ax = axis == 1 ? 2 : 1
+        (grid.N_tot[t_ax],)
+    else
+        t1, t2 = axis == 1 ? (2, 3) : (axis == 2 ? (1, 3) : (1, 2))
+        (grid.N_tot[t1], grid.N_tot[t2])
+    end
+    h_rho = zeros(FT, s_dims...)
+    h_u = zeros(FT, s_dims..., C)
+    h_p = zeros(FT, s_dims...)
+    h_B = zeros(FT, s_dims..., C)
+    h_psi = zeros(FT, s_dims...)
+    if backend isa CPU
+        d_rho, d_u, d_p, d_B, d_psi = h_rho, h_u, h_p, h_B, h_psi
+    else
+        d_rho = KernelAbstractions.zeros(backend, FT, s_dims...)
+        d_u = KernelAbstractions.zeros(backend, FT, s_dims..., C)
+        d_p = KernelAbstractions.zeros(backend, FT, s_dims...)
+        d_B = KernelAbstractions.zeros(backend, FT, s_dims..., C)
+        d_psi = KernelAbstractions.zeros(backend, FT, s_dims...)
+    end
+    dv = InflowDevView{D, C, FT, typeof(d_rho), typeof(d_u)}(d_rho, d_u, d_p, d_B, d_psi)
+    buf = InflowFaceBuffer{D, C, FT, typeof(bc.profile), typeof(h_rho), typeof(h_u), typeof(d_rho), typeof(d_u)}(
+        bc.profile, h_rho, h_u, h_p, h_B, h_psi, dv, axis, side, x_fixed,
+    )
+    _update_inflow_face!(buf, grid, zero(FT), vc, backend)
+    z = zero(SVector{C, FT})
+    return SupersonicInflowBoundary{C, FT, typeof(buf)}(zero(FT), z, zero(FT), z, zero(FT), buf)
+end
+
+@inline _update_face_inflow!(::AbstractDomainBC, grid, t, vc, backend) = nothing
+@inline _update_face_inflow!(::SupersonicInflowBoundary{C, FT, Nothing}, grid, t, vc, backend) where {C, FT} = nothing
+@inline _update_face_inflow!(
+    bc::SupersonicInflowBoundary{C, FT, <:InflowFaceBuffer}, grid, t, vc, backend
+) where {C, FT} = _update_inflow_face!(bc.profile, grid, t, vc, backend)
+
+"""
+    update_inflow_bcs!(bcs::DomainBoundaries{D}, grid::UniformGrid{D, FT}, t::FT, vc::Val{C}, backend)
+
+Evaluate any time-varying [`SupersonicInflowBoundary`](@ref) profiles at simulation time `t`
+into pre-allocated host/device face buffers. Compiles to a zero-overhead no-op when all
+domain faces are static.
+"""
+function update_inflow_bcs!(
+        bcs::DomainBoundaries{1}, grid::UniformGrid{1, FT}, t::FT, vc::Val{C}, backend
+    ) where {FT, C}
+    _update_face_inflow!(bcs.faces[1], grid, t, vc, backend)
+    _update_face_inflow!(bcs.faces[2], grid, t, vc, backend)
+    return nothing
+end
+
+function update_inflow_bcs!(
+        bcs::DomainBoundaries{2}, grid::UniformGrid{2, FT}, t::FT, vc::Val{C}, backend
+    ) where {FT, C}
+    _update_face_inflow!(bcs.faces[1], grid, t, vc, backend)
+    _update_face_inflow!(bcs.faces[2], grid, t, vc, backend)
+    _update_face_inflow!(bcs.faces[3], grid, t, vc, backend)
+    _update_face_inflow!(bcs.faces[4], grid, t, vc, backend)
+    return nothing
+end
+
+function update_inflow_bcs!(
+        bcs::DomainBoundaries{3}, grid::UniformGrid{3, FT}, t::FT, vc::Val{C}, backend
+    ) where {FT, C}
+    _update_face_inflow!(bcs.faces[1], grid, t, vc, backend)
+    _update_face_inflow!(bcs.faces[2], grid, t, vc, backend)
+    _update_face_inflow!(bcs.faces[3], grid, t, vc, backend)
+    _update_face_inflow!(bcs.faces[4], grid, t, vc, backend)
+    _update_face_inflow!(bcs.faces[5], grid, t, vc, backend)
+    _update_face_inflow!(bcs.faces[6], grid, t, vc, backend)
+    return nothing
 end
 
 function _materialize_face(
@@ -3898,7 +4200,7 @@ end
 end
 
 function _apply_face_psi_bc!(
-        bc::Union{NonPeriodicDomainBC, SupersonicInflowBoundary, ExtrapolationOutflowBoundary},
+        bc::Union{NonPeriodicDomainBC, SupersonicInflowBoundary{<:Any, <:Any, Nothing}, ExtrapolationOutflowBoundary},
         psi_arr, grid::UniformGrid{1, FT}, axis::Int, side::Int, backend, use_ka::Bool
     ) where {FT}
     h = grid.halo
@@ -3920,7 +4222,7 @@ function _apply_face_psi_bc!(
 end
 
 function _apply_face_psi_bc!(
-        bc::Union{NonPeriodicDomainBC, SupersonicInflowBoundary, ExtrapolationOutflowBoundary},
+        bc::Union{NonPeriodicDomainBC, SupersonicInflowBoundary{<:Any, <:Any, Nothing}, ExtrapolationOutflowBoundary},
         psi_arr, grid::UniformGrid{2, FT}, axis::Int, side::Int, backend, use_ka::Bool
     ) where {FT}
     h = grid.halo
@@ -3947,7 +4249,7 @@ function _apply_face_psi_bc!(
 end
 
 function _apply_face_psi_bc!(
-        bc::Union{NonPeriodicDomainBC, SupersonicInflowBoundary, ExtrapolationOutflowBoundary},
+        bc::Union{NonPeriodicDomainBC, SupersonicInflowBoundary{<:Any, <:Any, Nothing}, ExtrapolationOutflowBoundary},
         psi_arr, grid::UniformGrid{3, FT}, axis::Int, side::Int, backend, use_ka::Bool
     ) where {FT}
     h = grid.halo
@@ -5584,7 +5886,7 @@ end
 end
 
 function _apply_face_vel_bc!(
-        bc::Union{SupersonicInflowBoundary, ExtrapolationOutflowBoundary},
+        bc::Union{SupersonicInflowBoundary{<:Any, <:Any, Nothing}, ExtrapolationOutflowBoundary},
         u, grid::UniformGrid{1, FT}, axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
     ) where {FT, C}
     h = grid.halo
@@ -5609,7 +5911,7 @@ function _apply_face_vel_bc!(
 end
 
 function _apply_face_vel_bc!(
-        bc::Union{SupersonicInflowBoundary, ExtrapolationOutflowBoundary},
+        bc::Union{SupersonicInflowBoundary{<:Any, <:Any, Nothing}, ExtrapolationOutflowBoundary},
         u, grid::UniformGrid{2, FT}, axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
     ) where {FT, C}
     h = grid.halo
@@ -5638,7 +5940,7 @@ function _apply_face_vel_bc!(
 end
 
 function _apply_face_vel_bc!(
-        bc::Union{SupersonicInflowBoundary, ExtrapolationOutflowBoundary},
+        bc::Union{SupersonicInflowBoundary{<:Any, <:Any, Nothing}, ExtrapolationOutflowBoundary},
         u, grid::UniformGrid{3, FT}, axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
     ) where {FT, C}
     h = grid.halo
@@ -5734,7 +6036,7 @@ end
 end
 
 function _apply_face_comp_macro_bc!(
-        bc::Union{SupersonicInflowBoundary, ExtrapolationOutflowBoundary},
+        bc::Union{SupersonicInflowBoundary{<:Any, <:Any, Nothing}, ExtrapolationOutflowBoundary},
         rho_arr, u_arr, p_arr, T_arr, B_arr,
         grid::UniformGrid{1, FT}, cparams::CompressibleParams{1, C, FT},
         axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
@@ -5756,7 +6058,7 @@ function _apply_face_comp_macro_bc!(
 end
 
 function _apply_face_comp_macro_bc!(
-        bc::Union{SupersonicInflowBoundary, ExtrapolationOutflowBoundary},
+        bc::Union{SupersonicInflowBoundary{<:Any, <:Any, Nothing}, ExtrapolationOutflowBoundary},
         rho_arr, u_arr, p_arr, T_arr, B_arr,
         grid::UniformGrid{2, FT}, cparams::CompressibleParams{2, C, FT},
         axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
@@ -5782,7 +6084,7 @@ function _apply_face_comp_macro_bc!(
 end
 
 function _apply_face_comp_macro_bc!(
-        bc::Union{SupersonicInflowBoundary, ExtrapolationOutflowBoundary},
+        bc::Union{SupersonicInflowBoundary{<:Any, <:Any, Nothing}, ExtrapolationOutflowBoundary},
         rho_arr, u_arr, p_arr, T_arr, B_arr,
         grid::UniformGrid{3, FT}, cparams::CompressibleParams{3, C, FT},
         axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
@@ -6724,6 +7026,1073 @@ function apply_vectorial_hydro_bcs!(
     _apply_vec_wall_only!(bcs.faces[6], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat, cparams, 3, 2, vc, backend, use_ka)
     if use_ka || !(backend isa CPU)
         synchronize(backend)
+    end
+    return nothing
+end
+
+# ------------------------------------------------------------------------------
+# Time-varying SupersonicInflowBoundary{C, FT, <:InflowFaceBuffer} kernels & dispatch
+# ------------------------------------------------------------------------------
+@inline function _tv_hydro_eq_cell(
+        lat::VelocitySet{D, Q, FT},
+        rho_in::FT,
+        u_tilde::SVector{C, FT},
+        p_val::FT,
+        B_in::SVector{C, FT},
+        inv_mu0::FT,
+        ::Val{HasMHD},
+        ::Val{IsComp},
+    ) where {D, Q, C, FT, HasMHD, IsComp}
+    z_vec = zero(SVector{C, FT})
+    pi_dev = compute_stress_deviator(
+        rho_in, u_tilde, p_val, B_in, z_vec, inv_mu0, lat.cs2,
+        Val(D), Val(HasMHD), Val(false),
+    )
+    return SVector{Q, FT}(
+        ntuple(Val(Q)) do q
+            base = equilibrium_hydro(lat, q, rho_in, u_tilde, pi_dev, Val(false))
+            if IsComp && D > 1
+                @inbounds base + lat.w[q] * hermite3_compressible_equilibrium_term(lat, q, rho_in, u_tilde, p_val)
+            else
+                base
+            end
+        end,
+    )
+end
+
+@inline function _tv_energy_cell(
+        lat::VelocitySet{D, Q, FT},
+        rho_in::FT,
+        u_in::SVector{C, FT},
+        p_in::FT,
+        B_in::SVector{C, FT},
+        B0_vec::SVector{C, FT},
+        cparams::CompressibleParams{D, C, FT, HasMHD, SplitB0},
+    ) where {D, Q, C, FT, HasMHD, SplitB0}
+    u_tilde = u_in - cparams.U0_ft
+    u_sq = sum(abs2, u_tilde)
+    b_sq = HasMHD ? sum(abs2, B_in) : zero(FT)
+    e_mag = HasMHD ? FT(0.5) * cparams.inv_mu0 * b_sq : zero(FT)
+    E_tilde = p_in / (cparams.gamma - one(FT)) + FT(0.5) * rho_in * u_sq + e_mag
+    q_E, R_E_dev = compute_energy_flux_and_tensor(
+        E_tilde, rho_in, u_tilde, p_in, B_in, B0_vec, cparams.inv_mu0, lat.cs2,
+        Val(D), Val(HasMHD), Val(SplitB0),
+    )
+    return SVector{Q, FT}(ntuple(q -> equilibrium_energy(lat, q, E_tilde, q_E, R_E_dev), Val(Q)))
+end
+
+@inline function _tv_mag_cell(
+        lat_m::VelocitySet{D, Qm, FT},
+        u_in::SVector{C, FT},
+        B_in::SVector{C, FT},
+        psi_in::FT,
+        B0_vec::SVector{C, FT},
+        ::Val{C_mag},
+        ch2::FT,
+        u_shift::SVector{C, FT},
+    ) where {D, Qm, C, C_mag, FT}
+    u_tilde = u_in - u_shift
+    B_tot = B_in + B0_vec
+    g_vecs = if C_mag > C
+        ntuple(
+            k -> equilibrium_magnetic_glm(
+                lat_m, k, u_tilde, B_in, B_tot, psi_in, ch2, u_shift, Val(C + 1),
+            ),
+            Val(Qm),
+        )
+    else
+        ntuple(k -> equilibrium_magnetic(lat_m, k, u_tilde, B_in, B_tot, u_shift), Val(Qm))
+    end
+    return SMatrix{Qm, C_mag, FT, Qm * C_mag}(
+        ntuple(Val(Qm * C_mag)) do idx
+            k = mod1(idx, Qm)
+            a = fld1(idx, Qm)
+            @inbounds g_vecs[k][a]
+        end,
+    )
+end
+
+# --- Vectorial hydro (1D, 2D, 3D) ---
+@kernel function _tv_vec_1d_kernel!(
+        f_src, @Const(B0_arr), dv::InflowDevView{1, C, FT}, lat::VelocitySet{1, Q, FT},
+        cparams::CompressibleParams{1, C, FT, HasMHD, SplitB0}, k0::Int, vc::Val{C},
+    ) where {Q, C, FT, HasMHD, SplitB0}
+    g = @index(Global, Linear)
+    Ig = CartesianIndex(k0 + g)
+    rho_in, u_in, p_in, B_in, _ = _inflow_at(dv, 1, 1, vc)
+    B0_vec = (HasMHD && SplitB0) ? _read_u_vec(B0_arr, Ig, vc) : zero(SVector{C, FT})
+    _write_mag_eq_cell!(f_src, Ig, _vec_eq_cell(lat, rho_in, u_in, p_in, B_in, B0_vec, cparams))
+end
+
+@kernel function _tv_vec_2d_kernel!(
+        f_src, @Const(B0_arr), dv::InflowDevView{2, C, FT}, lat::VelocitySet{2, Q, FT},
+        cparams::CompressibleParams{2, C, FT, HasMHD, SplitB0}, h::Int, N_ax::Int, axis::Int, side::Int, vc::Val{C},
+    ) where {Q, C, FT, HasMHD, SplitB0}
+    kt = @index(Global, Linear)
+    k0 = side == 1 ? 0 : (h + N_ax)
+    rho_in, u_in, p_in, B_in, _ = _inflow_at(dv, kt, 1, vc)
+    @inbounds for g in 1:h
+        Ig = _make_ci_2d(axis, k0 + g, kt)
+        B0_vec = (HasMHD && SplitB0) ? _read_u_vec(B0_arr, Ig, vc) : zero(SVector{C, FT})
+        _write_mag_eq_cell!(f_src, Ig, _vec_eq_cell(lat, rho_in, u_in, p_in, B_in, B0_vec, cparams))
+    end
+end
+
+@kernel function _tv_vec_3d_kernel!(
+        f_src, @Const(B0_arr), dv::InflowDevView{3, C, FT}, lat::VelocitySet{3, Q, FT},
+        cparams::CompressibleParams{3, C, FT, HasMHD, SplitB0}, h::Int, N_ax::Int, axis::Int, side::Int, vc::Val{C},
+    ) where {Q, C, FT, HasMHD, SplitB0}
+    k1, k2 = @index(Global, NTuple)
+    k0 = side == 1 ? 0 : (h + N_ax)
+    rho_in, u_in, p_in, B_in, _ = _inflow_at(dv, k1, k2, vc)
+    @inbounds for g in 1:h
+        Ig = _make_ci_3d(axis, k0 + g, k1, k2)
+        B0_vec = (HasMHD && SplitB0) ? _read_u_vec(B0_arr, Ig, vc) : zero(SVector{C, FT})
+        _write_mag_eq_cell!(f_src, Ig, _vec_eq_cell(lat, rho_in, u_in, p_in, B_in, B0_vec, cparams))
+    end
+end
+
+function _apply_face_vec_bc!(
+        bc::SupersonicInflowBoundary{C, FT, <:InflowFaceBuffer{1, C, FT}},
+        f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr,
+        grid::UniformGrid{1, FT}, lat::VelocitySet{1, Q, FT},
+        cparams::CompressibleParams{1, C, FT, HasMHD, SplitB0},
+        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
+    ) where {Q, C, FT, HasMHD, SplitB0}
+    h = grid.halo
+    k0 = side == 1 ? 0 : (h + grid.N[1])
+    dv = bc.profile.dev_view
+    if !use_ka && backend isa CPU && f_src isa Array
+        rho_in, u_in, p_in, B_in, _ = _inflow_at(dv, 1, 1, vc)
+        for g in 1:h
+            Ig = CartesianIndex(k0 + g)
+            B0_vec = (HasMHD && SplitB0) ? _read_u_vec(B0_arr, Ig, vc) : zero(SVector{C, FT})
+            _write_mag_eq_cell!(f_src, Ig, _vec_eq_cell(lat, rho_in, u_in, p_in, B_in, B0_vec, cparams))
+        end
+    else
+        k = _tv_vec_1d_kernel!(backend)
+        k(f_src, B0_arr, dv, lat, cparams, k0, vc; ndrange = (h,))
+    end
+    return nothing
+end
+
+function _apply_face_vec_bc!(
+        bc::SupersonicInflowBoundary{C, FT, <:InflowFaceBuffer{2, C, FT}},
+        f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr,
+        grid::UniformGrid{2, FT}, lat::VelocitySet{2, Q, FT},
+        cparams::CompressibleParams{2, C, FT, HasMHD, SplitB0},
+        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
+    ) where {Q, C, FT, HasMHD, SplitB0}
+    h = grid.halo
+    N_ax = grid.N[axis]
+    t_ax = axis == 1 ? 2 : 1
+    Nt_tot = grid.N_tot[t_ax]
+    k0 = side == 1 ? 0 : (h + N_ax)
+    dv = bc.profile.dev_view
+    if !use_ka && backend isa CPU && f_src isa Array
+        args = (f_src, B0_arr, dv, lat, cparams, h, k0, axis)
+        @_cpu_batch for kt in 1:Nt_tot
+            rho_in, u_in, p_in, B_in, _ = _inflow_at(args[3], kt, 1, vc)
+            for g in 1:args[6]
+                Ig = _make_ci_2d(args[8], args[7] + g, kt)
+                B0_vec = (HasMHD && SplitB0) ? _read_u_vec(args[2], Ig, vc) : zero(SVector{C, FT})
+                _write_mag_eq_cell!(args[1], Ig, _vec_eq_cell(args[4], rho_in, u_in, p_in, B_in, B0_vec, args[5]))
+            end
+        end
+    else
+        k = _tv_vec_2d_kernel!(backend)
+        k(f_src, B0_arr, dv, lat, cparams, h, N_ax, axis, side, vc; ndrange = (Nt_tot,))
+    end
+    return nothing
+end
+
+function _apply_face_vec_bc!(
+        bc::SupersonicInflowBoundary{C, FT, <:InflowFaceBuffer{3, C, FT}},
+        f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr,
+        grid::UniformGrid{3, FT}, lat::VelocitySet{3, Q, FT},
+        cparams::CompressibleParams{3, C, FT, HasMHD, SplitB0},
+        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
+    ) where {Q, C, FT, HasMHD, SplitB0}
+    h = grid.halo
+    N_ax = grid.N[axis]
+    t1, t2 = axis == 1 ? (2, 3) : (axis == 2 ? (1, 3) : (1, 2))
+    N1_tot, N2_tot = grid.N_tot[t1], grid.N_tot[t2]
+    k0 = side == 1 ? 0 : (h + N_ax)
+    dv = bc.profile.dev_view
+    if !use_ka && backend isa CPU && f_src isa Array
+        args = (f_src, B0_arr, dv, lat, cparams, h, k0, axis, N1_tot)
+        @_cpu_batch for lin in 1:(N1_tot * N2_tot)
+            k1 = mod1(lin, args[9])
+            k2 = fld1(lin, args[9])
+            rho_in, u_in, p_in, B_in, _ = _inflow_at(args[3], k1, k2, vc)
+            for g in 1:args[6]
+                Ig = _make_ci_3d(args[8], args[7] + g, k1, k2)
+                B0_vec = (HasMHD && SplitB0) ? _read_u_vec(args[2], Ig, vc) : zero(SVector{C, FT})
+                _write_mag_eq_cell!(args[1], Ig, _vec_eq_cell(args[4], rho_in, u_in, p_in, B_in, B0_vec, args[5]))
+            end
+        end
+    else
+        k = _tv_vec_3d_kernel!(backend)
+        k(f_src, B0_arr, dv, lat, cparams, h, N_ax, axis, side, vc; ndrange = (N1_tot, N2_tot))
+    end
+    return nothing
+end
+
+# --- Magnetic g_src (1D, 2D, 3D, with/without B0_arr & GLM) ---
+@inline _tv_read_b0(::Nothing, ::CartesianIndex, ::Val{C}, ::Type{FT}) where {C, FT} = zero(SVector{C, FT})
+@inline _tv_read_b0(B0_arr, Ig::CartesianIndex, vc::Val{C}, ::Type{FT}) where {C, FT} =
+    isempty(B0_arr) ? zero(SVector{C, FT}) : _read_u_vec(B0_arr, Ig, vc)
+
+@kernel function _tv_mag_1d_kernel!(
+        g_src, @Const(B0_arr), dv::InflowDevView{1, C, FT}, lat_m::VelocitySet{1, Qm, FT},
+        k0::Int, ch2::FT, u_shift::SVector{C, FT}, vc::Val{C}, vc_mag::Val{C_mag},
+    ) where {Qm, C, C_mag, FT}
+    g = @index(Global, Linear)
+    Ig = CartesianIndex(k0 + g)
+    _, u_in, _, B_in, psi_in = _inflow_at(dv, 1, 1, vc)
+    B0_vec = _tv_read_b0(B0_arr, Ig, vc, FT)
+    _write_mag_eq_cell!(g_src, Ig, _tv_mag_cell(lat_m, u_in, B_in, psi_in, B0_vec, vc_mag, ch2, u_shift))
+end
+
+@kernel function _tv_mag_2d_kernel!(
+        g_src, @Const(B0_arr), dv::InflowDevView{2, C, FT}, lat_m::VelocitySet{2, Qm, FT},
+        h::Int, N_ax::Int, axis::Int, side::Int, ch2::FT, u_shift::SVector{C, FT},
+        vc::Val{C}, vc_mag::Val{C_mag},
+    ) where {Qm, C, C_mag, FT}
+    kt = @index(Global, Linear)
+    k0 = side == 1 ? 0 : (h + N_ax)
+    _, u_in, _, B_in, psi_in = _inflow_at(dv, kt, 1, vc)
+    @inbounds for g in 1:h
+        Ig = _make_ci_2d(axis, k0 + g, kt)
+        B0_vec = _tv_read_b0(B0_arr, Ig, vc, FT)
+        _write_mag_eq_cell!(g_src, Ig, _tv_mag_cell(lat_m, u_in, B_in, psi_in, B0_vec, vc_mag, ch2, u_shift))
+    end
+end
+
+@kernel function _tv_mag_3d_kernel!(
+        g_src, @Const(B0_arr), dv::InflowDevView{3, C, FT}, lat_m::VelocitySet{3, Qm, FT},
+        h::Int, N_ax::Int, axis::Int, side::Int, ch2::FT, u_shift::SVector{C, FT},
+        vc::Val{C}, vc_mag::Val{C_mag},
+    ) where {Qm, C, C_mag, FT}
+    k1, k2 = @index(Global, NTuple)
+    k0 = side == 1 ? 0 : (h + N_ax)
+    _, u_in, _, B_in, psi_in = _inflow_at(dv, k1, k2, vc)
+    @inbounds for g in 1:h
+        Ig = _make_ci_3d(axis, k0 + g, k1, k2)
+        B0_vec = _tv_read_b0(B0_arr, Ig, vc, FT)
+        _write_mag_eq_cell!(g_src, Ig, _tv_mag_cell(lat_m, u_in, B_in, psi_in, B0_vec, vc_mag, ch2, u_shift))
+    end
+end
+
+function _apply_tv_mag_face!(
+        dv::InflowDevView{1, C, FT}, g_src, B0_arr, grid::UniformGrid{1, FT}, lat_m::VelocitySet{1, Qm, FT},
+        axis::Int, side::Int, vc::Val{C}, vc_mag::Val{C_mag}, backend, use_ka::Bool,
+        ch2::FT, u_shift::SVector{C, FT},
+    ) where {Qm, C, C_mag, FT}
+    h = grid.halo
+    k0 = side == 1 ? 0 : (h + grid.N[1])
+    if !use_ka && backend isa CPU && g_src isa Array
+        _, u_in, _, B_in, psi_in = _inflow_at(dv, 1, 1, vc)
+        for g in 1:h
+            Ig = CartesianIndex(k0 + g)
+            B0_vec = _tv_read_b0(B0_arr, Ig, vc, FT)
+            _write_mag_eq_cell!(g_src, Ig, _tv_mag_cell(lat_m, u_in, B_in, psi_in, B0_vec, vc_mag, ch2, u_shift))
+        end
+    else
+        k = _tv_mag_1d_kernel!(backend)
+        k(g_src, B0_arr, dv, lat_m, k0, ch2, u_shift, vc, vc_mag; ndrange = (h,))
+    end
+    return nothing
+end
+
+function _apply_tv_mag_face!(
+        dv::InflowDevView{2, C, FT}, g_src, B0_arr, grid::UniformGrid{2, FT}, lat_m::VelocitySet{2, Qm, FT},
+        axis::Int, side::Int, vc::Val{C}, vc_mag::Val{C_mag}, backend, use_ka::Bool,
+        ch2::FT, u_shift::SVector{C, FT},
+    ) where {Qm, C, C_mag, FT}
+    h = grid.halo
+    N_ax = grid.N[axis]
+    t_ax = axis == 1 ? 2 : 1
+    Nt_tot = grid.N_tot[t_ax]
+    k0 = side == 1 ? 0 : (h + N_ax)
+    if !use_ka && backend isa CPU && g_src isa Array
+        args = (g_src, B0_arr, dv, lat_m, h, k0, axis, ch2, u_shift)
+        @_cpu_batch for kt in 1:Nt_tot
+            _, u_in, _, B_in, psi_in = _inflow_at(args[3], kt, 1, vc)
+            for g in 1:args[5]
+                Ig = _make_ci_2d(args[7], args[6] + g, kt)
+                B0_vec = _tv_read_b0(args[2], Ig, vc, FT)
+                _write_mag_eq_cell!(args[1], Ig, _tv_mag_cell(args[4], u_in, B_in, psi_in, B0_vec, vc_mag, args[8], args[9]))
+            end
+        end
+    else
+        k = _tv_mag_2d_kernel!(backend)
+        k(g_src, B0_arr, dv, lat_m, h, N_ax, axis, side, ch2, u_shift, vc, vc_mag; ndrange = (Nt_tot,))
+    end
+    return nothing
+end
+
+function _apply_tv_mag_face!(
+        dv::InflowDevView{3, C, FT}, g_src, B0_arr, grid::UniformGrid{3, FT}, lat_m::VelocitySet{3, Qm, FT},
+        axis::Int, side::Int, vc::Val{C}, vc_mag::Val{C_mag}, backend, use_ka::Bool,
+        ch2::FT, u_shift::SVector{C, FT},
+    ) where {Qm, C, C_mag, FT}
+    h = grid.halo
+    N_ax = grid.N[axis]
+    t1, t2 = axis == 1 ? (2, 3) : (axis == 2 ? (1, 3) : (1, 2))
+    N1_tot, N2_tot = grid.N_tot[t1], grid.N_tot[t2]
+    k0 = side == 1 ? 0 : (h + N_ax)
+    if !use_ka && backend isa CPU && g_src isa Array
+        args = (g_src, B0_arr, dv, lat_m, h, k0, axis, N1_tot, ch2, u_shift)
+        @_cpu_batch for lin in 1:(N1_tot * N2_tot)
+            k1 = mod1(lin, args[8])
+            k2 = fld1(lin, args[8])
+            _, u_in, _, B_in, psi_in = _inflow_at(args[3], k1, k2, vc)
+            for g in 1:args[5]
+                Ig = _make_ci_3d(args[7], args[6] + g, k1, k2)
+                B0_vec = _tv_read_b0(args[2], Ig, vc, FT)
+                _write_mag_eq_cell!(args[1], Ig, _tv_mag_cell(args[4], u_in, B_in, psi_in, B0_vec, vc_mag, args[9], args[10]))
+            end
+        end
+    else
+        k = _tv_mag_3d_kernel!(backend)
+        k(g_src, B0_arr, dv, lat_m, h, N_ax, axis, side, ch2, u_shift, vc, vc_mag; ndrange = (N1_tot, N2_tot))
+    end
+    return nothing
+end
+
+function _apply_face_mag_bc!(
+        bc::SupersonicInflowBoundary{C, FT, <:InflowFaceBuffer{1, C, FT}},
+        g_src, grid::UniformGrid{1, FT}, lat_m::VelocitySet{1, Qm, FT},
+        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool;
+        ch2::FT = lat_m.cs2, u_shift::SVector{C, FT} = zero(SVector{C, FT}), B0_arr = nothing,
+    ) where {Qm, FT, C}
+    C_mag = size(g_src, 3)
+    if C_mag > C
+        _apply_tv_mag_face!(bc.profile.dev_view, g_src, B0_arr, grid, lat_m, axis, side, vc, Val(C + 1), backend, use_ka, ch2, u_shift)
+    else
+        _apply_tv_mag_face!(bc.profile.dev_view, g_src, B0_arr, grid, lat_m, axis, side, vc, vc, backend, use_ka, ch2, u_shift)
+    end
+    return nothing
+end
+
+function _apply_face_mag_bc!(
+        bc::SupersonicInflowBoundary{C, FT, <:InflowFaceBuffer{2, C, FT}},
+        g_src, grid::UniformGrid{2, FT}, lat_m::VelocitySet{2, Qm, FT},
+        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool;
+        ch2::FT = lat_m.cs2, u_shift::SVector{C, FT} = zero(SVector{C, FT}), B0_arr = nothing,
+    ) where {Qm, FT, C}
+    C_mag = size(g_src, 4)
+    if C_mag > C
+        _apply_tv_mag_face!(bc.profile.dev_view, g_src, B0_arr, grid, lat_m, axis, side, vc, Val(C + 1), backend, use_ka, ch2, u_shift)
+    else
+        _apply_tv_mag_face!(bc.profile.dev_view, g_src, B0_arr, grid, lat_m, axis, side, vc, vc, backend, use_ka, ch2, u_shift)
+    end
+    return nothing
+end
+
+function _apply_face_mag_bc!(
+        bc::SupersonicInflowBoundary{C, FT, <:InflowFaceBuffer{3, C, FT}},
+        g_src, grid::UniformGrid{3, FT}, lat_m::VelocitySet{3, Qm, FT},
+        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool;
+        ch2::FT = lat_m.cs2, u_shift::SVector{C, FT} = zero(SVector{C, FT}), B0_arr = nothing,
+    ) where {Qm, FT, C}
+    C_mag = size(g_src, 5)
+    if C_mag > C
+        _apply_tv_mag_face!(bc.profile.dev_view, g_src, B0_arr, grid, lat_m, axis, side, vc, Val(C + 1), backend, use_ka, ch2, u_shift)
+    else
+        _apply_tv_mag_face!(bc.profile.dev_view, g_src, B0_arr, grid, lat_m, axis, side, vc, vc, backend, use_ka, ch2, u_shift)
+    end
+    return nothing
+end
+
+# --- Macroscopic fields (rho, u, p, T, B, psi) ---
+@kernel function _tv_macro_1d_kernel!(
+        rho_arr, u_arr, p_arr, T_arr, B_arr, dv::InflowDevView{1, C, FT},
+        cparams::CompressibleParams{1, C, FT, HasMHD}, k0::Int, vc::Val{C},
+    ) where {C, FT, HasMHD}
+    g = @index(Global, Linear)
+    Ig = CartesianIndex(k0 + g)
+    rho_in, u_in, p_in, B_in, _ = _inflow_at(dv, 1, 1, vc)
+    _set_scalar!(rho_arr, Ig, rho_in)
+    _set_scalar!(p_arr, Ig, p_in)
+    _set_scalar!(T_arr, Ig, p_in / (rho_in * cparams.R_gas))
+    _write_vec_cell!(u_arr, Ig, u_in)
+    HasMHD && _write_vec_cell!(B_arr, Ig, B_in)
+end
+
+@kernel function _tv_macro_2d_kernel!(
+        rho_arr, u_arr, p_arr, T_arr, B_arr, dv::InflowDevView{2, C, FT},
+        cparams::CompressibleParams{2, C, FT, HasMHD}, h::Int, N_ax::Int, axis::Int, side::Int, vc::Val{C},
+    ) where {C, FT, HasMHD}
+    kt = @index(Global, Linear)
+    k0 = side == 1 ? 0 : (h + N_ax)
+    rho_in, u_in, p_in, B_in, _ = _inflow_at(dv, kt, 1, vc)
+    T_in = p_in / (rho_in * cparams.R_gas)
+    @inbounds for g in 1:h
+        Ig = _make_ci_2d(axis, k0 + g, kt)
+        _set_scalar!(rho_arr, Ig, rho_in)
+        _set_scalar!(p_arr, Ig, p_in)
+        _set_scalar!(T_arr, Ig, T_in)
+        _write_vec_cell!(u_arr, Ig, u_in)
+        HasMHD && _write_vec_cell!(B_arr, Ig, B_in)
+    end
+end
+
+@kernel function _tv_macro_3d_kernel!(
+        rho_arr, u_arr, p_arr, T_arr, B_arr, dv::InflowDevView{3, C, FT},
+        cparams::CompressibleParams{3, C, FT, HasMHD}, h::Int, N_ax::Int, axis::Int, side::Int, vc::Val{C},
+    ) where {C, FT, HasMHD}
+    k1, k2 = @index(Global, NTuple)
+    k0 = side == 1 ? 0 : (h + N_ax)
+    rho_in, u_in, p_in, B_in, _ = _inflow_at(dv, k1, k2, vc)
+    T_in = p_in / (rho_in * cparams.R_gas)
+    @inbounds for g in 1:h
+        Ig = _make_ci_3d(axis, k0 + g, k1, k2)
+        _set_scalar!(rho_arr, Ig, rho_in)
+        _set_scalar!(p_arr, Ig, p_in)
+        _set_scalar!(T_arr, Ig, T_in)
+        _write_vec_cell!(u_arr, Ig, u_in)
+        HasMHD && _write_vec_cell!(B_arr, Ig, B_in)
+    end
+end
+
+function _apply_face_comp_macro_bc!(
+        bc::SupersonicInflowBoundary{C, FT, <:InflowFaceBuffer{1, C, FT}},
+        rho_arr, u_arr, p_arr, T_arr, B_arr,
+        grid::UniformGrid{1, FT}, cparams::CompressibleParams{1, C, FT, HasMHD},
+        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
+    ) where {C, FT, HasMHD}
+    h = grid.halo
+    k0 = side == 1 ? 0 : (h + grid.N[1])
+    dv = bc.profile.dev_view
+    if !use_ka && backend isa CPU && rho_arr isa Array
+        rho_in, u_in, p_in, B_in, _ = _inflow_at(dv, 1, 1, vc)
+        T_in = p_in / (rho_in * cparams.R_gas)
+        for g in 1:h
+            Ig = CartesianIndex(k0 + g)
+            _set_scalar!(rho_arr, Ig, rho_in)
+            _set_scalar!(p_arr, Ig, p_in)
+            _set_scalar!(T_arr, Ig, T_in)
+            _write_vec_cell!(u_arr, Ig, u_in)
+            HasMHD && _write_vec_cell!(B_arr, Ig, B_in)
+        end
+    else
+        k = _tv_macro_1d_kernel!(backend)
+        k(rho_arr, u_arr, p_arr, T_arr, B_arr, dv, cparams, k0, vc; ndrange = (h,))
+    end
+    return nothing
+end
+
+function _apply_face_comp_macro_bc!(
+        bc::SupersonicInflowBoundary{C, FT, <:InflowFaceBuffer{2, C, FT}},
+        rho_arr, u_arr, p_arr, T_arr, B_arr,
+        grid::UniformGrid{2, FT}, cparams::CompressibleParams{2, C, FT, HasMHD},
+        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
+    ) where {C, FT, HasMHD}
+    h = grid.halo
+    N_ax = grid.N[axis]
+    t_ax = axis == 1 ? 2 : 1
+    Nt_tot = grid.N_tot[t_ax]
+    k0 = side == 1 ? 0 : (h + N_ax)
+    dv = bc.profile.dev_view
+    if !use_ka && backend isa CPU && rho_arr isa Array
+        args = (rho_arr, u_arr, p_arr, T_arr, B_arr, dv, cparams, h, k0, axis)
+        @_cpu_batch for kt in 1:Nt_tot
+            rho_in, u_in, p_in, B_in, _ = _inflow_at(args[6], kt, 1, vc)
+            T_in = p_in / (rho_in * args[7].R_gas)
+            for g in 1:args[8]
+                Ig = _make_ci_2d(args[10], args[9] + g, kt)
+                _set_scalar!(args[1], Ig, rho_in)
+                _set_scalar!(args[3], Ig, p_in)
+                _set_scalar!(args[4], Ig, T_in)
+                _write_vec_cell!(args[2], Ig, u_in)
+                HasMHD && _write_vec_cell!(args[5], Ig, B_in)
+            end
+        end
+    else
+        k = _tv_macro_2d_kernel!(backend)
+        k(rho_arr, u_arr, p_arr, T_arr, B_arr, dv, cparams, h, N_ax, axis, side, vc; ndrange = (Nt_tot,))
+    end
+    return nothing
+end
+
+function _apply_face_comp_macro_bc!(
+        bc::SupersonicInflowBoundary{C, FT, <:InflowFaceBuffer{3, C, FT}},
+        rho_arr, u_arr, p_arr, T_arr, B_arr,
+        grid::UniformGrid{3, FT}, cparams::CompressibleParams{3, C, FT, HasMHD},
+        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
+    ) where {C, FT, HasMHD}
+    h = grid.halo
+    N_ax = grid.N[axis]
+    t1, t2 = axis == 1 ? (2, 3) : (axis == 2 ? (1, 3) : (1, 2))
+    N1_tot, N2_tot = grid.N_tot[t1], grid.N_tot[t2]
+    k0 = side == 1 ? 0 : (h + N_ax)
+    dv = bc.profile.dev_view
+    if !use_ka && backend isa CPU && rho_arr isa Array
+        args = (rho_arr, u_arr, p_arr, T_arr, B_arr, dv, cparams, h, k0, axis, N1_tot)
+        @_cpu_batch for lin in 1:(N1_tot * N2_tot)
+            k1 = mod1(lin, args[11])
+            k2 = fld1(lin, args[11])
+            rho_in, u_in, p_in, B_in, _ = _inflow_at(args[6], k1, k2, vc)
+            T_in = p_in / (rho_in * args[7].R_gas)
+            for g in 1:args[8]
+                Ig = _make_ci_3d(args[10], args[9] + g, k1, k2)
+                _set_scalar!(args[1], Ig, rho_in)
+                _set_scalar!(args[3], Ig, p_in)
+                _set_scalar!(args[4], Ig, T_in)
+                _write_vec_cell!(args[2], Ig, u_in)
+                HasMHD && _write_vec_cell!(args[5], Ig, B_in)
+            end
+        end
+    else
+        k = _tv_macro_3d_kernel!(backend)
+        k(rho_arr, u_arr, p_arr, T_arr, B_arr, dv, cparams, h, N_ax, axis, side, vc; ndrange = (N1_tot, N2_tot))
+    end
+    return nothing
+end
+
+# --- GLM psi ghost fill ---
+@kernel function _tv_psi_1d_kernel!(psi_arr, dv::InflowDevView{1, C, FT}, k0::Int) where {C, FT}
+    g = @index(Global, Linear)
+    _set_scalar!(psi_arr, CartesianIndex(k0 + g), @inbounds(dv.psi[1]))
+end
+
+@kernel function _tv_psi_2d_kernel!(psi_arr, dv::InflowDevView{2, C, FT}, h::Int, N_ax::Int, axis::Int, side::Int) where {C, FT}
+    kt = @index(Global, Linear)
+    k0 = side == 1 ? 0 : (h + N_ax)
+    pv = @inbounds dv.psi[kt]
+    @inbounds for g in 1:h
+        _set_scalar!(psi_arr, _make_ci_2d(axis, k0 + g, kt), pv)
+    end
+end
+
+@kernel function _tv_psi_3d_kernel!(psi_arr, dv::InflowDevView{3, C, FT}, h::Int, N_ax::Int, axis::Int, side::Int) where {C, FT}
+    k1, k2 = @index(Global, NTuple)
+    k0 = side == 1 ? 0 : (h + N_ax)
+    pv = @inbounds dv.psi[k1, k2]
+    @inbounds for g in 1:h
+        _set_scalar!(psi_arr, _make_ci_3d(axis, k0 + g, k1, k2), pv)
+    end
+end
+
+function _apply_face_psi_bc!(
+        bc::SupersonicInflowBoundary{C, FT, <:InflowFaceBuffer{1, C, FT}},
+        psi_arr, grid::UniformGrid{1, FT}, axis::Int, side::Int, backend, use_ka::Bool,
+    ) where {C, FT}
+    h = grid.halo
+    k0 = side == 1 ? 0 : (h + grid.N[1])
+    dv = bc.profile.dev_view
+    if !use_ka && backend isa CPU && psi_arr isa Array
+        pv = @inbounds dv.psi[1]
+        for g in 1:h
+            _set_scalar!(psi_arr, CartesianIndex(k0 + g), pv)
+        end
+    else
+        k = _tv_psi_1d_kernel!(backend)
+        k(psi_arr, dv, k0; ndrange = (h,))
+    end
+    return nothing
+end
+
+function _apply_face_psi_bc!(
+        bc::SupersonicInflowBoundary{C, FT, <:InflowFaceBuffer{2, C, FT}},
+        psi_arr, grid::UniformGrid{2, FT}, axis::Int, side::Int, backend, use_ka::Bool,
+    ) where {C, FT}
+    h = grid.halo
+    N_ax = grid.N[axis]
+    t_ax = axis == 1 ? 2 : 1
+    Nt_tot = grid.N_tot[t_ax]
+    k0 = side == 1 ? 0 : (h + N_ax)
+    dv = bc.profile.dev_view
+    if !use_ka && backend isa CPU && psi_arr isa Array
+        args = (psi_arr, dv, h, k0, axis)
+        @_cpu_batch for kt in 1:Nt_tot
+            pv = @inbounds args[2].psi[kt]
+            for g in 1:args[3]
+                _set_scalar!(args[1], _make_ci_2d(args[5], args[4] + g, kt), pv)
+            end
+        end
+    else
+        k = _tv_psi_2d_kernel!(backend)
+        k(psi_arr, dv, h, N_ax, axis, side; ndrange = (Nt_tot,))
+    end
+    return nothing
+end
+
+function _apply_face_psi_bc!(
+        bc::SupersonicInflowBoundary{C, FT, <:InflowFaceBuffer{3, C, FT}},
+        psi_arr, grid::UniformGrid{3, FT}, axis::Int, side::Int, backend, use_ka::Bool,
+    ) where {C, FT}
+    h = grid.halo
+    N_ax = grid.N[axis]
+    t1, t2 = axis == 1 ? (2, 3) : (axis == 2 ? (1, 3) : (1, 2))
+    N1_tot, N2_tot = grid.N_tot[t1], grid.N_tot[t2]
+    k0 = side == 1 ? 0 : (h + N_ax)
+    dv = bc.profile.dev_view
+    if !use_ka && backend isa CPU && psi_arr isa Array
+        args = (psi_arr, dv, h, k0, axis, N1_tot)
+        @_cpu_batch for lin in 1:(N1_tot * N2_tot)
+            k1 = mod1(lin, args[6])
+            k2 = fld1(lin, args[6])
+            pv = @inbounds args[2].psi[k1, k2]
+            for g in 1:args[3]
+                _set_scalar!(args[1], _make_ci_3d(args[5], args[4] + g, k1, k2), pv)
+            end
+        end
+    else
+        k = _tv_psi_3d_kernel!(backend)
+        k(psi_arr, dv, h, N_ax, axis, side; ndrange = (N1_tot, N2_tot))
+    end
+    return nothing
+end
+
+# --- Velocity ghost fill ---
+@kernel function _tv_vel_1d_kernel!(u, dv::InflowDevView{1, C, FT}, k0::Int, vc::Val{C}) where {C, FT}
+    g = @index(Global, Linear)
+    _, u_in, _, _, _ = _inflow_at(dv, 1, 1, vc)
+    _write_vec_cell!(u, CartesianIndex(k0 + g), u_in)
+end
+
+@kernel function _tv_vel_2d_kernel!(u, dv::InflowDevView{2, C, FT}, h::Int, N_ax::Int, axis::Int, side::Int, vc::Val{C}) where {C, FT}
+    kt = @index(Global, Linear)
+    k0 = side == 1 ? 0 : (h + N_ax)
+    _, u_in, _, _, _ = _inflow_at(dv, kt, 1, vc)
+    @inbounds for g in 1:h
+        _write_vec_cell!(u, _make_ci_2d(axis, k0 + g, kt), u_in)
+    end
+end
+
+@kernel function _tv_vel_3d_kernel!(u, dv::InflowDevView{3, C, FT}, h::Int, N_ax::Int, axis::Int, side::Int, vc::Val{C}) where {C, FT}
+    k1, k2 = @index(Global, NTuple)
+    k0 = side == 1 ? 0 : (h + N_ax)
+    _, u_in, _, _, _ = _inflow_at(dv, k1, k2, vc)
+    @inbounds for g in 1:h
+        _write_vec_cell!(u, _make_ci_3d(axis, k0 + g, k1, k2), u_in)
+    end
+end
+
+function _apply_face_vel_bc!(
+        bc::SupersonicInflowBoundary{C, FT, <:InflowFaceBuffer{1, C, FT}},
+        u, grid::UniformGrid{1, FT}, axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
+    ) where {FT, C}
+    h = grid.halo
+    k0 = side == 1 ? 0 : (h + grid.N[1])
+    dv = bc.profile.dev_view
+    if !use_ka && backend isa CPU && u isa Array
+        _, u_in, _, _, _ = _inflow_at(dv, 1, 1, vc)
+        for g in 1:h
+            _write_vec_cell!(u, CartesianIndex(k0 + g), u_in)
+        end
+    else
+        k = _tv_vel_1d_kernel!(backend)
+        k(u, dv, k0, vc; ndrange = (h,))
+    end
+    return nothing
+end
+
+function _apply_face_vel_bc!(
+        bc::SupersonicInflowBoundary{C, FT, <:InflowFaceBuffer{2, C, FT}},
+        u, grid::UniformGrid{2, FT}, axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
+    ) where {FT, C}
+    h = grid.halo
+    N_ax = grid.N[axis]
+    t_ax = axis == 1 ? 2 : 1
+    Nt_tot = grid.N_tot[t_ax]
+    k0 = side == 1 ? 0 : (h + N_ax)
+    dv = bc.profile.dev_view
+    if !use_ka && backend isa CPU && u isa Array
+        args = (u, dv, h, k0, axis)
+        @_cpu_batch for kt in 1:Nt_tot
+            _, u_in, _, _, _ = _inflow_at(args[2], kt, 1, vc)
+            for g in 1:args[3]
+                _write_vec_cell!(args[1], _make_ci_2d(args[5], args[4] + g, kt), u_in)
+            end
+        end
+    else
+        k = _tv_vel_2d_kernel!(backend)
+        k(u, dv, h, N_ax, axis, side, vc; ndrange = (Nt_tot,))
+    end
+    return nothing
+end
+
+function _apply_face_vel_bc!(
+        bc::SupersonicInflowBoundary{C, FT, <:InflowFaceBuffer{3, C, FT}},
+        u, grid::UniformGrid{3, FT}, axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
+    ) where {FT, C}
+    h = grid.halo
+    N_ax = grid.N[axis]
+    t1, t2 = axis == 1 ? (2, 3) : (axis == 2 ? (1, 3) : (1, 2))
+    N1_tot, N2_tot = grid.N_tot[t1], grid.N_tot[t2]
+    k0 = side == 1 ? 0 : (h + N_ax)
+    dv = bc.profile.dev_view
+    if !use_ka && backend isa CPU && u isa Array
+        args = (u, dv, h, k0, axis, N1_tot)
+        @_cpu_batch for lin in 1:(N1_tot * N2_tot)
+            k1 = mod1(lin, args[6])
+            k2 = fld1(lin, args[6])
+            _, u_in, _, _, _ = _inflow_at(args[2], k1, k2, vc)
+            for g in 1:args[3]
+                _write_vec_cell!(args[1], _make_ci_3d(args[5], args[4] + g, k1, k2), u_in)
+            end
+        end
+    else
+        k = _tv_vel_3d_kernel!(backend)
+        k(u, dv, h, N_ax, axis, side, vc; ndrange = (N1_tot, N2_tot))
+    end
+    return nothing
+end
+
+# --- Hermite compressible hydro f_src, energy h_src, transverse phi_src ---
+@kernel function _tv_comp_pop_1d_kernel!(
+        pop_src, dv::InflowDevView{1, C, FT}, lat::VelocitySet{1, Q, FT},
+        cparams::CompressibleParams{1, C, FT, HasMHD}, k0::Int, vc::Val{C},
+    ) where {Q, C, FT, HasMHD}
+    g = @index(Global, Linear)
+    rho_in, u_in, p_in, B_in, _ = _inflow_at(dv, 1, 1, vc)
+    f_eq = _tv_hydro_eq_cell(lat, rho_in, u_in - cparams.U0_ft, p_in, B_in, cparams.inv_mu0, Val(HasMHD), Val(true))
+    _write_pop_vec_cell!(pop_src, CartesianIndex(k0 + g), f_eq)
+end
+
+@kernel function _tv_comp_pop_2d_kernel!(
+        pop_src, dv::InflowDevView{2, C, FT}, lat::VelocitySet{2, Q, FT},
+        cparams::CompressibleParams{2, C, FT, HasMHD}, h::Int, N_ax::Int, axis::Int, side::Int, vc::Val{C},
+    ) where {Q, C, FT, HasMHD}
+    kt = @index(Global, Linear)
+    k0 = side == 1 ? 0 : (h + N_ax)
+    rho_in, u_in, p_in, B_in, _ = _inflow_at(dv, kt, 1, vc)
+    f_eq = _tv_hydro_eq_cell(lat, rho_in, u_in - cparams.U0_ft, p_in, B_in, cparams.inv_mu0, Val(HasMHD), Val(true))
+    @inbounds for g in 1:h
+        _write_pop_vec_cell!(pop_src, _make_ci_2d(axis, k0 + g, kt), f_eq)
+    end
+end
+
+@kernel function _tv_comp_pop_3d_kernel!(
+        pop_src, dv::InflowDevView{3, C, FT}, lat::VelocitySet{3, Q, FT},
+        cparams::CompressibleParams{3, C, FT, HasMHD}, h::Int, N_ax::Int, axis::Int, side::Int, vc::Val{C},
+    ) where {Q, C, FT, HasMHD}
+    k1, k2 = @index(Global, NTuple)
+    k0 = side == 1 ? 0 : (h + N_ax)
+    rho_in, u_in, p_in, B_in, _ = _inflow_at(dv, k1, k2, vc)
+    f_eq = _tv_hydro_eq_cell(lat, rho_in, u_in - cparams.U0_ft, p_in, B_in, cparams.inv_mu0, Val(HasMHD), Val(true))
+    @inbounds for g in 1:h
+        _write_pop_vec_cell!(pop_src, _make_ci_3d(axis, k0 + g, k1, k2), f_eq)
+    end
+end
+
+function _apply_face_comp_pop_bc!(
+        bc::SupersonicInflowBoundary{C, FT, <:InflowFaceBuffer{1, C, FT}},
+        pop_src, rho_arr, u_arr, p_arr,
+        grid::UniformGrid{1, FT}, lat::VelocitySet{1, Q, FT},
+        cparams::CompressibleParams{1, C, FT, HasMHD}, axis::Int, side::Int,
+        vc::Val{C}, backend, use_ka::Bool,
+    ) where {Q, FT, C, HasMHD}
+    h = grid.halo
+    k0 = side == 1 ? 0 : (h + grid.N[1])
+    dv = bc.profile.dev_view
+    if !use_ka && backend isa CPU && pop_src isa Array
+        rho_in, u_in, p_in, B_in, _ = _inflow_at(dv, 1, 1, vc)
+        f_eq = _tv_hydro_eq_cell(lat, rho_in, u_in - cparams.U0_ft, p_in, B_in, cparams.inv_mu0, Val(HasMHD), Val(true))
+        for g in 1:h
+            _write_pop_vec_cell!(pop_src, CartesianIndex(k0 + g), f_eq)
+        end
+    else
+        k = _tv_comp_pop_1d_kernel!(backend)
+        k(pop_src, dv, lat, cparams, k0, vc; ndrange = (h,))
+    end
+    return nothing
+end
+
+function _apply_face_comp_pop_bc!(
+        bc::SupersonicInflowBoundary{C, FT, <:InflowFaceBuffer{2, C, FT}},
+        pop_src, rho_arr, u_arr, p_arr,
+        grid::UniformGrid{2, FT}, lat::VelocitySet{2, Q, FT},
+        cparams::CompressibleParams{2, C, FT, HasMHD}, axis::Int, side::Int,
+        vc::Val{C}, backend, use_ka::Bool,
+    ) where {Q, FT, C, HasMHD}
+    h = grid.halo
+    N_ax = grid.N[axis]
+    t_ax = axis == 1 ? 2 : 1
+    Nt_tot = grid.N_tot[t_ax]
+    k0 = side == 1 ? 0 : (h + N_ax)
+    dv = bc.profile.dev_view
+    if !use_ka && backend isa CPU && pop_src isa Array
+        args = (pop_src, dv, lat, cparams, h, k0, axis)
+        @_cpu_batch for kt in 1:Nt_tot
+            rho_in, u_in, p_in, B_in, _ = _inflow_at(args[2], kt, 1, vc)
+            f_eq = _tv_hydro_eq_cell(args[3], rho_in, u_in - args[4].U0_ft, p_in, B_in, args[4].inv_mu0, Val(HasMHD), Val(true))
+            for g in 1:args[5]
+                _write_pop_vec_cell!(args[1], _make_ci_2d(args[7], args[6] + g, kt), f_eq)
+            end
+        end
+    else
+        k = _tv_comp_pop_2d_kernel!(backend)
+        k(pop_src, dv, lat, cparams, h, N_ax, axis, side, vc; ndrange = (Nt_tot,))
+    end
+    return nothing
+end
+
+function _apply_face_comp_pop_bc!(
+        bc::SupersonicInflowBoundary{C, FT, <:InflowFaceBuffer{3, C, FT}},
+        pop_src, rho_arr, u_arr, p_arr,
+        grid::UniformGrid{3, FT}, lat::VelocitySet{3, Q, FT},
+        cparams::CompressibleParams{3, C, FT, HasMHD}, axis::Int, side::Int,
+        vc::Val{C}, backend, use_ka::Bool,
+    ) where {Q, FT, C, HasMHD}
+    h = grid.halo
+    N_ax = grid.N[axis]
+    t1, t2 = axis == 1 ? (2, 3) : (axis == 2 ? (1, 3) : (1, 2))
+    N1_tot, N2_tot = grid.N_tot[t1], grid.N_tot[t2]
+    k0 = side == 1 ? 0 : (h + N_ax)
+    dv = bc.profile.dev_view
+    if !use_ka && backend isa CPU && pop_src isa Array
+        args = (pop_src, dv, lat, cparams, h, k0, axis, N1_tot)
+        @_cpu_batch for lin in 1:(N1_tot * N2_tot)
+            k1 = mod1(lin, args[8])
+            k2 = fld1(lin, args[8])
+            rho_in, u_in, p_in, B_in, _ = _inflow_at(args[2], k1, k2, vc)
+            f_eq = _tv_hydro_eq_cell(args[3], rho_in, u_in - args[4].U0_ft, p_in, B_in, args[4].inv_mu0, Val(HasMHD), Val(true))
+            for g in 1:args[5]
+                _write_pop_vec_cell!(args[1], _make_ci_3d(args[7], args[6] + g, k1, k2), f_eq)
+            end
+        end
+    else
+        k = _tv_comp_pop_3d_kernel!(backend)
+        k(pop_src, dv, lat, cparams, h, N_ax, axis, side, vc; ndrange = (N1_tot, N2_tot))
+    end
+    return nothing
+end
+
+@kernel function _tv_energy_1d_kernel!(
+        h_src, @Const(B0_arr), dv::InflowDevView{1, C, FT}, lat::VelocitySet{1, Q, FT},
+        cparams::CompressibleParams{1, C, FT, HasMHD, SplitB0}, k0::Int, vc::Val{C},
+    ) where {Q, C, FT, HasMHD, SplitB0}
+    g = @index(Global, Linear)
+    Ig = CartesianIndex(k0 + g)
+    rho_in, u_in, p_in, B_in, _ = _inflow_at(dv, 1, 1, vc)
+    B0_vec = (HasMHD && SplitB0) ? _read_u_vec(B0_arr, Ig, vc) : zero(SVector{C, FT})
+    _write_pop_vec_cell!(h_src, Ig, _tv_energy_cell(lat, rho_in, u_in, p_in, B_in, B0_vec, cparams))
+end
+
+@kernel function _tv_energy_2d_kernel!(
+        h_src, @Const(B0_arr), dv::InflowDevView{2, C, FT}, lat::VelocitySet{2, Q, FT},
+        cparams::CompressibleParams{2, C, FT, HasMHD, SplitB0}, h::Int, N_ax::Int, axis::Int, side::Int, vc::Val{C},
+    ) where {Q, C, FT, HasMHD, SplitB0}
+    kt = @index(Global, Linear)
+    k0 = side == 1 ? 0 : (h + N_ax)
+    rho_in, u_in, p_in, B_in, _ = _inflow_at(dv, kt, 1, vc)
+    @inbounds for g in 1:h
+        Ig = _make_ci_2d(axis, k0 + g, kt)
+        B0_vec = (HasMHD && SplitB0) ? _read_u_vec(B0_arr, Ig, vc) : zero(SVector{C, FT})
+        _write_pop_vec_cell!(h_src, Ig, _tv_energy_cell(lat, rho_in, u_in, p_in, B_in, B0_vec, cparams))
+    end
+end
+
+@kernel function _tv_energy_3d_kernel!(
+        h_src, @Const(B0_arr), dv::InflowDevView{3, C, FT}, lat::VelocitySet{3, Q, FT},
+        cparams::CompressibleParams{3, C, FT, HasMHD, SplitB0}, h::Int, N_ax::Int, axis::Int, side::Int, vc::Val{C},
+    ) where {Q, C, FT, HasMHD, SplitB0}
+    k1, k2 = @index(Global, NTuple)
+    k0 = side == 1 ? 0 : (h + N_ax)
+    rho_in, u_in, p_in, B_in, _ = _inflow_at(dv, k1, k2, vc)
+    @inbounds for g in 1:h
+        Ig = _make_ci_3d(axis, k0 + g, k1, k2)
+        B0_vec = (HasMHD && SplitB0) ? _read_u_vec(B0_arr, Ig, vc) : zero(SVector{C, FT})
+        _write_pop_vec_cell!(h_src, Ig, _tv_energy_cell(lat, rho_in, u_in, p_in, B_in, B0_vec, cparams))
+    end
+end
+
+function _apply_face_energy_bc!(
+        bc::SupersonicInflowBoundary{C, FT, <:InflowFaceBuffer{1, C, FT}},
+        h_src, rho_arr, u_arr, p_arr, B_arr, B0_arr,
+        grid::UniformGrid{1, FT}, lat::VelocitySet{1, Q, FT},
+        cparams::CompressibleParams{1, C, FT, HasMHD, SplitB0},
+        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
+    ) where {Q, C, FT, HasMHD, SplitB0}
+    h = grid.halo
+    k0 = side == 1 ? 0 : (h + grid.N[1])
+    dv = bc.profile.dev_view
+    if !use_ka && backend isa CPU && h_src isa Array
+        rho_in, u_in, p_in, B_in, _ = _inflow_at(dv, 1, 1, vc)
+        for g in 1:h
+            Ig = CartesianIndex(k0 + g)
+            B0_vec = (HasMHD && SplitB0) ? _read_u_vec(B0_arr, Ig, vc) : zero(SVector{C, FT})
+            _write_pop_vec_cell!(h_src, Ig, _tv_energy_cell(lat, rho_in, u_in, p_in, B_in, B0_vec, cparams))
+        end
+    else
+        k = _tv_energy_1d_kernel!(backend)
+        k(h_src, B0_arr, dv, lat, cparams, k0, vc; ndrange = (h,))
+    end
+    return nothing
+end
+
+function _apply_face_energy_bc!(
+        bc::SupersonicInflowBoundary{C, FT, <:InflowFaceBuffer{2, C, FT}},
+        h_src, rho_arr, u_arr, p_arr, B_arr, B0_arr,
+        grid::UniformGrid{2, FT}, lat::VelocitySet{2, Q, FT},
+        cparams::CompressibleParams{2, C, FT, HasMHD, SplitB0},
+        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
+    ) where {Q, C, FT, HasMHD, SplitB0}
+    h = grid.halo
+    N_ax = grid.N[axis]
+    t_ax = axis == 1 ? 2 : 1
+    Nt_tot = grid.N_tot[t_ax]
+    k0 = side == 1 ? 0 : (h + N_ax)
+    dv = bc.profile.dev_view
+    if !use_ka && backend isa CPU && h_src isa Array
+        args = (h_src, B0_arr, dv, lat, cparams, h, k0, axis)
+        @_cpu_batch for kt in 1:Nt_tot
+            rho_in, u_in, p_in, B_in, _ = _inflow_at(args[3], kt, 1, vc)
+            for g in 1:args[6]
+                Ig = _make_ci_2d(args[8], args[7] + g, kt)
+                B0_vec = (HasMHD && SplitB0) ? _read_u_vec(args[2], Ig, vc) : zero(SVector{C, FT})
+                _write_pop_vec_cell!(args[1], Ig, _tv_energy_cell(args[4], rho_in, u_in, p_in, B_in, B0_vec, args[5]))
+            end
+        end
+    else
+        k = _tv_energy_2d_kernel!(backend)
+        k(h_src, B0_arr, dv, lat, cparams, h, N_ax, axis, side, vc; ndrange = (Nt_tot,))
+    end
+    return nothing
+end
+
+function _apply_face_energy_bc!(
+        bc::SupersonicInflowBoundary{C, FT, <:InflowFaceBuffer{3, C, FT}},
+        h_src, rho_arr, u_arr, p_arr, B_arr, B0_arr,
+        grid::UniformGrid{3, FT}, lat::VelocitySet{3, Q, FT},
+        cparams::CompressibleParams{3, C, FT, HasMHD, SplitB0},
+        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
+    ) where {Q, C, FT, HasMHD, SplitB0}
+    h = grid.halo
+    N_ax = grid.N[axis]
+    t1, t2 = axis == 1 ? (2, 3) : (axis == 2 ? (1, 3) : (1, 2))
+    N1_tot, N2_tot = grid.N_tot[t1], grid.N_tot[t2]
+    k0 = side == 1 ? 0 : (h + N_ax)
+    dv = bc.profile.dev_view
+    if !use_ka && backend isa CPU && h_src isa Array
+        args = (h_src, B0_arr, dv, lat, cparams, h, k0, axis, N1_tot)
+        @_cpu_batch for lin in 1:(N1_tot * N2_tot)
+            k1 = mod1(lin, args[9])
+            k2 = fld1(lin, args[9])
+            rho_in, u_in, p_in, B_in, _ = _inflow_at(args[3], k1, k2, vc)
+            for g in 1:args[6]
+                Ig = _make_ci_3d(args[8], args[7] + g, k1, k2)
+                B0_vec = (HasMHD && SplitB0) ? _read_u_vec(args[2], Ig, vc) : zero(SVector{C, FT})
+                _write_pop_vec_cell!(args[1], Ig, _tv_energy_cell(args[4], rho_in, u_in, p_in, B_in, B0_vec, args[5]))
+            end
+        end
+    else
+        k = _tv_energy_3d_kernel!(backend)
+        k(h_src, B0_arr, dv, lat, cparams, h, N_ax, axis, side, vc; ndrange = (N1_tot, N2_tot))
+    end
+    return nothing
+end
+
+@kernel function _tv_phi_1d_kernel!(
+        phi_src, @Const(B0_arr), dv::InflowDevView{1, C, FT}, lat_t::VelocitySet{1, Qt, FT},
+        inv_mu0::FT, u_shift::SVector{C, FT}, k0::Int, a_comp::Int, vc::Val{C},
+        vmhd::Val{HasMHD}, vsplit::Val{SplitB0},
+    ) where {Qt, C, FT, HasMHD, SplitB0}
+    g = @index(Global, Linear)
+    Ig = CartesianIndex(k0 + g)
+    rho_in, u_in, _, B_in, _ = _inflow_at(dv, 1, 1, vc)
+    u_tilde = u_in - u_shift
+    B0_vec = (HasMHD && SplitB0) ? _tv_read_b0(B0_arr, Ig, vc, FT) : zero(SVector{C, FT})
+    flux_a = compute_transverse_flux(
+        rho_in, @inbounds(u_tilde[a_comp]), u_tilde, @inbounds(B_in[a_comp]), B_in,
+        @inbounds(B0_vec[a_comp]), B0_vec, inv_mu0, Val(1), vmhd, vsplit,
+    )
+    rho_ua = rho_in * @inbounds(u_tilde[a_comp])
+    phi_eq = SVector{Qt, FT}(ntuple(k -> equilibrium_transverse(lat_t, k, rho_ua, flux_a), Val(Qt)))
+    _write_pop_vec_cell!(phi_src, Ig, phi_eq)
+end
+
+@kernel function _tv_phi_2d_kernel!(
+        phi_src, @Const(B0_arr), dv::InflowDevView{2, C, FT}, lat_t::VelocitySet{2, Qt, FT},
+        inv_mu0::FT, u_shift::SVector{C, FT}, h::Int, N_ax::Int, axis::Int, side::Int, a_comp::Int,
+        vc::Val{C}, vmhd::Val{HasMHD}, vsplit::Val{SplitB0},
+    ) where {Qt, C, FT, HasMHD, SplitB0}
+    kt = @index(Global, Linear)
+    k0 = side == 1 ? 0 : (h + N_ax)
+    rho_in, u_in, _, B_in, _ = _inflow_at(dv, kt, 1, vc)
+    u_tilde = u_in - u_shift
+    rho_ua = rho_in * @inbounds(u_tilde[a_comp])
+    @inbounds for g in 1:h
+        Ig = _make_ci_2d(axis, k0 + g, kt)
+        B0_vec = (HasMHD && SplitB0) ? _tv_read_b0(B0_arr, Ig, vc, FT) : zero(SVector{C, FT})
+        flux_a = compute_transverse_flux(
+            rho_in, u_tilde[a_comp], u_tilde, B_in[a_comp], B_in,
+            B0_vec[a_comp], B0_vec, inv_mu0, Val(2), vmhd, vsplit,
+        )
+        phi_eq = SVector{Qt, FT}(ntuple(k -> equilibrium_transverse(lat_t, k, rho_ua, flux_a), Val(Qt)))
+        _write_pop_vec_cell!(phi_src, Ig, phi_eq)
+    end
+end
+
+function _apply_face_phi_bc!(
+        bc::SupersonicInflowBoundary{C, FT, <:InflowFaceBuffer{1, C, FT}},
+        phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0::FT,
+        grid::UniformGrid{1, FT}, lat_t::VelocitySet{1, Qt, FT}, axis::Int, side::Int,
+        a_comp::Int, vc::Val{C}, vmhd::Val{HasMHD}, vsplit::Val{SplitB0}, backend, use_ka::Bool;
+        u_shift::SVector{C, FT} = zero(SVector{C, FT}),
+    ) where {Qt, FT, C, HasMHD, SplitB0}
+    h = grid.halo
+    k0 = side == 1 ? 0 : (h + grid.N[1])
+    dv = bc.profile.dev_view
+    if !use_ka && backend isa CPU && phi_src isa Array
+        rho_in, u_in, _, B_in, _ = _inflow_at(dv, 1, 1, vc)
+        u_tilde = u_in - u_shift
+        rho_ua = rho_in * @inbounds(u_tilde[a_comp])
+        for g in 1:h
+            Ig = CartesianIndex(k0 + g)
+            B0_vec = (HasMHD && SplitB0) ? _tv_read_b0(B0_arr, Ig, vc, FT) : zero(SVector{C, FT})
+            flux_a = compute_transverse_flux(
+                rho_in, @inbounds(u_tilde[a_comp]), u_tilde, @inbounds(B_in[a_comp]), B_in,
+                @inbounds(B0_vec[a_comp]), B0_vec, inv_mu0, Val(1), vmhd, vsplit,
+            )
+            phi_eq = SVector{Qt, FT}(ntuple(k -> equilibrium_transverse(lat_t, k, rho_ua, flux_a), Val(Qt)))
+            _write_pop_vec_cell!(phi_src, Ig, phi_eq)
+        end
+    else
+        k = _tv_phi_1d_kernel!(backend)
+        k(phi_src, B0_arr, dv, lat_t, inv_mu0, u_shift, k0, a_comp, vc, vmhd, vsplit; ndrange = (h,))
+    end
+    return nothing
+end
+
+function _apply_face_phi_bc!(
+        bc::SupersonicInflowBoundary{C, FT, <:InflowFaceBuffer{2, C, FT}},
+        phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0::FT,
+        grid::UniformGrid{2, FT}, lat_t::VelocitySet{2, Qt, FT}, axis::Int, side::Int,
+        a_comp::Int, vc::Val{C}, vmhd::Val{HasMHD}, vsplit::Val{SplitB0}, backend, use_ka::Bool;
+        u_shift::SVector{C, FT} = zero(SVector{C, FT}),
+    ) where {Qt, FT, C, HasMHD, SplitB0}
+    h = grid.halo
+    N_ax = grid.N[axis]
+    t_ax = axis == 1 ? 2 : 1
+    Nt_tot = grid.N_tot[t_ax]
+    k0 = side == 1 ? 0 : (h + N_ax)
+    dv = bc.profile.dev_view
+    if !use_ka && backend isa CPU && phi_src isa Array
+        args = (phi_src, B0_arr, dv, lat_t, inv_mu0, u_shift, h, k0, axis, a_comp)
+        @_cpu_batch for kt in 1:Nt_tot
+            rho_in, u_in, _, B_in, _ = _inflow_at(args[3], kt, 1, vc)
+            u_tilde = u_in - args[6]
+            rho_ua = rho_in * @inbounds(u_tilde[args[10]])
+            for g in 1:args[7]
+                Ig = _make_ci_2d(args[9], args[8] + g, kt)
+                B0_vec = (HasMHD && SplitB0) ? _tv_read_b0(args[2], Ig, vc, FT) : zero(SVector{C, FT})
+                flux_a = compute_transverse_flux(
+                    rho_in, @inbounds(u_tilde[args[10]]), u_tilde, @inbounds(B_in[args[10]]), B_in,
+                    @inbounds(B0_vec[args[10]]), B0_vec, args[5], Val(2), vmhd, vsplit,
+                )
+                phi_eq = SVector{Qt, FT}(ntuple(k -> equilibrium_transverse(args[4], k, rho_ua, flux_a), Val(Qt)))
+                _write_pop_vec_cell!(args[1], Ig, phi_eq)
+            end
+        end
+    else
+        k = _tv_phi_2d_kernel!(backend)
+        k(phi_src, B0_arr, dv, lat_t, inv_mu0, u_shift, h, N_ax, axis, side, a_comp, vc, vmhd, vsplit; ndrange = (Nt_tot,))
     end
     return nothing
 end

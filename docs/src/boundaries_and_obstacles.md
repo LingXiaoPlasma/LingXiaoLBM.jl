@@ -14,7 +14,7 @@
 | `ThermalWallBoundary(; u_wall, T_wall, adiabatic=false)` | Isothermal or adiabatic wall closure for compressible `h_i` and macroscopic temperature `T` halos |
 | `RegularizedInflowBoundary(u_in)` | Zou-He / regularized non-equilibrium reconstruction for prescribed velocity inflow (spatially varying function or constant vector) |
 | `RegularizedOutflowBoundary(; rho_out=1.0)` | Fixed static density / pressure open outflow with regularized populations |
-| `SupersonicInflowBoundary(rho, u, p; B_in, ...)` | Dirichlet compressible hydrodynamic & magnetic inflow |
+| `SupersonicInflowBoundary(rho, u, p; B_in, ...)` / `SupersonicInflowBoundary(profile; ...)` | Static or time-varying `(x, t)` Dirichlet compressible hydrodynamic & magnetic inflow (`update_inflow_bcs!`) |
 | `ExtrapolationOutflowBoundary(; sponge_width=0, sigma_sponge=0.0)` | Zero-gradient open extrapolation with optional viscous absorbing sponge layer |
 | `InsulatingWallBoundary(B_wall; u_wall)` | Halfway fluid no-slip + anti-bounce-back Dirichlet magnetic wall (alias `PrescribedBWallBoundary`) |
 | `ConductingWallBoundary(u_wall; Bn_wall=0.0)` | Normal magnetic Dirichlet $B_n = B_{n,\text{wall}}$ + tangential zero-gradient ($\partial_n B_t = 0$) |
@@ -25,7 +25,7 @@ Solid obstacles are defined analytically or from voxel masks via signed distance
 
 - **Analytic primitives:** `CylinderObstacle` (2D disk / 3D finite or infinite cylinder), `SphereObstacle`, `BoxObstacle`, `EllipsoidObstacle`.
 - **Custom & boolean bodies:** `MaskObstacle` (arbitrary boolean array), `CustomSDFObstacle` (user `sdf(x)` function), and `UnionObstacle` (`CompositeObstacle`) combining multiple bodies via $\phi(\mathbf{x}) = \min_m \phi_m(\mathbf{x})$.
-- **Moving/rotating & thermal/magnetic walls:** All primitives support translational `velocity`, angular rotation `omega`, `thermal_bc ∈ (:adiabatic, :isothermal)` with `T_wall`, and `magnetic_bc ∈ (:insulating, :prescribed_B, :conducting, :neumann)` with `B_wall`.
+- **Moving/rotating, thermal, magnetic & reservoir walls:** All primitives support translational `velocity`, angular rotation `omega`, `thermal_bc ∈ (:adiabatic, :isothermal)` with `T_wall`, and `magnetic_bc ∈ (:insulating, :prescribed_B, :conducting, :neumann)` with `B_wall`. `CylinderObstacle` and `SphereObstacle` also support `hydro_bc ∈ (:no_slip, :magnetosphere_inner)` (alias `:reservoir`) with `rho_wall` and `p_wall` for absorbing inner-magnetosphere equilibrium reservoir shells under `compressible = true, compressible_scheme = :vectorial` (`obstacle_hydro_bc`).
 
 ## 3. Sparse `BoundaryLinkList`, Bouzidi Curved Walls & Forces
 

@@ -526,6 +526,51 @@ end
             )
             init_fields!(sim_v3; rho = 1.0, u = (0.18, 0.0, 0.0), p = 0.002, B = (0.0, 0.0, 0.02))
             @test _measure_step_alloc(sim_v3) == 0
+
+            # Stage 1: Time-varying SupersonicInflowBoundary + :magnetosphere_inner reservoir BC (0 B)
+            obs2_res = CylinderObstacle(
+                (-0.3, 0.0), 0.25;
+                hydro_bc = :magnetosphere_inner, rho_wall = 1.0, p_wall = 0.002,
+                magnetic_bc = :conducting,
+            )
+            bcs2_tv = DomainBoundaries(
+                2;
+                faces = (
+                    SupersonicInflowBoundary(
+                        (x, t) -> (
+                            rho = 1.0 + 0.05 * sin(0.2 * t + x[2]),
+                            u = (0.2, 0.0),
+                            p = 0.002,
+                            B = (0.0, 0.02 * cos(0.1 * t)),
+                        );
+                        dim = 2, n_comp = 2,
+                    ),
+                    ExtrapolationOutflowBoundary(),
+                    ExtrapolationOutflowBoundary(),
+                    ExtrapolationOutflowBoundary(),
+                ),
+            )
+            sim_stage1_2d = Simulation(
+                CPU();
+                dim = 2,
+                n_comp = 2,
+                N = (16, 12),
+                bounds = ((-1.0, 1.0), (-0.75, 0.75)),
+                bcs = bcs2_tv,
+                mhd = true,
+                tau_g = 0.55,
+                mu_visc = 0.002,
+                compressible = true,
+                compressible_scheme = :vectorial,
+                boris_cA = 0.35,
+                gamma = 5 / 3,
+                glm = true,
+                shock_sensor = true,
+                field_splitting = LineDipole2D((0.0, -0.3 * 0.25^2), (-0.3, 0.0); r_min = 0.08),
+                obstacles = obs2_res,
+            )
+            init_fields!(sim_stage1_2d; rho = 1.0, u = (0.2, 0.0), p = 0.002, B = (0.0, 0.02))
+            @test _measure_step_alloc(sim_stage1_2d) == 0
         end
     end
 end

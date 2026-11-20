@@ -613,6 +613,79 @@ function _run_cuda_device_tests(cuda_mod)
             end
         end
 
+        # 10. 2D2C Stage 1: Time-Varying SupersonicInflowBoundary + :magnetosphere_inner Reservoir BC
+        let
+            build10(be) = begin
+                r_cyl = FT(0.25)
+                r_cav = FT(0.55)
+                p_inf = FT(0.002)
+                dip = LineDipole2D((FT(0), -FT(0.4) * r_cyl^2), (FT(-0.2), FT(0)); r_min = FT(0.08), FT = FT)
+                obs = CylinderObstacle(
+                    (FT(-0.2), FT(0)), r_cyl;
+                    hydro_bc = :magnetosphere_inner, rho_wall = FT(1.0), p_wall = p_inf,
+                    magnetic_bc = :conducting, FT = FT,
+                )
+                bcs = DomainBoundaries(
+                    2;
+                    faces = (
+                        SupersonicInflowBoundary(
+                            (x, t) -> begin
+                                ramp = FT(0.5) * (FT(1) + tanh((FT(t) - FT(3)) / FT(2)))
+                                rho_t = FT(1) + FT(0.2) * ramp * (FT(1) + FT(0.05) * sin(FT(2) * FT(pi) * FT(x[2])))
+                                By_t = FT(0.02) * (FT(1) - FT(2) * ramp)
+                                return (rho = rho_t, u = (FT(0.2), FT(0)), p = p_inf, B = (FT(0), By_t))
+                            end;
+                            dim = 2, n_comp = 2, FT = FT,
+                        ),
+                        ExtrapolationOutflowBoundary(; FT = FT),
+                        ExtrapolationOutflowBoundary(; FT = FT),
+                        ExtrapolationOutflowBoundary(; FT = FT),
+                    ),
+                )
+                s = Simulation(
+                    be;
+                    dim = 2,
+                    n_comp = 2,
+                    N = (24, 18),
+                    bounds = ((FT(-1), FT(1)), (FT(-0.75), FT(0.75))),
+                    bcs = bcs,
+                    mhd = true,
+                    tau_g = FT(0.54),
+                    mu_visc = FT(0.002),
+                    compressible = true,
+                    compressible_scheme = :vectorial,
+                    boris_cA = FT(0.35),
+                    tau_v = FT(0.52),
+                    gamma = FT(5 / 3),
+                    shock_sensor = true,
+                    glm = true,
+                    field_splitting = dip,
+                    obstacles = obs,
+                    use_ka_on_cpu = true,
+                    FT = FT,
+                )
+                init_fields!(
+                    s;
+                    rho = FT(1),
+                    u = x -> begin
+                        r = hypot(x[1] + FT(0.2), x[2])
+                        fac = clamp((r - r_cyl) / (r_cav - r_cyl), FT(0), FT(1))^2
+                        return (FT(0.2) * fac, FT(0))
+                    end,
+                    p = p_inf,
+                    B = (FT(0), FT(0.02)),
+                )
+                s
+            end
+            sc = build10(cpu)
+            sg = build10(gpu)
+            run_simulation!(sc; nsteps = 8)
+            run_simulation!(sg; nsteps = 8)
+            LBM.device_synchronize(gpu)
+            _compare_sim_parity(sc, sg, tol)
+            @test maximum(abs, compute_obstacle_force(sc) .- compute_obstacle_force(sg)) <= tol
+        end
+
         GC.gc(true)
         cuda_mod.reclaim()
     end

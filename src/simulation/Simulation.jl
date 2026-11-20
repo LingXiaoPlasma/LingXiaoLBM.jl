@@ -26,7 +26,8 @@ using ..Boundaries:
     apply_transverse_bcs!,
     apply_vectorial_hydro_bcs!,
     apply_velocity_bcs!,
-    materialize_bcs
+    materialize_bcs,
+    update_inflow_bcs!
 using ..Bouzidi:
     apply_obstacle_energy_bcs!,
     apply_obstacle_macro_bcs!,
@@ -489,6 +490,7 @@ function Simulation(
         ntuple(_ -> false, Val(6))
     end
     mask_sync_fn = (part !== nothing && comm !== nothing) ? (m -> exchange_bool_halos!(m, part, comm)) : nothing
+    R_gas_eff = compressible ? (R_gas === nothing ? lat.cs2 : FT(R_gas)) : lat.cs2
     obs_bundle = build_obstacle_bundle(
         obstacles, grid, lat, lat_t, lat_m, Val(C), mhd, field_splitting, global_periodic, backend;
         mode = obstacle_mode,
@@ -497,7 +499,14 @@ function Simulation(
         global_origin = part !== nothing ? part.global_origin : grid.origin,
         index_offset = part !== nothing ? part.index_offset : ntuple(_ -> 0, Val(D)),
         mask_sync_fn = mask_sync_fn,
+        R_gas = R_gas_eff,
     )
+    if !compressible && any(f -> f isa SupersonicInflowBoundary && f.profile !== nothing, bcs_raw.faces)
+        throw(ArgumentError("Time-varying SupersonicInflowBoundary(profile) requires compressible = true; use RegularizedInflowBoundary for isothermal flows."))
+    end
+    if obs_bundle !== nothing && any(o -> hasproperty(o, :hydro_bc) && o.hydro_bc === :magnetosphere_inner, obs_bundle.obstacles) && !(compressible && is_vec)
+        throw(ArgumentError("hydro_bc = :magnetosphere_inner requires compressible = true and compressible_scheme = :vectorial."))
+    end
     if obs_bundle !== nothing && any(!=(0), U0_vec)
         throw(ArgumentError("Internal obstacles require U0 == 0; nonzero Galilean shift U0=$U0_vec is incompatible with fixed geometry."))
     end
@@ -1111,6 +1120,7 @@ function init_fields!(
         )
     end
 
+    update_inflow_bcs!(sim.bcs, grid, sim.t, Val(C), sim.backend)
     if is_vec
         apply_vectorial_hydro_bcs!(
             f_src, fields.rho, fields.u, fields.p, fields.B, fields.B0, grid, lat, sim.bcs, cparams,
@@ -1238,6 +1248,7 @@ function _step_compressible!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
     g_src = HasMHD ? active_src(sim.state.g, sim.parity) : nothing
 
     @optional_timeit sim.timer "comp_bcs" begin
+        update_inflow_bcs!(sim.bcs, grid, sim.t, vc, sim.backend)
         if sim.dist !== nothing
             @optional_timeit sim.timer "mpi_halo" begin
                 _sync_pop_halos!(sim.dist, sim.backend, sim.use_ka_on_cpu, f_src, phi1_src, phi2_src, h_src, g_src)
@@ -1476,6 +1487,7 @@ function _step_vectorial!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, 
     vmhd = Val(HasMHD)
 
     @optional_timeit sim.timer "vec_bcs" begin
+        update_inflow_bcs!(sim.bcs, grid, sim.t, vc, sim.backend)
         if sim.dist !== nothing
             @optional_timeit sim.timer "mpi_halo" begin
                 _sync_pop_halos!(sim.dist, sim.backend, sim.use_ka_on_cpu, f_src, nothing, nothing, nothing, g_src)

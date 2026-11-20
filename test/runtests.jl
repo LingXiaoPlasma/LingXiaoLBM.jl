@@ -91,6 +91,10 @@ using LBM
         include("test_vectorial_high_mach.jl")
     end
 
+    @testset "Stage 1: Time-Varying Inflow & Magnetosphere Inner Shell BC" begin
+        include("test_stage1_magnetosphere_bcs.jl")
+    end
+
     @testset "GPU Extension & Precision Parity" begin
         include("test_gpu_backend.jl")
     end

@@ -16,7 +16,8 @@ export AbstractObstacle,
     obstacle_normal,
     obstacle_velocity,
     obstacle_temperature,
-    obstacle_magnetic_bc
+    obstacle_magnetic_bc,
+    obstacle_hydro_bc
 
 """
     AbstractObstacle{D, FT<:AbstractFloat}
@@ -55,6 +56,14 @@ function _validate_surface_bcs(thermal_bc::Symbol, magnetic_bc::Symbol)
     magnetic_bc in (:insulating, :prescribed_B, :conducting, :neumann) ||
         throw(ArgumentError("magnetic_bc must be :insulating, :prescribed_B, :conducting, or :neumann, got $magnetic_bc"))
     return nothing
+end
+
+function _validate_hydro_bc(hydro_bc::Symbol, rho_wall::Real, p_wall::Union{Nothing, Real})
+    hydro_bc in (:no_slip, :magnetosphere_inner, :reservoir) ||
+        throw(ArgumentError("hydro_bc must be :no_slip, :magnetosphere_inner, or :reservoir, got $hydro_bc"))
+    rho_wall > 0 || throw(ArgumentError("rho_wall must be positive, got $rho_wall"))
+    (p_wall === nothing || p_wall > 0) || throw(ArgumentError("p_wall must be positive when provided, got $p_wall"))
+    return hydro_bc === :reservoir ? :magnetosphere_inner : hydro_bc
 end
 
 @inline _pad_svec(v::SVector{N, FT}, ::Val{C}) where {N, C, FT} =
@@ -124,6 +133,22 @@ for obstacle `obs` at point `x`.
 ) where {D, C, FT} = obstacle_magnetic_bc(obs, _to_svec_coord(obs, x), vc)
 
 """
+    obstacle_hydro_bc(obs::AbstractObstacle{D, FT}, x) -> Tuple{Symbol, FT, FT}
+
+Return `(hydro_bc, rho_wall, p_wall)` (`:no_slip` or `:magnetosphere_inner`) for obstacle
+`obs` at point `x`. A `p_wall == 0` sentinel indicates `rho_wall * R_gas * T_wall` fallback.
+"""
+@inline obstacle_hydro_bc(
+    obs::AbstractObstacle{D, FT}, x::Union{NTuple{D, Real}, AbstractVector{<:Real}}
+) where {D, FT} = obstacle_hydro_bc(obs, _to_svec_coord(obs, x))
+
+@inline function obstacle_hydro_bc(
+        ::AbstractObstacle{D, FT}, ::SVector{D, FT}
+    ) where {D, FT}
+    return (:no_slip, one(FT), zero(FT))
+end
+
+"""
     is_solid(obs::AbstractObstacle{D, FT}, x) -> Bool
 
 Return `true` when point `x` lies inside or on the boundary of the solid obstacle (`signed_distance(obs, x) <= 0`).
@@ -156,12 +181,15 @@ end
 # ------------------------------------------------------------------------------
 """
     CylinderObstacle(center, radius; axis=:z, height=Inf, velocity=0.0, omega=0.0,
+                     hydro_bc=:no_slip, rho_wall=1.0, p_wall=nothing,
                      thermal_bc=:adiabatic, T_wall=1.0,
                      magnetic_bc=:insulating, B_wall=0.0, invert=false, FT=Float64)
 
 2D circular disk (`D=2`) or 3D cylinder (`D=3` aligned along `:x`, `:y`, or `:z`).
 Setting `invert=true` turns the exterior into solid and the interior into fluid (e.g., outer
 annular wall). Rigid angular rotation `omega` adds `ω × (x - center)` to the surface velocity.
+Setting `hydro_bc=:magnetosphere_inner` (alias `:reservoir`) enforces an absorbing plasmaspheric
+equilibrium reservoir `(rho_wall, u_wall, p_wall)` instead of solid bounce-back.
 """
 struct CylinderObstacle{D, FT <: AbstractFloat, VT, BT} <: AbstractObstacle{D, FT}
     center::SVector{D, FT}
@@ -170,6 +198,9 @@ struct CylinderObstacle{D, FT <: AbstractFloat, VT, BT} <: AbstractObstacle{D, F
     height::FT
     velocity::VT
     omega::FT
+    hydro_bc::Symbol
+    rho_wall::FT
+    p_wall::FT
     thermal_bc::Symbol
     T_wall::FT
     magnetic_bc::Symbol
@@ -184,6 +215,9 @@ function CylinderObstacle(
         height::Real = Inf,
         velocity = nothing,
         omega::Real = 0.0,
+        hydro_bc::Symbol = :no_slip,
+        rho_wall::Real = 1.0,
+        p_wall::Union{Nothing, Real} = nothing,
         thermal_bc::Symbol = :adiabatic,
         T_wall::Real = 1.0,
         magnetic_bc::Symbol = :insulating,
@@ -192,6 +226,7 @@ function CylinderObstacle(
         FT::Type{<:AbstractFloat} = Float64,
     )
     _validate_surface_bcs(thermal_bc, magnetic_bc)
+    hbc = _validate_hydro_bc(hydro_bc, rho_wall, p_wall)
     radius > 0 || throw(ArgumentError("Cylinder radius must be positive, got $radius"))
     height > 0 || throw(ArgumentError("Cylinder height must be positive, got $height"))
     D_int = length(center)
@@ -210,10 +245,18 @@ function CylinderObstacle(
     vel_p = _coerce_obs_prop(velocity, FT)
     b_p = _coerce_obs_prop(B_wall, FT)
     c_vec = SVector{D_int, FT}(ntuple(d -> FT(center[d]), D_int))
+    p_val = p_wall === nothing ? zero(FT) : FT(p_wall)
     return CylinderObstacle{D_int, FT, typeof(vel_p), typeof(b_p)}(
         c_vec, FT(radius), ax_int, FT(height), vel_p, FT(omega),
+        hbc, FT(rho_wall), p_val,
         thermal_bc, FT(T_wall), magnetic_bc, b_p, invert,
     )
+end
+
+@inline function obstacle_hydro_bc(
+        obs::CylinderObstacle{D, FT}, ::SVector{D, FT}
+    ) where {D, FT}
+    return (obs.hydro_bc, obs.rho_wall, obs.p_wall)
 end
 
 @inline function _cyl_radial_axes(ax::Int)
@@ -307,16 +350,22 @@ end
 # SphereObstacle (3D sphere)
 # ------------------------------------------------------------------------------
 """
-    SphereObstacle(center, radius; velocity=0.0, omega=0.0, thermal_bc=:adiabatic, T_wall=1.0,
+    SphereObstacle(center, radius; velocity=0.0, omega=0.0,
+                   hydro_bc=:no_slip, rho_wall=1.0, p_wall=nothing,
+                   thermal_bc=:adiabatic, T_wall=1.0,
                    magnetic_bc=:insulating, B_wall=0.0, invert=false, FT=Float64)
 
-3D spherical obstacle with optional translational velocity and rigid angular rotation `omega`.
+3D spherical obstacle with optional translational velocity, rigid angular rotation `omega`,
+and optional `:magnetosphere_inner` (alias `:reservoir`) absorbing inner-shell boundary mode.
 """
 struct SphereObstacle{FT <: AbstractFloat, VT, BT} <: AbstractObstacle{3, FT}
     center::SVector{3, FT}
     radius::FT
     velocity::VT
     omega::SVector{3, FT}
+    hydro_bc::Symbol
+    rho_wall::FT
+    p_wall::FT
     thermal_bc::Symbol
     T_wall::FT
     magnetic_bc::Symbol
@@ -329,6 +378,9 @@ function SphereObstacle(
         radius::Real;
         velocity = nothing,
         omega = nothing,
+        hydro_bc::Symbol = :no_slip,
+        rho_wall::Real = 1.0,
+        p_wall::Union{Nothing, Real} = nothing,
         thermal_bc::Symbol = :adiabatic,
         T_wall::Real = 1.0,
         magnetic_bc::Symbol = :insulating,
@@ -339,6 +391,7 @@ function SphereObstacle(
     length(center) == 3 || throw(ArgumentError("SphereObstacle requires a 3D center"))
     radius > 0 || throw(ArgumentError("Sphere radius must be positive, got $radius"))
     _validate_surface_bcs(thermal_bc, magnetic_bc)
+    hbc = _validate_hydro_bc(hydro_bc, rho_wall, p_wall)
     omega_vec = if omega === nothing
         zero(SVector{3, FT})
     elseif omega isa Real
@@ -349,17 +402,27 @@ function SphereObstacle(
     end
     vel_p = _coerce_obs_prop(velocity, FT)
     b_p = _coerce_obs_prop(B_wall, FT)
+    p_val = p_wall === nothing ? zero(FT) : FT(p_wall)
     return SphereObstacle{FT, typeof(vel_p), typeof(b_p)}(
         SVector{3, FT}(FT(center[1]), FT(center[2]), FT(center[3])),
         FT(radius),
         vel_p,
         omega_vec,
+        hbc,
+        FT(rho_wall),
+        p_val,
         thermal_bc,
         FT(T_wall),
         magnetic_bc,
         b_p,
         invert,
     )
+end
+
+@inline function obstacle_hydro_bc(
+        obs::SphereObstacle{FT}, ::SVector{3, FT}
+    ) where {FT}
+    return (obs.hydro_bc, obs.rho_wall, obs.p_wall)
 end
 
 @inline function signed_distance(obs::SphereObstacle{FT}, x::SVector{3, FT}) where {FT}
@@ -806,6 +869,10 @@ end
 
 @inline function obstacle_magnetic_bc(u::UnionObstacle{D, FT}, x::SVector{D, FT}, vc::Val{C}) where {D, C, FT}
     return obstacle_magnetic_bc(u.obstacles[_closest_obstacle_idx(u, x)], x, vc)
+end
+
+@inline function obstacle_hydro_bc(u::UnionObstacle{D, FT}, x::SVector{D, FT}) where {D, FT}
+    return obstacle_hydro_bc(u.obstacles[_closest_obstacle_idx(u, x)], x)
 end
 
 end # module Obstacles

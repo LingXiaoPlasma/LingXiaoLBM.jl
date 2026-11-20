@@ -326,6 +326,50 @@ function main()
     JET.@test_opt target_modules = (LBM,) compute_obstacle_force(sim_vec_bow3)
     JET.@test_opt target_modules = (LBM,) compute_obstacle_torque(sim_vec_bow3)
 
+    bcs_stage1 = DomainBoundaries(
+        2;
+        faces = (
+            SupersonicInflowBoundary(
+                (x, t) -> (
+                    rho = 1.0 + 0.05 * sin(0.2 * t + x[2]),
+                    u = (0.2, 0.0),
+                    p = 0.002,
+                    B = (0.0, 0.02 * cos(0.1 * t)),
+                );
+                dim = 2, n_comp = 2,
+            ),
+            ExtrapolationOutflowBoundary(),
+            ExtrapolationOutflowBoundary(),
+            ExtrapolationOutflowBoundary(),
+        ),
+    )
+    sim_stage1 = Simulation(
+        CPU();
+        dim = 2,
+        n_comp = 2,
+        N = (16, 12),
+        bounds = ((-1.0, 1.0), (-0.75, 0.75)),
+        bcs = bcs_stage1,
+        mhd = true,
+        tau_g = 0.54,
+        mu_visc = 0.002,
+        compressible = true,
+        compressible_scheme = :vectorial,
+        boris_cA = 0.35,
+        tau_v = 0.52,
+        gamma = 5 / 3,
+        glm = true,
+        shock_sensor = true,
+        field_splitting = LineDipole2D((0.0, -0.3 * 0.25^2), (-0.2, 0.0); r_min = 0.08),
+        obstacles = CylinderObstacle(
+            (-0.2, 0.0), 0.25;
+            hydro_bc = :magnetosphere_inner, rho_wall = 1.0, p_wall = 0.002,
+            magnetic_bc = :conducting,
+        ),
+    )
+    init_fields!(sim_stage1; rho = 1.0, u = (0.2, 0.0), p = 0.002, B = (0.0, 0.02))
+    JET.@test_opt target_modules = (LBM,) _run_step(sim_stage1)
+
     sim_dist = Simulation(
         CPU();
         dim = 2,

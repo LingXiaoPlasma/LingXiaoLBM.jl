@@ -8,7 +8,12 @@ using ..DistributedDomain: exchange_halos!, global_reduce
 using ..Distributions: StateBundle
 using ..Equilibrium:
     compute_energy_flux_and_tensor,
+    compute_stress_deviator,
     equilibrium_energy,
+    equilibrium_hydro,
+    equilibrium_transverse,
+    equilibrium_vectorial,
+    vectorial_state_and_flux,
     vectorial_total_energy
 using ..FieldSplitting: AbstractBackgroundField, evaluate_B0, has_field_splitting
 using ..Grids: UniformGrid, interior_ranges
@@ -16,6 +21,7 @@ using ..Lattices: VelocitySet
 using ..Obstacles:
     AbstractObstacle,
     UnionObstacle,
+    obstacle_hydro_bc,
     obstacle_magnetic_bc,
     obstacle_normal,
     obstacle_temperature,
@@ -47,6 +53,9 @@ const THERMAL_ISOTHERMAL = 1
 const MAG_INSULATING = 0
 const MAG_CONDUCTING = 1
 const MAG_NEUMANN = 2
+
+const HYDRO_NO_SLIP = 0
+const HYDRO_RESERVOIR = 1
 
 @inline function _mode_to_int(mode::Symbol)
     if mode === :bounce_back
@@ -88,8 +97,11 @@ struct BoundaryLinkList{
     obstacle_id::IntArr
     thermal_kind::IntArr
     mag_kind::IntArr
+    hydro_kind::IntArr
     q::FloatVec
     wall_T::FloatVec
+    wall_rho::FloatVec
+    wall_p::FloatVec
     cut_pos::FloatMat
     wall_normal::FloatMat
     wall_u::FloatMat
@@ -107,8 +119,11 @@ function Adapt.adapt_structure(to, b::BoundaryLinkList{D, C, FT}) where {D, C, F
     oid = Adapt.adapt(to, b.obstacle_id)
     tk = Adapt.adapt(to, b.thermal_kind)
     mk = Adapt.adapt(to, b.mag_kind)
+    hk = Adapt.adapt(to, b.hydro_kind)
     qv = Adapt.adapt(to, b.q)
     wt = Adapt.adapt(to, b.wall_T)
+    wr = Adapt.adapt(to, b.wall_rho)
+    wp = Adapt.adapt(to, b.wall_p)
     cp = Adapt.adapt(to, b.cut_pos)
     wn = Adapt.adapt(to, b.wall_normal)
     wu = Adapt.adapt(to, b.wall_u)
@@ -127,8 +142,11 @@ function Adapt.adapt_structure(to, b::BoundaryLinkList{D, C, FT}) where {D, C, F
         oid,
         tk,
         mk,
+        hk,
         qv,
         wt,
+        wr,
+        wp,
         cp,
         wn,
         wu,
@@ -155,7 +173,10 @@ struct SolidBoundaryMap{
     fluid_idx::IntArr
     thermal_kind::IntArr
     mag_kind::IntArr
+    hydro_kind::IntArr
     wall_T::FloatVec
+    wall_rho::FloatVec
+    wall_p::FloatVec
     wall_u::FloatMat
     wall_B::FloatMat
 end
@@ -165,11 +186,14 @@ function Adapt.adapt_structure(to, s::SolidBoundaryMap{FT}) where {FT}
     f_idx = Adapt.adapt(to, s.fluid_idx)
     tk = Adapt.adapt(to, s.thermal_kind)
     mk = Adapt.adapt(to, s.mag_kind)
+    hk = Adapt.adapt(to, s.hydro_kind)
     wt = Adapt.adapt(to, s.wall_T)
+    wr = Adapt.adapt(to, s.wall_rho)
+    wp = Adapt.adapt(to, s.wall_p)
     wu = Adapt.adapt(to, s.wall_u)
     wb = Adapt.adapt(to, s.wall_B)
     return SolidBoundaryMap{FT, typeof(s_idx), typeof(wt), typeof(wu)}(
-        s.n_cells, s.n_spatial, s_idx, f_idx, tk, mk, wt, wu, wb,
+        s.n_cells, s.n_spatial, s_idx, f_idx, tk, mk, hk, wt, wr, wp, wu, wb,
     )
 end
 
@@ -212,25 +236,32 @@ function Adapt.adapt_structure(to, obs::ObstacleBundle{D, C, FT}) where {D, C, F
     )
 end
 
+function _flatten_obstacles!(flat::Vector{AbstractObstacle}, ob)
+    if ob isa UnionObstacle
+        for sub in ob.obstacles
+            _flatten_obstacles!(flat, sub)
+        end
+    elseif ob isa AbstractObstacle
+        push!(flat, ob)
+    else
+        throw(ArgumentError("Invalid obstacle element of type $(typeof(ob))"))
+    end
+    return flat
+end
+
 @inline function _normalize_obstacles(obstacles)
     if obstacles === nothing
         return ()
     elseif obstacles isa UnionObstacle
-        return obstacles.obstacles
+        flat = AbstractObstacle[]
+        _flatten_obstacles!(flat, obstacles)
+        return Tuple(flat)
     elseif obstacles isa AbstractObstacle
         return (obstacles,)
     else
         flat = AbstractObstacle[]
         for ob in obstacles
-            if ob isa UnionObstacle
-                for sub in ob.obstacles
-                    push!(flat, sub)
-                end
-            elseif ob isa AbstractObstacle
-                push!(flat, ob)
-            else
-                throw(ArgumentError("Invalid obstacle element of type $(typeof(ob))"))
-            end
+            _flatten_obstacles!(flat, ob)
         end
         return Tuple(flat)
     end
@@ -420,6 +451,7 @@ function build_boundary_links(
         rank_faces::NTuple{6, Bool} = ntuple(_ -> false, Val(6)),
         global_origin::NTuple{D, FT} = grid.origin,
         index_offset::NTuple{D, Int} = ntuple(_ -> 0, Val(D)),
+        R_gas::FT = lat.cs2,
     ) where {D, Q, C, FT}
     lin_idx = LinearIndices(grid.N_tot)
     n_spatial = length(lin_idx)
@@ -434,8 +466,11 @@ function build_boundary_links(
     obstacle_id = Int[]
     thermal_kind = Int[]
     mag_kind = Int[]
+    hydro_kind = Int[]
     q_vec = FT[]
     wall_T_vec = FT[]
+    wall_rho_vec = FT[]
+    wall_p_vec = FT[]
     cut_pos_rows = SVector{D, FT}[]
     normal_rows = SVector{D, FT}[]
     wall_u_rows = SVector{C, FT}[]
@@ -479,6 +514,10 @@ function build_boundary_links(
             th_sym, T_w = obstacle_temperature(obs, xw)
             th_code = th_sym === :isothermal ? THERMAL_ISOTHERMAL : THERMAL_ADIABATIC
             mg_code, B_w = _eval_link_wall_B(obs, xw, field_splitting, vc)
+            h_sym, rho_w_val, p_w_raw = obstacle_hydro_bc(obs, xw)
+            h_code = h_sym === :magnetosphere_inner ? HYDRO_RESERVOIR : HYDRO_NO_SLIP
+            T_ref = T_w > zero(FT) ? T_w : one(FT)
+            p_w_val = p_w_raw > zero(FT) ? p_w_raw : (rho_w_val * R_gas * T_ref)
 
             ok1, I_up1 = _shifted_fluid_ci(I_f, -c_vec, 1, grid, periodic_axes, rank_faces)
             valid1 = ok1 && @inbounds(!solid_mask_host[I_up1])
@@ -499,8 +538,11 @@ function build_boundary_links(
             push!(obstacle_id, obs_id)
             push!(thermal_kind, th_code)
             push!(mag_kind, mg_code)
+            push!(hydro_kind, h_code)
             push!(q_vec, q_val)
             push!(wall_T_vec, T_w)
+            push!(wall_rho_vec, rho_w_val)
+            push!(wall_p_vec, p_w_val)
             push!(cut_pos_rows, xw)
             push!(normal_rows, n_vec)
             push!(wall_u_rows, u_w)
@@ -534,8 +576,11 @@ function build_boundary_links(
     oid_dev = _alloc_device_vec(backend, obstacle_id)
     tk_dev = _alloc_device_vec(backend, thermal_kind)
     mk_dev = _alloc_device_vec(backend, mag_kind)
+    hk_dev = _alloc_device_vec(backend, hydro_kind)
     q_dev = _alloc_device_vec(backend, q_vec)
     wt_dev = _alloc_device_vec(backend, wall_T_vec)
+    wr_dev = _alloc_device_vec(backend, wall_rho_vec)
+    wp_dev = _alloc_device_vec(backend, wall_p_vec)
     cp_dev = _alloc_device_mat(backend, cut_pos_mat)
     wn_dev = _alloc_device_mat(backend, normal_mat)
     wu_dev = _alloc_device_mat(backend, wall_u_mat)
@@ -544,8 +589,8 @@ function build_boundary_links(
     return BoundaryLinkList{D, C, FT, typeof(f_dev), typeof(q_dev), typeof(wu_dev)}(
         n_links, n_spatial, Q,
         f_dev, s_dev, u1_dev, u2_dev,
-        di_dev, oi_dev, vu_dev, oid_dev, tk_dev, mk_dev,
-        q_dev, wt_dev, cp_dev, wn_dev, wu_dev, wb_dev,
+        di_dev, oi_dev, vu_dev, oid_dev, tk_dev, mk_dev, hk_dev,
+        q_dev, wt_dev, wr_dev, wp_dev, cp_dev, wn_dev, wu_dev, wb_dev,
     )
 end
 
@@ -562,6 +607,7 @@ function _build_solid_boundary_map(
         global_N::NTuple{D, Int} = grid.N,
         global_origin::NTuple{D, FT} = grid.origin,
         index_offset::NTuple{D, Int} = ntuple(_ -> 0, Val(D)),
+        R_gas::FT = lat.cs2,
     ) where {D, Q, C, FT}
     lin_idx = LinearIndices(grid.N_tot)
     n_spatial = length(lin_idx)
@@ -649,7 +695,10 @@ function _build_solid_boundary_map(
     fluid_idx = Vector{Int}(undef, n_cells)
     thermal_kind = Vector{Int}(undef, n_cells)
     mag_kind = Vector{Int}(undef, n_cells)
+    hydro_kind = Vector{Int}(undef, n_cells)
     wall_T = Vector{FT}(undef, n_cells)
+    wall_rho = Vector{FT}(undef, n_cells)
+    wall_p = Vector{FT}(undef, n_cells)
     wall_u = Matrix{FT}(undef, n_cells, C)
     wall_B = Matrix{FT}(undef, n_cells, C)
 
@@ -669,12 +718,19 @@ function _build_solid_boundary_map(
         u_w = obstacle_velocity(obs, xw, vc)
         th_sym, T_w = obstacle_temperature(obs, xw)
         mg_code, B_w = _eval_link_wall_B(obs, xw, field_splitting, vc)
+        h_sym, rho_w_val, p_w_raw = obstacle_hydro_bc(obs, xw)
+        h_code = h_sym === :magnetosphere_inner ? HYDRO_RESERVOIR : HYDRO_NO_SLIP
+        T_ref = T_w > zero(FT) ? T_w : one(FT)
+        p_w_val = p_w_raw > zero(FT) ? p_w_raw : (rho_w_val * R_gas * T_ref)
 
         solid_idx[idx] = ss
         fluid_idx[idx] = lin_idx[I_f]
         thermal_kind[idx] = th_sym === :isothermal ? THERMAL_ISOTHERMAL : THERMAL_ADIABATIC
         mag_kind[idx] = mg_code
-        wall_T[idx] = T_w
+        hydro_kind[idx] = h_code
+        wall_T[idx] = h_code == HYDRO_RESERVOIR ? (p_w_val / (rho_w_val * R_gas)) : T_w
+        wall_rho[idx] = rho_w_val
+        wall_p[idx] = p_w_val
         @inbounds for c in 1:C
             wall_u[idx, c] = u_w[c]
             wall_B[idx, c] = B_w[c]
@@ -685,12 +741,15 @@ function _build_solid_boundary_map(
     f_dev = _alloc_device_vec(backend, fluid_idx)
     tk_dev = _alloc_device_vec(backend, thermal_kind)
     mk_dev = _alloc_device_vec(backend, mag_kind)
+    hk_dev = _alloc_device_vec(backend, hydro_kind)
     wt_dev = _alloc_device_vec(backend, wall_T)
+    wr_dev = _alloc_device_vec(backend, wall_rho)
+    wp_dev = _alloc_device_vec(backend, wall_p)
     wu_dev = _alloc_device_mat(backend, wall_u)
     wb_dev = _alloc_device_mat(backend, wall_B)
 
     return SolidBoundaryMap{FT, typeof(s_dev), typeof(wt_dev), typeof(wu_dev)}(
-        n_cells, n_spatial, s_dev, f_dev, tk_dev, mk_dev, wt_dev, wu_dev, wb_dev,
+        n_cells, n_spatial, s_dev, f_dev, tk_dev, mk_dev, hk_dev, wt_dev, wr_dev, wp_dev, wu_dev, wb_dev,
     )
 end
 
@@ -717,6 +776,7 @@ function build_obstacle_bundle(
         global_origin::NTuple{D, FT} = grid.origin,
         index_offset::NTuple{D, Int} = ntuple(_ -> 0, Val(D)),
         mask_sync_fn = nothing,
+        R_gas::FT = lat.cs2,
     ) where {D, Q, Qt, Qm, C, FT}
     obs_tup = _normalize_obstacles(obstacles)
     isempty(obs_tup) && return nothing
@@ -755,6 +815,7 @@ function build_obstacle_bundle(
         rank_faces = rank_faces,
         global_origin = global_origin,
         index_offset = index_offset,
+        R_gas = R_gas,
     )
     links_t = if C > D
         build_boundary_links(
@@ -763,6 +824,7 @@ function build_obstacle_bundle(
             rank_faces = rank_faces,
             global_origin = global_origin,
             index_offset = index_offset,
+            R_gas = R_gas,
         )
     else
         nothing
@@ -774,6 +836,7 @@ function build_obstacle_bundle(
             rank_faces = rank_faces,
             global_origin = global_origin,
             index_offset = index_offset,
+            R_gas = R_gas,
         )
     else
         nothing
@@ -785,6 +848,7 @@ function build_obstacle_bundle(
         global_N = global_N,
         global_origin = global_origin,
         index_offset = index_offset,
+        R_gas = R_gas,
     )
     solid_mask = _alloc_device_arr(backend, solid_mask_host)
 
@@ -880,6 +944,9 @@ end
         links.wall_normal,
         links.wall_u,
         links.wall_B,
+        links.hydro_kind,
+        links.wall_rho,
+        links.wall_p,
     )
 end
 
@@ -892,6 +959,9 @@ end
         smap.wall_T,
         smap.wall_u,
         smap.wall_B,
+        smap.hydro_kind,
+        smap.wall_rho,
+        smap.wall_p,
     )
 end
 
@@ -907,7 +977,7 @@ end
         mode_code::Int,
         l::Int,
     ) where {D, Q, FT}
-    fluid_idx, solid_idx, upstream_idx, upstream2_idx, dir_i, opp_i, is_valid_up, _, _, q_arr, _, _, wall_u, _ = larrs
+    fluid_idx, solid_idx, upstream_idx, upstream2_idx, dir_i, opp_i, is_valid_up, _, _, q_arr, _, _, wall_u, _, hydro_kind, wall_rho, wall_p = larrs
     @inbounds begin
         sf = fluid_idx[l]
         ss = solid_idx[l]
@@ -999,7 +1069,7 @@ end
         use_curved::Bool,
         l::Int,
     ) where {D, Qt, FT}
-    fluid_idx, solid_idx, upstream_idx, _, dir_i, opp_i, is_valid_up, _, _, q_arr, _, _, wall_u, _ = larrs
+    fluid_idx, solid_idx, upstream_idx, _, dir_i, opp_i, is_valid_up, _, _, q_arr, _, _, wall_u, _, hydro_kind, wall_rho, _ = larrs
     @inbounds begin
         sf = fluid_idx[l]
         ss = solid_idx[l]
@@ -1088,7 +1158,7 @@ end
         mode_code::Int,
         l::Int,
     ) where {D, Q, C, FT, HasMHD, SplitB0}
-    fluid_idx, solid_idx, upstream_idx, upstream2_idx, dir_i, opp_i, is_valid_up, thermal_kind, _, q_arr, wall_T, _, wall_u, _ = larrs
+    fluid_idx, solid_idx, upstream_idx, upstream2_idx, dir_i, opp_i, is_valid_up, thermal_kind, _, q_arr, wall_T, _, wall_u, _, hydro_kind, wall_rho, wall_p = larrs
     @inbounds begin
         sf = fluid_idx[l]
         ss = solid_idx[l]
@@ -1233,7 +1303,7 @@ end
         vc::Val{C},
         l::Int,
     ) where {D, Qm, C, FT}
-    fluid_idx, solid_idx, upstream_idx, _, dir_i, opp_i, is_valid_up, _, mag_kind, q_arr, _, wall_normal, _, wall_B = larrs
+    fluid_idx, solid_idx, upstream_idx, _, dir_i, opp_i, is_valid_up, _, mag_kind, q_arr, _, wall_normal, _, wall_B, _, _, _ = larrs
     C_mag = _mag_ncomp_lin(g_src)
     @inbounds begin
         sf = fluid_idx[l]
@@ -1371,7 +1441,7 @@ end
         mode_code::Int,
         l::Int,
     ) where {D, Q, C, FT <: AbstractFloat, HasMHD, SplitB0}
-    (fluid_idx, solid_idx, upstream_idx, upstream2_idx, dir_i, opp_i, is_valid_up, thermal_kind, _, q_arr, wall_T, _, wall_u, _) = larrs
+    (fluid_idx, solid_idx, upstream_idx, upstream2_idx, dir_i, opp_i, is_valid_up, thermal_kind, _, q_arr, wall_T, _, wall_u, _, hydro_kind, wall_rho, wall_p) = larrs
     @inbounds begin
         sf = fluid_idx[l]
         ss = solid_idx[l]
@@ -1382,11 +1452,28 @@ end
         q_val = q_arr[l]
         vup = is_valid_up[l]
 
+        u_w = SVector{C, FT}(ntuple(a -> wall_u[l, a], Val(C)))
+        B_evol_w = HasMHD ? SVector{C, FT}(ntuple(a -> B_arr[sf + (a - 1) * n_sp], Val(C))) : zero(SVector{C, FT})
+        B0_w = (HasMHD && SplitB0) ? SVector{C, FT}(ntuple(a -> B0_arr[sf + (a - 1) * n_sp], Val(C))) : zero(SVector{C, FT})
+
+        if hydro_kind[l] == HYDRO_RESERVOIR
+            rho_r = wall_rho[l]
+            p_r = wall_p[l]
+            U_r, F_r = vectorial_state_and_flux(
+                rho_r, u_w, p_r, B_evol_w, B0_w, cparams.gamma, cparams.inv_mu0, cparams.boris_inv_cA2,
+                cparams.U0, Val(D), Val(HasMHD), Val(SplitB0),
+            )
+            for m in 1:(C + 2)
+                col_om = (oi - 1 + Q * (m - 1)) * n_sp
+                f_src[ss + col_om] = equilibrium_vectorial(lat, oi, m, U_r, F_r)
+            end
+            return nothing
+        end
+
         rho_f = max(rho_arr[sf], cparams.rho_floor)
         is_iso = thermal_kind[l] != THERMAL_ADIABATIC
         p_w = max(p_arr[sf], cparams.p_floor)
         rho_w = is_iso ? max(p_w / (cparams.R_gas * wall_T[l]), cparams.rho_floor) : rho_f
-        u_w = SVector{C, FT}(ntuple(a -> wall_u[l, a], Val(C)))
 
         c_dot_u = zero(FT)
         for d in 1:D
@@ -1400,8 +1487,6 @@ end
             f_src[sf + col_o1], f_src[sff + col_o1], delta_mass, q_val, vup, mode_code,
         )
 
-        B_evol_w = HasMHD ? SVector{C, FT}(ntuple(a -> B_arr[sf + (a - 1) * n_sp], Val(C))) : zero(SVector{C, FT})
-        B0_w = (HasMHD && SplitB0) ? SVector{C, FT}(ntuple(a -> B0_arr[sf + (a - 1) * n_sp], Val(C))) : zero(SVector{C, FT})
         B_tot_w = (HasMHD && SplitB0) ? (B_evol_w + B0_w) : B_evol_w
         m_Bw = rho_w * u_w
         two_w = FT(2) * lat.w[i]
@@ -1514,28 +1599,41 @@ end
         idx::Int,
         ::Type{FT},
     ) where {C, FT, HasMHD, IsComp}
-    solid_idx, fluid_idx, thermal_kind, mag_kind, wall_T, wall_u, wall_B = sarrs
+    solid_idx, fluid_idx, thermal_kind, mag_kind, wall_T, wall_u, wall_B, hydro_kind, wall_rho, wall_p = sarrs
     @inbounds begin
         ss = solid_idx[idx]
         sf = fluid_idx[idx]
 
-        rho_arr[ss] = rho_arr[sf]
-        p_arr[ss] = p_arr[sf]
-        for c in 1:C
-            off_s = ss + (c - 1) * n_sp
-            off_f = sf + (c - 1) * n_sp
-            u_arr[off_s] = FT(2) * wall_u[idx, c] - u_arr[off_f]
-        end
-
-        if IsComp
-            if thermal_kind[idx] == THERMAL_ISOTHERMAL
-                Tw = wall_T[idx]
-                T_ext = FT(2) * Tw - T_arr[sf]
-                T_arr[ss] = max(T_ext, FT(0.25) * Tw)
-            else
-                T_arr[ss] = T_arr[sf]
+        if hydro_kind[idx] == HYDRO_RESERVOIR
+            rho_arr[ss] = wall_rho[idx]
+            p_arr[ss] = wall_p[idx]
+            for c in 1:C
+                off_s = ss + (c - 1) * n_sp
+                u_arr[off_s] = wall_u[idx, c]
             end
-            E_arr[ss] = E_arr[sf]
+            if IsComp
+                T_arr[ss] = wall_T[idx]
+                E_arr[ss] = E_arr[sf]
+            end
+        else
+            rho_arr[ss] = rho_arr[sf]
+            p_arr[ss] = p_arr[sf]
+            for c in 1:C
+                off_s = ss + (c - 1) * n_sp
+                off_f = sf + (c - 1) * n_sp
+                u_arr[off_s] = FT(2) * wall_u[idx, c] - u_arr[off_f]
+            end
+
+            if IsComp
+                if thermal_kind[idx] == THERMAL_ISOTHERMAL
+                    Tw = wall_T[idx]
+                    T_ext = FT(2) * Tw - T_arr[sf]
+                    T_arr[ss] = max(T_ext, FT(0.25) * Tw)
+                else
+                    T_arr[ss] = T_arr[sf]
+                end
+                E_arr[ss] = E_arr[sf]
+            end
         end
 
         if HasMHD && !isempty(B_arr)
@@ -1839,44 +1937,67 @@ function _link_force_vectorial_lattice(
         q_val = links.q[l]
         vup = links.is_valid_up[l]
 
-        rho_f = max(rho_h[sf], cparams.rho_floor)
-        is_iso = links.thermal_kind[l] != THERMAL_ADIABATIC
-        p_w = max(p_h[sf], cparams.p_floor)
-        rho_w = is_iso ? max(p_w / (cparams.R_gas * links.wall_T[l]), cparams.rho_floor) : rho_f
-        u_w = SVector{C, FT}(ntuple(a -> links.wall_u[l, a], Val(C)))
-
-        c_dot_u = zero(FT)
-        for d in 1:D
-            c_dot_u = @_fma(FT(lat.c[d, i]), u_w[d], c_dot_u)
-        end
-        delta_mass = lat.w[i] * rho_w * c_dot_u * lat.inv_cs2
-        col_f1 = (i - 1) * n_sp
-        col_o1 = (oi - 1) * n_sp
-        f_f_1 = f_h[sf + col_f1]
-        f_in_1 = _bouzidi_pop_value(
-            f_f_1, f_h[sff + col_f1], f_h[sfff + col_f1],
-            f_h[sf + col_o1], f_h[sff + col_o1], delta_mass, q_val, vup, mode_code,
-        )
-        dm_flux = f_f_1 - f_in_1
-
         B1 = has_mhd ? SVector{C, FT}(ntuple(a -> B_h[sf + (a - 1) * n_sp], Val(C))) : zero(SVector{C, FT})
         B0 = (has_mhd && split_b0) ? SVector{C, FT}(ntuple(a -> B0_h[sf + (a - 1) * n_sp], Val(C))) : zero(SVector{C, FT})
-        m_Bw = rho_w * u_w
-        two_w = FT(2) * lat.w[i]
+        u_w = SVector{C, FT}(ntuple(a -> links.wall_u[l, a], Val(C)))
 
-        F_lat = SVector{C, FT}(
-            ntuple(Val(C)) do a
-                m = 1 + a
-                col_fm = (i - 1 + Q * (m - 1)) * n_sp
-                col_om = (oi - 1 + Q * (m - 1)) * n_sp
-                f_fa = f_h[sf + col_fm]
-                f_ina = _curved_abb(
-                    f_fa, f_h[sff + col_fm], f_h[sf + col_om],
-                    two_w * m_Bw[a], q_val, vup, use_curved,
-                )
-                (f_fa - f_ina) - u_w[a] * dm_flux
-            end,
-        )
+        F_lat = if links.hydro_kind[l] == HYDRO_RESERVOIR
+            rho_r = links.wall_rho[l]
+            p_r = links.wall_p[l]
+            U_r, F_r = vectorial_state_and_flux(
+                rho_r, u_w, p_r, B1, B0, cparams.gamma, cparams.inv_mu0, cparams.boris_inv_cA2,
+                cparams.U0, Val(D), Val(has_mhd), Val(split_b0),
+            )
+            col_f1 = (i - 1) * n_sp
+            f_f_1 = f_h[sf + col_f1]
+            f_in_1 = equilibrium_vectorial(lat, oi, 1, U_r, F_r)
+            dm_flux = f_f_1 - f_in_1
+            SVector{C, FT}(
+                ntuple(Val(C)) do a
+                    m = 1 + a
+                    col_fm = (i - 1 + Q * (m - 1)) * n_sp
+                    f_fa = f_h[sf + col_fm]
+                    f_ina = equilibrium_vectorial(lat, oi, m, U_r, F_r)
+                    (f_fa - f_ina) - u_w[a] * dm_flux
+                end,
+            )
+        else
+            rho_f = max(rho_h[sf], cparams.rho_floor)
+            is_iso = links.thermal_kind[l] != THERMAL_ADIABATIC
+            p_w = max(p_h[sf], cparams.p_floor)
+            rho_w = is_iso ? max(p_w / (cparams.R_gas * links.wall_T[l]), cparams.rho_floor) : rho_f
+
+            c_dot_u = zero(FT)
+            for d in 1:D
+                c_dot_u = @_fma(FT(lat.c[d, i]), u_w[d], c_dot_u)
+            end
+            delta_mass = lat.w[i] * rho_w * c_dot_u * lat.inv_cs2
+            col_f1 = (i - 1) * n_sp
+            col_o1 = (oi - 1) * n_sp
+            f_f_1 = f_h[sf + col_f1]
+            f_in_1 = _bouzidi_pop_value(
+                f_f_1, f_h[sff + col_f1], f_h[sfff + col_f1],
+                f_h[sf + col_o1], f_h[sff + col_o1], delta_mass, q_val, vup, mode_code,
+            )
+            dm_flux = f_f_1 - f_in_1
+
+            m_Bw = rho_w * u_w
+            two_w = FT(2) * lat.w[i]
+
+            SVector{C, FT}(
+                ntuple(Val(C)) do a
+                    m = 1 + a
+                    col_fm = (i - 1 + Q * (m - 1)) * n_sp
+                    col_om = (oi - 1 + Q * (m - 1)) * n_sp
+                    f_fa = f_h[sf + col_fm]
+                    f_ina = _curved_abb(
+                        f_fa, f_h[sff + col_fm], f_h[sf + col_om],
+                        two_w * m_Bw[a], q_val, vup, use_curved,
+                    )
+                    (f_fa - f_ina) - u_w[a] * dm_flux
+                end,
+            )
+        end
 
         if !has_mhd || include_maxwell
             return F_lat
@@ -2016,8 +2137,11 @@ function _to_host_links(links::BoundaryLinkList{D, C, FT}) where {D, C, FT}
         Array(links.obstacle_id),
         Array(links.thermal_kind),
         Array(links.mag_kind),
+        Array(links.hydro_kind),
         Array(links.q),
         Array(links.wall_T),
+        Array(links.wall_rho),
+        Array(links.wall_p),
         Array(links.cut_pos),
         Array(links.wall_normal),
         Array(links.wall_u),
