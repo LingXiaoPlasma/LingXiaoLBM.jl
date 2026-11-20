@@ -278,6 +278,21 @@ export extract_hydro_moments,
     extract_compressible_primitives,
     diagnose_current_density
 
+include("numerics/NestedRefinement.jl")
+using .NestedRefinement:
+    NestedBox,
+    NestedRefinementConfig,
+    NestedLevel,
+    num_levels,
+    level_sim,
+    finest_level
+export NestedBox,
+    NestedRefinementConfig,
+    NestedLevel,
+    num_levels,
+    level_sim,
+    finest_level
+
 include("physics/FieldSplitting.jl")
 using .FieldSplitting:
     AbstractBackgroundField,

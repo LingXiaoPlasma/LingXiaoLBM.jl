@@ -103,6 +103,10 @@ using LBM
         include("test_ionosphere_mi.jl")
     end
 
+    @testset "Stage 4a: Static 2:1 Telescopic Nested Mesh Refinement" begin
+        include("test_nested_refinement.jl")
+    end
+
     @testset "GPU Extension & Precision Parity" begin
         include("test_gpu_backend.jl")
     end

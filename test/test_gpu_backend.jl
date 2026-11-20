@@ -801,6 +801,32 @@ function _run_cuda_device_tests(cuda_mod)
             @test maximum(abs, sc.ionosphere.Phi .- sg.ionosphere.Phi) <= tol
         end
 
+        # 13. 2D2C & 3D3C Stage 4a: Static 2:1 Telescopic Nested Refinement
+        let
+            build13(be) = begin
+                s = Simulation(
+                    be;
+                    dim = 2, n_comp = 2, N = (16, 16), bounds = ((FT(0), FT(1)), (FT(0), FT(1))),
+                    collision = BGKCollision(; tau = FT(0.7), FT = FT),
+                    refinement = NestedRefinementConfig(NestedBox((5:12, 5:12))),
+                    use_ka_on_cpu = true, FT = FT,
+                )
+                init_fields!(
+                    s;
+                    rho = x -> FT(1) + FT(0.02) * sin(FT(2) * FT(pi) * x[1]) * cos(FT(2) * FT(pi) * x[2]),
+                    u = (FT(0.02), FT(0.01)),
+                )
+                s
+            end
+            sc = build13(cpu)
+            sg = build13(gpu)
+            run_simulation!(sc; nsteps = 6)
+            run_simulation!(sg; nsteps = 6)
+            LBM.device_synchronize(gpu)
+            _compare_sim_parity(sc, sg, tol)
+            _compare_sim_parity(finest_level(sc), finest_level(sg), tol)
+        end
+
         GC.gc(true)
         cuda_mod.reclaim()
     end

@@ -110,6 +110,15 @@ using ..KernelsMHDKA:
     hrr_pull_moments_mhd_ka!,
     step_mhd_ka!
 using ..Lattices: D1Q3, D1Q3_mag, D2Q5, D2Q9, D3Q7, D3Q19, VelocitySet
+using ..NestedRefinement:
+    NestedLevel,
+    NestedRefinementConfig,
+    finest_level,
+    prolongate_ghost_halo!,
+    rescale_collision_2to1,
+    rescale_forcing_2to1,
+    resolve_nested_ranges,
+    restrict_to_coarse!
 using ..Obstacles: AbstractObstacle, UnionObstacle
 using ..TimerUtils: @optional_timeit
 using ..TurbulenceLES: AbstractTurbulenceModel, NoTurbulenceModel
@@ -170,6 +179,7 @@ mutable struct Simulation{
         CompParams,
         Dist,
         Iono,
+        Fine,
     }
     grid::Grid
     lattice::Lat
@@ -192,6 +202,7 @@ mutable struct Simulation{
     work::Work
     dist::Dist
     ionosphere::Iono
+    fine::Fine
     use_ka_on_cpu::Bool
     parity::Bool
     t::FT
@@ -277,6 +288,7 @@ function Simulation(
         obstacles = (),
         obstacle_mode::Symbol = :bouzidi_linear,
         ionosphere::Union{Nothing, IonosphereModel} = nothing,
+        refinement::Union{Nothing, NestedRefinementConfig} = nothing,
         mhd::Bool = false,
         field_splitting::AbstractBackgroundField = NoBackgroundField(),
         tau_g::Union{Nothing, Real} = nothing,
@@ -318,6 +330,8 @@ function Simulation(
         enable_timer::Bool = false,
         FT::Type{<:AbstractFloat} = Float64,
         metadata::Dict{String, Any} = Dict{String, Any}(),
+        _dt_scale::Real = 1.0,
+        _is_nested_child::Bool = false,
     )
     D = Int(dim)
     C = Int(n_comp)
@@ -510,8 +524,23 @@ function Simulation(
     end
     mask_sync_fn = (part !== nothing && comm !== nothing) ? (m -> exchange_bool_halos!(m, part, comm)) : nothing
     R_gas_eff = compressible ? (R_gas === nothing ? lat.cs2 : FT(R_gas)) : lat.cs2
+    if refinement !== nothing
+        refinement isa NestedRefinementConfig{D} || throw(
+            ArgumentError("refinement must be NestedRefinementConfig{$D}, got $(typeof(refinement))."),
+        )
+        is_dist && throw(
+            ArgumentError("NestedRefinementConfig does not support multi-rank MPI yet; run with comm=nothing, partition=nothing."),
+        )
+        any(!=(0), U0_vec) && throw(
+            ArgumentError("NestedRefinementConfig requires U0 == 0; nonzero Galilean shift U0=$U0_vec is incompatible with stationary nested interfaces."),
+        )
+    end
+    has_fine = refinement !== nothing
+    obs_local = has_fine ? () : obstacles
+    iono_local = has_fine ? nothing : ionosphere
+
     obs_bundle = build_obstacle_bundle(
-        obstacles, grid, lat, lat_t, lat_m, Val(C), mhd, field_splitting, global_periodic, backend;
+        obs_local, grid, lat, lat_t, lat_m, Val(C), mhd, field_splitting, global_periodic, backend;
         mode = obstacle_mode,
         rank_faces = rank_faces_6,
         global_N = part !== nothing ? part.global_N : grid.N,
@@ -529,7 +558,28 @@ function Simulation(
     if obs_bundle !== nothing && any(!=(0), U0_vec)
         throw(ArgumentError("Internal obstacles require U0 == 0; nonzero Galilean shift U0=$U0_vec is incompatible with fixed geometry."))
     end
-    iono_coupler = if ionosphere !== nothing
+    if _is_nested_child && obs_bundle !== nothing
+        # Ensure obstacles lie strictly inside the finest nested patch (at least 2 cells from patch boundary)
+        h_mask = Array(obs_bundle.solid_mask)
+        has_solid = any(h_mask)
+        has_solid || throw(
+            ArgumentError("Obstacles specified with NestedRefinementConfig do not intersect the finest nested level bounds $(grid.bounds)."),
+        )
+        hg = grid.halo
+        for ci in CartesianIndices(interior_ranges(grid))
+            @inbounds if h_mask[ci]
+                for d in 1:D
+                    k_int = ci[d] - hg
+                    if k_int <= 2 || k_int >= grid.N[d] - 1
+                        throw(
+                            ArgumentError("Obstacles with NestedRefinementConfig must lie strictly inside the finest nested level with >= 2 cells margin from every coarse-fine interface."),
+                        )
+                    end
+                end
+            end
+        end
+    end
+    iono_coupler = if iono_local !== nothing
         (D == 3 && C == 3 && mhd && compressible && is_vec) || throw(
             ArgumentError("IonosphereModel requires dim=3, n_comp=3, mhd=true, compressible=true, and compressible_scheme=:vectorial."),
         )
@@ -559,7 +609,7 @@ function Simulation(
             ArgumentError("IonosphereModel requires a stationary SphereObstacle (velocity == 0 and omega == 0)."),
         )
         coupler = build_ionosphere_coupler(
-            ionosphere, obs_bundle, grid, backend;
+            iono_local, obs_bundle, grid, backend;
             r_inner = sph_obs.radius,
             center = (sph_obs.center[1], sph_obs.center[2], sph_obs.center[3]),
             FT = FT,
@@ -686,6 +736,104 @@ function Simulation(
     end
     timer = enable_timer ? TimerOutput() : nothing
 
+    fine_level = if has_fine
+        box1 = refinement.boxes[1]
+        margin_req = max(2, grid.halo)
+        p_ranges = resolve_nested_ranges(box1, grid; margin = margin_req)
+        N_fine = ntuple(d -> 2 * length(p_ranges[d]), Val(D))
+        bounds_fine = ntuple(Val(D)) do d
+            ox = grid.origin[d]
+            dx_c = grid.dx
+            (ox + FT(first(p_ranges[d]) - 1) * dx_c, ox + FT(last(p_ranges[d])) * dx_c)
+        end
+        coll_fine = rescale_collision_2to1(coll)
+        tau_f_fine = collision_tau(coll_fine)
+        tau_g_fine = mhd ? (FT(0.5) + FT(2) * (tau_g_val - FT(0.5))) : nothing
+        forcing_fine = rescale_forcing_2to1(forcing)
+        mu_visc_fine = mu_visc === nothing ? nothing : (FT(2) * FT(mu_visc))
+        zeta_visc_fine = FT(2) * FT(zeta_visc)
+        tau_psi_fine = tau_psi === nothing ? nothing : (FT(0.5) + FT(2) * (FT(tau_psi) - FT(0.5)))
+        tau_max_fine = max(FT(tau_max), tau_f_fine + one(FT))
+        units_fine = units === nothing ? nothing : LBMUnits{FT}(
+                units.L_ref,
+                units.u_ref,
+                units.rho_ref,
+                units.B_ref,
+                units.p_ref,
+                FT(0.5) * units.dx,
+                FT(0.5) * units.dt,
+                units.mu0_lat,
+                FT(2) * units.nu_lat,
+                FT(2) * units.eta_lat,
+                tau_f_fine,
+                tau_g_fine === nothing ? units.tau_g : tau_g_fine,
+            )
+        bcs_fine = DomainBoundaries(D; faces = ntuple(_ -> InternalRankBoundary(), 2 * D))
+        sub_ref = length(refinement.boxes) > 1 ? NestedRefinementConfig(refinement.boxes[2:end]) : nothing
+        fine_sim = Simulation(
+            backend;
+            dim = D,
+            n_comp = C,
+            N = N_fine,
+            bounds = bounds_fine,
+            lattice = lattice,
+            transverse_lattice = transverse_lattice,
+            magnetic_lattice = magnetic_lattice,
+            collision = coll_fine,
+            forcing = forcing_fine,
+            forcing_scheme = forcing_scheme,
+            les = les,
+            bcs = bcs_fine,
+            obstacles = obstacles,
+            obstacle_mode = obstacle_mode,
+            ionosphere = ionosphere,
+            refinement = sub_ref,
+            mhd = mhd,
+            field_splitting = field_splitting,
+            tau_g = tau_g_fine,
+            mu0 = mu0,
+            hall_di = FT(2) * hall_di_val,
+            compressible = compressible,
+            compressible_scheme = compressible_scheme,
+            boris_cA = boris_cA,
+            tau_v = tau_v,
+            gamma = gamma,
+            prandtl = prandtl,
+            R_gas = R_gas,
+            mu_visc = mu_visc_fine,
+            zeta_visc = zeta_visc_fine,
+            constant_transport = constant_transport,
+            cubic_defect = cubic_defect,
+            shock_sensor = shock_sensor,
+            glm = glm,
+            glm_alpha = FT(0.5) * FT(glm_alpha),
+            glm_ch = glm_ch,
+            tau_psi = tau_psi_fine,
+            rho_floor = rho_floor,
+            p_floor = p_floor,
+            chi_th = chi_th,
+            chi_sat = chi_sat,
+            c_art_bulk = c_art_bulk,
+            c_art_shear = c_art_shear,
+            c_art_kappa = c_art_kappa,
+            c_art_eta = c_art_eta,
+            c_hyper = c_hyper,
+            c_filter = c_filter,
+            tau_max = tau_max_fine,
+            units = units_fine,
+            use_ka_on_cpu = use_ka_on_cpu,
+            enable_timer = enable_timer,
+            FT = FT,
+            metadata = copy(metadata),
+            _dt_scale = units === nothing ? (FT(0.5) * FT(_dt_scale)) : one(FT),
+            _is_nested_child = true,
+        )
+        t_rat = is_vec ? one(FT) : (tau_f_fine / (FT(2) * tau_f_val))
+        NestedLevel{D, typeof(fine_sim), FT}(fine_sim, p_ranges, t_rat, one(FT) / t_rat)
+    else
+        nothing
+    end
+
     return Simulation{
         D,
         C,
@@ -710,6 +858,7 @@ function Simulation(
         typeof(cparams),
         typeof(dist_ctx),
         typeof(iono_coupler),
+        typeof(fine_level),
     }(
         grid,
         lat,
@@ -732,11 +881,12 @@ function Simulation(
         work,
         dist_ctx,
         iono_coupler,
+        fine_level,
         use_ka_on_cpu,
         false,
         zero(FT),
         0,
-        units_resolved.dt,
+        units_resolved.dt * FT(_dt_scale),
         timer,
         metadata,
     )
@@ -1278,6 +1428,11 @@ function init_fields!(
             )
         end
     end
+    if sim.fine !== nothing
+        init_fields!(sim.fine.sim; rho = rho, u = u, p = p, T = T, B = B, psi = psi)
+        restrict_to_coarse!(sim, sim.fine)
+        prolongate_ghost_halo!(sim.fine, sim, zero(FT))
+    end
     return sim
 end
 
@@ -1663,8 +1818,24 @@ end
     step!(sim::Simulation{D, C, FT, HasMHD, SplitB0})
 
 Advance the simulation by one lattice time step `Δt_lat = 1` (`sim.dt` in physical time).
+When `sim` has `2:1` nested refinement levels (`sim.fine !== nothing`), executes recursive
+acoustic-scaling Berger–Oliger sub-cycling (2 fine sub-steps per coarse step with
+space-time prolongation and conservative fine-to-coarse restriction).
 """
 function step!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, C, FT, HasMHD, SplitB0}
+    if sim.fine === nothing
+        return _step_single_level!(sim)
+    end
+    prolongate_ghost_halo!(sim.fine, sim, zero(FT))
+    _step_single_level!(sim)
+    step!(sim.fine.sim)
+    prolongate_ghost_halo!(sim.fine, sim, FT(0.5))
+    step!(sim.fine.sim)
+    restrict_to_coarse!(sim, sim.fine)
+    return sim
+end
+
+function _step_single_level!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, C, FT, HasMHD, SplitB0}
     if sim.comp_params !== nothing
         if _is_vectorial(sim.comp_params)
             _step_vectorial!(sim)
@@ -2032,8 +2203,9 @@ end
 TimerOutputs.print_timer(sim::Simulation; kwargs...) = TimerOutputs.print_timer(stdout, sim; kwargs...)
 
 function Ionosphere.compute_cross_polar_cap_potential(sim::Simulation)
-    sim.ionosphere !== nothing || throw(ArgumentError("Simulation has no IonosphereModel attached."))
-    return compute_cross_polar_cap_potential(sim.ionosphere)
+    leaf = finest_level(sim)
+    leaf.ionosphere !== nothing || throw(ArgumentError("Simulation has no IonosphereModel attached."))
+    return compute_cross_polar_cap_potential(leaf.ionosphere)
 end
 
 end # module SimulationModule

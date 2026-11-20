@@ -624,6 +624,31 @@ end
             )
             init_fields!(sim_mi3; rho = 1.0, u = (0.16, 0.0, 0.0), p = 0.004, B = (0.0, 0.0, -0.025))
             @test _measure_step_alloc(sim_mi3) == 0
+
+            # Stage 4a: Static 2:1 Nested Refinement (Isothermal 2D & Vectorial 3D3C M-I) 0 B
+            sim_nest2 = Simulation(
+                CPU();
+                dim = 2, n_comp = 2, N = (16, 16), bounds = ((0.0, 1.0), (0.0, 1.0)),
+                collision = BGKCollision(; tau = 0.7),
+                refinement = NestedRefinementConfig(NestedBox((5:12, 5:12))),
+            )
+            init_fields!(sim_nest2; rho = 1.0, u = (0.02, 0.01))
+            @test _measure_step_alloc(sim_nest2) == 0
+
+            sim_nest3 = Simulation(
+                CPU();
+                dim = 3, n_comp = 3, N = (16, 12, 12),
+                bounds = ((-2.0, 2.0), (-1.5, 1.5), (-1.5, 1.5)),
+                bcs = bcs3, mhd = true, tau_g = 0.55, mu_visc = 0.002,
+                compressible = true, compressible_scheme = :vectorial,
+                boris_cA = 0.25, tau_v = 0.53, gamma = 5 / 3,
+                glm = true, shock_sensor = true,
+                field_splitting = DipoleField((0.0, 0.0, -0.35 * 0.25^3), (0.0, 0.0, 0.0); r_min = 0.08),
+                obstacles = obs3_mi, ionosphere = iono_mi,
+                refinement = NestedRefinementConfig(NestedBox((5:12, 4:9, 4:9))),
+            )
+            init_fields!(sim_nest3; rho = 1.0, u = (0.15, 0.0, 0.0), p = 0.004, B = (0.0, 0.0, -0.02))
+            @test _measure_step_alloc(sim_nest3) == 0
         end
     end
 end

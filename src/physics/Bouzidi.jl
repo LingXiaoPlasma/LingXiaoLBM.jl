@@ -2111,6 +2111,14 @@ function compute_obstacle_force(
         scale::Symbol = :grid,
     )
     obs = sim.obstacles
+    if obs === nothing && hasproperty(sim, :fine) && sim.fine !== nothing
+        return compute_obstacle_force(
+            sim.fine.sim;
+            obstacle_id = obstacle_id,
+            include_maxwell = include_maxwell,
+            scale = scale,
+        )
+    end
     obs === nothing && return _zero_force_from_state(sim.state)
     return _compute_obstacle_force_bundle(sim, obs, obstacle_id, include_maxwell, scale)
 end
@@ -2266,6 +2274,15 @@ function compute_obstacle_torque(
         scale::Symbol = :grid,
     )
     obs = sim.obstacles
+    if obs === nothing && hasproperty(sim, :fine) && sim.fine !== nothing
+        return compute_obstacle_torque(
+            sim.fine.sim,
+            center;
+            obstacle_id = obstacle_id,
+            include_maxwell = include_maxwell,
+            scale = scale,
+        )
+    end
     obs === nothing && return _zero_torque_from_state(sim.state)
     return _compute_obstacle_torque_bundle(sim, obs, center, obstacle_id, include_maxwell, scale)
 end

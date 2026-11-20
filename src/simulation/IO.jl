@@ -1,7 +1,7 @@
 module SimulationIO
 
 using Adapt: Adapt
-using JLD2: jldopen, jldsave
+using JLD2: jldopen
 using KernelAbstractions: CPU, KernelAbstractions
 using ReadVTK: VTKFile, get_coordinates, get_data, get_point_data
 using TimerOutputs: TimerOutput
@@ -14,6 +14,7 @@ using ..Distributions:
     StateBundle
 using ..Grids: cell_coords, interior_ranges
 using ..Ionosphere: IonosphereCoupler
+using ..NestedRefinement: NestedLevel
 using ..SimulationModule: Simulation
 using ..Workspace: StepWorkspace
 
@@ -75,20 +76,10 @@ function _iono_to_backend(c::IonosphereCoupler{FT}, obs, backend) where {FT}
     )
 end
 
-"""
-    save_checkpoint(sim::Simulation, filepath::AbstractString; metadata=nothing) -> String
-    save_checkpoint(filepath::AbstractString, sim::Simulation; metadata=nothing) -> String
-
-Serialize complete `Simulation` state (all double-buffered populations, macroscopic fields,
-workspace, boundaries, obstacles, units, and step counters) to a lossless `JLD2` file.
-"""
-function save_checkpoint(
-        sim::Simulation{D, C, FT, HasMHD, SplitB0},
-        filepath::AbstractString;
+function _pack_sim_dict(
+        sim::Simulation{D, C, FT, HasMHD, SplitB0};
         metadata::Union{Nothing, AbstractDict} = nothing,
     ) where {D, C, FT, HasMHD, SplitB0}
-    out_path = endswith(filepath, ".jld2") ? String(filepath) : String(filepath) * ".jld2"
-
     f_a = _as_host(sim.state.f.a)
     f_b = _as_host(sim.state.f.b)
     phi_pairs = sim.state.phi === nothing ? nothing :
@@ -138,46 +129,63 @@ function save_checkpoint(
         "cm_val" => cm_val,
     )
 
-    grid = sim.grid
-    lattice = sim.lattice
-    transverse_lattice = sim.transverse_lattice
-    magnetic_lattice = sim.magnetic_lattice
-    collision = sim.collision
-    forcing = sim.forcing
-    forcing_scheme = sim.forcing_scheme
-    les = sim.les
-    field_splitting = sim.field_splitting
-    comp_params = sim.comp_params
-    units = sim.units
     iono_host = sim.ionosphere === nothing ? nothing : _iono_to_host(sim.ionosphere)
+    fine_ckpt = sim.fine === nothing ? nothing : Dict{String, Any}(
+            "sim" => _pack_sim_dict(sim.fine.sim),
+            "parent_ranges" => sim.fine.parent_ranges,
+            "tau_ratio" => sim.fine.tau_ratio,
+            "inv_tau_ratio" => sim.fine.inv_tau_ratio,
+        )
 
-    jldsave(
-        out_path;
-        params,
-        grid,
-        lattice,
-        transverse_lattice,
-        magnetic_lattice,
-        collision,
-        forcing,
-        forcing_scheme,
-        les,
-        bcs_host,
-        obs_host,
-        field_splitting,
-        comp_params,
-        units,
-        iono_host,
-        f_a,
-        f_b,
-        phi_pairs,
-        h_pair,
-        g_pair,
-        fields_host,
-        grad_u_h,
-        floor_hits_h,
-        meta_dict,
+    return Dict{String, Any}(
+        "params" => params,
+        "grid" => sim.grid,
+        "lattice" => sim.lattice,
+        "transverse_lattice" => sim.transverse_lattice,
+        "magnetic_lattice" => sim.magnetic_lattice,
+        "collision" => sim.collision,
+        "forcing" => sim.forcing,
+        "forcing_scheme" => sim.forcing_scheme,
+        "les" => sim.les,
+        "bcs_host" => bcs_host,
+        "obs_host" => obs_host,
+        "field_splitting" => sim.field_splitting,
+        "comp_params" => sim.comp_params,
+        "units" => sim.units,
+        "iono_host" => iono_host,
+        "fine_ckpt" => fine_ckpt,
+        "f_a" => f_a,
+        "f_b" => f_b,
+        "phi_pairs" => phi_pairs,
+        "h_pair" => h_pair,
+        "g_pair" => g_pair,
+        "fields_host" => fields_host,
+        "grad_u_h" => grad_u_h,
+        "floor_hits_h" => floor_hits_h,
+        "meta_dict" => meta_dict,
     )
+end
+
+"""
+    save_checkpoint(sim::Simulation, filepath::AbstractString; metadata=nothing) -> String
+    save_checkpoint(filepath::AbstractString, sim::Simulation; metadata=nothing) -> String
+
+Serialize complete `Simulation` state (all double-buffered populations, macroscopic fields,
+workspace, boundaries, obstacles, ionosphere, nested refinement levels, units, and step
+counters) to a lossless `JLD2` file.
+"""
+function save_checkpoint(
+        sim::Simulation{D, C, FT, HasMHD, SplitB0},
+        filepath::AbstractString;
+        metadata::Union{Nothing, AbstractDict} = nothing,
+    ) where {D, C, FT, HasMHD, SplitB0}
+    out_path = endswith(filepath, ".jld2") ? String(filepath) : String(filepath) * ".jld2"
+    d = _pack_sim_dict(sim; metadata = metadata)
+    jldopen(out_path, "w") do f
+        for (k, v) in d
+            f[k] = v
+        end
+    end
     return out_path
 end
 
@@ -207,6 +215,14 @@ function load_checkpoint(
     data = jldopen(in_path, "r") do f
         Dict{String, Any}(k => f[k] for k in keys(f))
     end
+    return _unpack_sim_dict(data, backend; use_ka_on_cpu = use_ka_on_cpu)
+end
+
+function _unpack_sim_dict(
+        data::Dict{String, Any},
+        backend = CPU();
+        use_ka_on_cpu::Union{Nothing, Bool} = nothing,
+    )
 
     params = data["params"]
     D = params["D"]::Int
@@ -314,6 +330,18 @@ function load_checkpoint(
     timer = (params["enable_timer"]::Bool) ? TimerOutput() : nothing
     iono_host = get(data, "iono_host", nothing)
     iono = iono_host === nothing ? nothing : _iono_to_backend(iono_host, obs, backend)
+    fine_ckpt = get(data, "fine_ckpt", nothing)
+    fine_lvl = if fine_ckpt !== nothing
+        f_sim = _unpack_sim_dict(fine_ckpt["sim"], backend; use_ka_on_cpu = use_ka_on_cpu)
+        NestedLevel{D, typeof(f_sim), FT}(
+            f_sim,
+            fine_ckpt["parent_ranges"]::NTuple{D, UnitRange{Int}},
+            fine_ckpt["tau_ratio"]::FT,
+            fine_ckpt["inv_tau_ratio"]::FT,
+        )
+    else
+        nothing
+    end
 
     return Simulation{
         D,
@@ -339,6 +367,7 @@ function load_checkpoint(
         typeof(cparams),
         Nothing,
         typeof(iono),
+        typeof(fine_lvl),
     }(
         grid,
         lat,
@@ -361,6 +390,7 @@ function load_checkpoint(
         work,
         nothing,
         iono,
+        fine_lvl,
         use_ka,
         params["parity"]::Bool,
         params["t"]::FT,

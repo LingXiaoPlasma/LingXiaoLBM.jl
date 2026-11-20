@@ -1,0 +1,405 @@
+using Test
+using KernelAbstractions: CPU
+using LBM
+
+@testset "Stage 4a: Static 2:1 Telescopic Nested Mesh Refinement" begin
+    @testset "Option & Geometry Validation" begin
+        @test_throws ArgumentError NestedBox(())
+        @test_throws ArgumentError NestedBox((1:3, 1:8)) # < 4 cells
+        @test_throws ArgumentError NestedBox(((1.0, 0.5), (0.0, 1.0))) # hi <= lo
+        @test_throws ArgumentError NestedRefinementConfig(NestedBox{2}[])
+
+        # Insufficient margin (< 2 coarse cells from parent boundary)
+        @test_throws ArgumentError Simulation(
+            ; dim = 2, N = (16, 16), refinement = NestedRefinementConfig(NestedBox((2:12, 5:12))),
+        )
+        # Dimension mismatch
+        @test_throws ArgumentError Simulation(
+            ; dim = 2, N = (16, 16), refinement = NestedRefinementConfig(NestedBox((5:12,))),
+        )
+        # Incompatible with MPI (Stage 4b)
+        @test_throws ArgumentError Simulation(
+            ;
+            dim = 2, N = (16, 16),
+            refinement = NestedRefinementConfig(NestedBox((5:12, 5:12))),
+            comm = SimulatedMPIComm(0, 1), procs = (1, 1),
+        )
+        # Incompatible with nonzero Galilean shift U0
+        @test_throws ArgumentError Simulation(
+            ;
+            dim = 2, N = (16, 16), compressible = true, U0 = (1, 0),
+            refinement = NestedRefinementConfig(NestedBox((5:12, 5:12))),
+        )
+
+        # Physical-bounds snapping
+        sim_b = Simulation(
+            ;
+            dim = 2, N = (16, 16), bounds = ((0.0, 1.6), (0.0, 1.6)),
+            refinement = NestedRefinementConfig(NestedBox(((0.4, 1.2), (0.4, 1.2)))),
+        )
+        @test num_levels(sim_b) == 2
+        @test sim_b.fine.parent_ranges == (5:12, 5:12)
+        @test finest_level(sim_b).grid.N == (16, 16)
+        @test finest_level(sim_b).grid.dx ≈ 0.05
+        @test finest_level(sim_b).dt ≈ 0.5 * sim_b.dt
+        @test_throws ArgumentError level_sim(sim_b, -1)
+        @test_throws ArgumentError level_sim(sim_b, 2)
+
+        # Obstacle outside finest nested level throws ArgumentError
+        @test_throws ArgumentError Simulation(
+            ;
+            dim = 2, N = (32, 32), bounds = ((0.0, 1.0), (0.0, 1.0)),
+            obstacles = CylinderObstacle((0.1, 0.5), 0.12),
+            refinement = NestedRefinementConfig(NestedBox((9:24, 9:24))),
+        )
+    end
+
+    @testset "2D Planar Couette (BGK/TRT/MRT/HRR, tau_c=0.8 & 1.0) & Poiseuille GuoForcing" begin
+        # 1. Exact linear shear Couette flow across 2:1 interface (verifies post-collision f* reconstruction!)
+        Ny = 20
+        u_top = 0.04
+        bcs_c = DomainBoundaries(
+            2;
+            faces = (
+                PeriodicBoundary(),
+                PeriodicBoundary(),
+                BounceBackBoundary((0.0, 0.0)),
+                BounceBackBoundary((u_top, 0.0)),
+            ),
+        )
+        for (label, coll) in (
+                ("BGK tau=0.8", BGKCollision(; tau = 0.8)),
+                ("BGK tau=1.0", BGKCollision(; tau = 1.0)),
+                ("TRT tau=0.8", TRTCollision(; tau = 0.8)),
+                ("MRT tau=0.8", MRTCollision(; tau = 0.8)),
+                ("HRR tau=0.8", HRRCollision(; tau = 0.8)),
+            )
+            sim_c = Simulation(
+                CPU();
+                dim = 2, n_comp = 2, N = (16, Ny), bounds = ((0.0, 16.0), (0.0, Float64(Ny))),
+                collision = coll, bcs = bcs_c,
+                refinement = NestedRefinementConfig(NestedBox((5:12, 5:16))),
+            )
+            init_fields!(sim_c; rho = 1.0, u = x -> (u_top * x[2] / Ny, 0.0))
+            run_simulation!(sim_c; nsteps = 120)
+            f_sim = finest_level(sim_c)
+            ir_f = interior_ranges(f_sim.grid)
+            max_err = 0.0
+            for j in 1:f_sim.grid.N[2], i in 1:f_sim.grid.N[1]
+                y = cell_coord(f_sim.grid, 2, j)
+                u_ex = u_top * y / Ny
+                max_err = max(max_err, abs(f_sim.state.fields.u[ir_f[1][i], ir_f[2][j], 1] - u_ex))
+            end
+            @test max_err / u_top < 2.0e-4
+        end
+
+        # 2. 2D Poiseuille channel with ConstantBodyForce + GuoForcing across 2:1 interface
+        H = 24.0
+        tau_p = 0.8
+        nu_p = (1.0 / 3.0) * (tau_p - 0.5)
+        u_max_p = 0.03
+        Fx = 8.0 * nu_p * u_max_p / (H * H)
+        bcs_p = DomainBoundaries(
+            2;
+            faces = (
+                PeriodicBoundary(),
+                PeriodicBoundary(),
+                BounceBackBoundary((0.0, 0.0)),
+                BounceBackBoundary((0.0, 0.0)),
+            ),
+        )
+        sim_p = Simulation(
+            CPU();
+            dim = 2, n_comp = 2, N = (16, 24), bounds = ((0.0, 16.0), (0.0, H)),
+            collision = TRTCollision(; tau = tau_p, magic = 3 / 16),
+            forcing = ConstantBodyForce((Fx, 0.0)),
+            bcs = bcs_p,
+            refinement = NestedRefinementConfig(NestedBox((5:12, 6:19))),
+        )
+        init_fields!(sim_p; rho = 1.0, u = x -> (4.0 * u_max_p * (x[2] / H) * (1.0 - x[2] / H), 0.0))
+        run_simulation!(sim_p; nsteps = 200)
+        f_p = finest_level(sim_p)
+        ir_fp = interior_ranges(f_p.grid)
+        max_p_err = 0.0
+        max_x_asym = 0.0
+        for j in 1:f_p.grid.N[2]
+            y = cell_coord(f_p.grid, 2, j)
+            u_ex = 4.0 * u_max_p * (y / H) * (1.0 - y / H)
+            u_left = f_p.state.fields.u[ir_fp[1][1], ir_fp[2][j], 1]
+            u_right = f_p.state.fields.u[ir_fp[1][end], ir_fp[2][j], 1]
+            max_x_asym = max(max_x_asym, abs(u_left - u_right))
+            for i in 1:f_p.grid.N[1]
+                max_p_err = max(max_p_err, abs(f_p.state.fields.u[ir_fp[1][i], ir_fp[2][j], 1] - u_ex))
+            end
+        end
+        @test max_p_err / u_max_p < 0.03
+        @test max_x_asym / u_max_p < 1.0e-3
+
+        # 3. Compressible :hermite with shock_sensor = true (c_filter = 0.13) + obstacle force delegation
+        sim_h = Simulation(
+            CPU();
+            dim = 2, n_comp = 2, N = (24, 24), bounds = ((0.0, 1.0), (0.0, 1.0)),
+            collision = HRRCollision(; tau = 0.65),
+            compressible = true, gamma = 1.4, shock_sensor = true,
+            obstacles = CylinderObstacle((0.5, 0.5), 0.08),
+            refinement = NestedRefinementConfig(NestedBox((7:18, 7:18))),
+        )
+        init_fields!(sim_h; rho = 1.0, u = (0.05, 0.0), T = 1.0)
+        run_simulation!(sim_h; nsteps = 6)
+        @test sim_h.work.floor_hits[1] == 0
+        @test finest_level(sim_h).work.floor_hits[1] == 0
+        @test compute_obstacle_force(sim_h) == compute_obstacle_force(finest_level(sim_h))
+        @test compute_obstacle_torque(sim_h) == compute_obstacle_torque(finest_level(sim_h))
+        @test maximum(abs, compute_obstacle_force(sim_h)) > 1.0e-6
+    end
+
+    @testset "2D Isothermal Taylor-Green Vortex: Viscous Decay, Mass Conservation & CPU/KA Parity" begin
+        function run_tgv_nested(use_ka::Bool)
+            N = (32, 32)
+            L = 2.0 * pi
+            tau_c = 0.65
+            sim = Simulation(
+                CPU();
+                dim = 2, n_comp = 2, N = N, bounds = ((0.0, L), (0.0, L)),
+                collision = BGKCollision(; tau = tau_c),
+                refinement = NestedRefinementConfig(NestedBox((9:24, 9:24))),
+                use_ka_on_cpu = use_ka,
+            )
+            u0 = 0.02
+            init_fields!(
+                sim;
+                rho = x -> 1.0 - (u0^2 / (4.0 * sim.lattice.cs2)) * (cos(2.0 * x[1]) + cos(2.0 * x[2])),
+                u = x -> (-u0 * cos(x[1]) * sin(x[2]), u0 * sin(x[1]) * cos(x[2])),
+            )
+            m0 = compute_total_mass(sim)
+            ek0 = compute_kinetic_energy(sim)
+            run_simulation!(sim; nsteps = 40)
+            m1 = compute_total_mass(sim)
+            ek1 = compute_kinetic_energy(sim)
+            return sim, m0, m1, ek0, ek1
+        end
+
+        s_cpu, m0, m1, ek0, ek1 = run_tgv_nested(false)
+        s_ka, _, _, _, _ = run_tgv_nested(true)
+
+        # Exact time lockstep across levels
+        @test s_cpu.step == 40
+        @test finest_level(s_cpu).step == 80
+        @test finest_level(s_cpu).t ≈ s_cpu.t
+
+        # Discrete mass conservation (O(dx^2) non-refluxed coarse-fine interface)
+        @test abs(m1 - m0) / abs(m0) < 1.0e-4
+
+        # Analytical viscous kinetic-energy decay: E_k(t) = E_k(0) * exp(-4 * nu_lat * k_lat^2 * t_lat)
+        nu_lat = s_cpu.lattice.cs2 * (0.65 - 0.5)
+        k_lat = 2.0 * pi / 32.0
+        ek_analytic = ek0 * exp(-4.0 * nu_lat * k_lat^2 * 40.0)
+        @test abs(ek1 - ek_analytic) / ek_analytic < 0.02
+
+        # Fine interior smoothly matches coarse analytical velocity (no interface blowup)
+        f_sim = finest_level(s_cpu)
+        ir_f = interior_ranges(f_sim.grid)
+        @test maximum(abs, f_sim.state.fields.u[ir_f..., :]) < 0.021
+        decay_tgv = exp(-2.0 * nu_lat * k_lat^2 * 40.0)
+        ir_c = interior_ranges(s_cpu.grid)
+        linf_tgv = maximum(
+            abs(s_cpu.state.fields.u[ir_c[1][i], ir_c[2][j], 1] - (-0.02 * cos(cell_coord(s_cpu.grid, 1, i)) * sin(cell_coord(s_cpu.grid, 2, j)) * decay_tgv))
+                for i in 1:32, j in 1:32
+        ) / 0.02
+        @test linf_tgv < 0.02
+
+        # CPU vs KA parity on both levels
+        @test maximum(abs, s_cpu.state.fields.rho[ir_c...] .- s_ka.state.fields.rho[ir_c...]) <= 1.0e-13
+        @test maximum(abs, s_cpu.state.fields.u[ir_c..., :] .- s_ka.state.fields.u[ir_c..., :]) <= 1.0e-13
+        @test maximum(abs, f_sim.state.fields.rho[ir_f...] .- finest_level(s_ka).state.fields.rho[ir_f...]) <= 1.0e-13
+        @test maximum(abs, f_sim.state.fields.u[ir_f..., :] .- finest_level(s_ka).state.fields.u[ir_f..., :]) <= 1.0e-13
+    end
+
+    @testset "1D3C Vectorial MHD Alfven Wave Transmission Across 2:1 Interface" begin
+        function run_1d_alfven(use_ka::Bool)
+            sim = Simulation(
+                CPU();
+                dim = 1, n_comp = 3, N = 64, bounds = ((0.0, 64.0),),
+                mhd = true, tau_g = 0.53, mu_visc = 0.0, tau_v = 0.52,
+                compressible = true, compressible_scheme = :vectorial,
+                gamma = 5.0 / 3.0, glm = true, shock_sensor = false,
+                field_splitting = UniformBackgroundField((0.15, 0.0, 0.0)),
+                refinement = NestedRefinementConfig(NestedBox((21:44,))),
+                use_ka_on_cpu = use_ka,
+            )
+            # Right-going Alfven wave packet centered at x=12 (coarse), propagating into fine [20, 44]
+            amp = 0.02
+            init_fields!(
+                sim;
+                rho = 1.0,
+                u = x -> (0.0, -amp * exp(-((x[1] - 12.0) / 4.0)^2), 0.0),
+                p = 0.1,
+                B = x -> (0.0, amp * exp(-((x[1] - 12.0) / 4.0)^2), 0.0),
+            )
+            m0 = compute_total_mass(sim)
+            run_simulation!(sim; nsteps = 120) # travels 120 * 0.15 = 18 -> centered at x=30 (inside fine patch!)
+            m1 = compute_total_mass(sim)
+            return sim, m0, m1
+        end
+
+        s_cpu, m0, m1 = run_1d_alfven(false)
+        s_ka, _, _ = run_1d_alfven(true)
+        f_cpu = finest_level(s_cpu)
+        f_ka = finest_level(s_ka)
+
+        @test s_cpu.work.floor_hits[1] == 0
+        @test f_cpu.work.floor_hits[1] == 0
+        @test abs(m1 - m0) / abs(m0) < 1.0e-4
+
+        # Peak of wave packet has cleanly entered the fine patch around x = 30
+        ir_f = interior_ranges(f_cpu.grid)
+        by_f = f_cpu.state.fields.B[ir_f..., 2]
+        @test maximum(by_f) > 0.012
+        # Negligible spurious reflection left behind in coarse region x < 16
+        ir_c = interior_ranges(s_cpu.grid)
+        by_c = s_cpu.state.fields.B[ir_c..., 2]
+        @test maximum(abs, by_c[1:12]) < 0.002
+
+        # CPU vs KA parity on both levels
+        @test maximum(abs, s_cpu.state.fields.B[ir_c..., :] .- s_ka.state.fields.B[ir_c..., :]) <= 1.0e-13
+        @test maximum(abs, f_cpu.state.fields.B[ir_f..., :] .- f_ka.state.fields.B[ir_f..., :]) <= 1.0e-13
+    end
+
+    @testset "3-Level (4:1) Telescopic Hierarchy & Exact Time/Step Lockstep" begin
+        ref3 = NestedRefinementConfig(
+            NestedBox((7:26, 7:26)),   # level 1: 40x40
+            NestedBox((11:30, 11:30)), # level 2: 40x40 at dx/4
+        )
+        s_cpu = Simulation(
+            CPU();
+            dim = 2, n_comp = 2, N = (32, 32), bounds = ((0.0, 32.0), (0.0, 32.0)),
+            collision = TRTCollision(; tau = 0.65),
+            refinement = ref3,
+            use_ka_on_cpu = false,
+        )
+        s_ka = Simulation(
+            CPU();
+            dim = 2, n_comp = 2, N = (32, 32), bounds = ((0.0, 32.0), (0.0, 32.0)),
+            collision = TRTCollision(; tau = 0.65),
+            refinement = ref3,
+            use_ka_on_cpu = true,
+        )
+        @test num_levels(s_cpu) == 3
+        @test level_sim(s_cpu, 1).grid.dx ≈ 0.5
+        @test level_sim(s_cpu, 2).grid.dx ≈ 0.25
+
+        for s in (s_cpu, s_ka)
+            init_fields!(
+                s;
+                rho = x -> 1.0 + 0.02 * exp(-((x[1] - 16.0)^2 + (x[2] - 16.0)^2) / 16.0),
+                u = (0.02, 0.01),
+            )
+            run_simulation!(s; nsteps = 8)
+        end
+
+        @test s_cpu.step == 8
+        @test level_sim(s_cpu, 1).step == 16
+        @test level_sim(s_cpu, 2).step == 32
+        @test level_sim(s_cpu, 2).t ≈ s_cpu.t
+
+        for lvl in 0:2
+            a = level_sim(s_cpu, lvl)
+            b = level_sim(s_ka, lvl)
+            ir = interior_ranges(a.grid)
+            @test maximum(abs, a.state.fields.rho[ir...] .- b.state.fields.rho[ir...]) <= 1.0e-13
+            @test maximum(abs, a.state.fields.u[ir..., :] .- b.state.fields.u[ir..., :]) <= 1.0e-13
+        end
+    end
+
+    @testset "3D3C Nested Vectorial Magnetosphere-Ionosphere Coupling & JLD2 Checkpointing" begin
+        function build_nested_3d_mi(use_ka::Bool)
+            r_sph = 0.25
+            r_cav = 0.55
+            p_inf = 0.004
+            dip = DipoleField((0.0, 0.0, -0.35 * r_sph^3), (0.0, 0.0, 0.0); r_min = 0.08)
+            obs = SphereObstacle(
+                (0.0, 0.0, 0.0), r_sph;
+                hydro_bc = :magnetosphere_inner, rho_wall = 1.0, p_wall = 0.008, magnetic_bc = :conducting,
+            )
+            iono = IonosphereModel(
+                ; r_iono = 0.125, r_sample = 0.42, n_theta = 16, n_phi = 32,
+                sigma_P = 5.0, sigma_H = (th, ph) -> 2.0 * cos(th),
+                couple_every = 2, u_max = 0.08, dirichlet_equator = true, tol = 1.0e-11,
+            )
+            bcs = DomainBoundaries(
+                3;
+                faces = (
+                    SupersonicInflowBoundary(1.0, (0.15, 0.0, 0.0), p_inf; dim = 3, B_in = (0.0, 0.0, -0.02)),
+                    ExtrapolationOutflowBoundary(),
+                    ExtrapolationOutflowBoundary(),
+                    ExtrapolationOutflowBoundary(),
+                    ExtrapolationOutflowBoundary(),
+                    ExtrapolationOutflowBoundary(),
+                ),
+            )
+            # Coarse 16x12x12 over [-2, 2] x [-1.5, 1.5] x [-1.5, 1.5] (dx=0.25)
+            # Fine 16x12x12 over [-1, 1] x [-0.75, 0.75] x [-0.75, 0.75] (dx=0.125) hosting sphere + ionosphere!
+            sim = Simulation(
+                CPU();
+                dim = 3, n_comp = 3, N = (16, 12, 12),
+                bounds = ((-2.0, 2.0), (-1.5, 1.5), (-1.5, 1.5)),
+                bcs = bcs, mhd = true, tau_g = 0.55, mu_visc = 0.002,
+                compressible = true, compressible_scheme = :vectorial,
+                boris_cA = 0.25, tau_v = 0.53, gamma = 5.0 / 3.0,
+                glm = true, shock_sensor = true,
+                field_splitting = dip, obstacles = obs, ionosphere = iono,
+                refinement = NestedRefinementConfig(NestedBox((5:12, 4:9, 4:9))),
+                use_ka_on_cpu = use_ka,
+            )
+            init_fields!(
+                sim;
+                rho = 1.0,
+                u = x -> begin
+                    r = hypot(x[1], x[2], x[3])
+                    fac = clamp((r - r_sph) / (r_cav - r_sph), 0.0, 1.0)^2
+                    return (0.15 * fac, 0.0, 0.0)
+                end,
+                p = p_inf,
+                B = (0.0, 0.0, -0.02),
+            )
+            run_simulation!(sim; nsteps = 6)
+            return sim
+        end
+
+        s_cpu = build_nested_3d_mi(false)
+        s_ka = build_nested_3d_mi(true)
+        f_cpu = finest_level(s_cpu)
+        f_ka = finest_level(s_ka)
+
+        @test num_levels(s_cpu) == 2
+        @test s_cpu.obstacles === nothing
+        @test s_cpu.ionosphere === nothing
+        @test f_cpu.obstacles !== nothing
+        @test f_cpu.ionosphere !== nothing
+        @test s_cpu.work.floor_hits[1] == 0
+        @test f_cpu.work.floor_hits[1] == 0
+
+        cpcp = compute_cross_polar_cap_potential(s_cpu)
+        @test cpcp.north > 1.0e-6
+        @test cpcp.south > 1.0e-6
+
+        ir_c = interior_ranges(s_cpu.grid)
+        ir_f = interior_ranges(f_cpu.grid)
+        @test maximum(abs, s_cpu.state.fields.B[ir_c..., :] .- s_ka.state.fields.B[ir_c..., :]) <= 1.0e-12
+        @test maximum(abs, f_cpu.state.fields.B[ir_f..., :] .- f_ka.state.fields.B[ir_f..., :]) <= 1.0e-12
+        @test maximum(abs, f_cpu.ionosphere.Phi .- f_ka.ionosphere.Phi) <= 1.0e-12
+
+        # Lossless JLD2 checkpoint round-trip across nested levels + ionosphere
+        mktempdir() do tmpd
+            ckpt = joinpath(tmpd, "nested_mi_ckpt.jld2")
+            save_checkpoint(s_cpu, ckpt)
+            s_re = load_checkpoint(ckpt, CPU())
+            @test num_levels(s_re) == 2
+            @test compute_cross_polar_cap_potential(s_re) == cpcp
+            run_simulation!(s_cpu; nsteps = 2)
+            run_simulation!(s_re; nsteps = 2)
+            @test maximum(abs, finest_level(s_re).ionosphere.Phi .- finest_level(s_cpu).ionosphere.Phi) <= 1.0e-14
+            @test maximum(abs, finest_level(s_re).state.fields.B[ir_f..., :] .- finest_level(s_cpu).state.fields.B[ir_f..., :]) <= 1.0e-14
+        end
+    end
+end

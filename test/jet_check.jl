@@ -402,6 +402,15 @@ function main()
     init_fields!(sim_mi3; rho = 1.0, u = (0.15, 0.0, 0.0), p = 0.004, B = (0.0, 0.0, -0.02))
     JET.@test_opt target_modules = (LBM,) _run_step(sim_mi3)
 
+    sim_nest2 = Simulation(
+        CPU();
+        dim = 2, n_comp = 2, N = (16, 16), bounds = ((0.0, 1.0), (0.0, 1.0)),
+        collision = BGKCollision(; tau = 0.7),
+        refinement = NestedRefinementConfig(NestedBox((5:12, 5:12))),
+    )
+    init_fields!(sim_nest2; rho = 1.0, u = (0.02, 0.01))
+    JET.@test_opt target_modules = (LBM,) _run_step(sim_nest2)
+
     sim_dist = Simulation(
         CPU();
         dim = 2,

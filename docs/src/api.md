@@ -16,10 +16,10 @@ Modules = [LBM.Equilibrium, LBM.Collisions, LBM.Moments, LBM.Forcing, LBM.Turbul
 Private = false
 ```
 
-## Compressible Physics, Shocks & Magnetohydrodynamics
+## Compressible Physics, Shocks, Refinement & Magnetohydrodynamics
 
 ```@autodocs
-Modules = [LBM.CompressibleConfig, LBM.CubicDefect, LBM.ShockSensor, LBM.FieldSplitting, LBM.LatticeGLM]
+Modules = [LBM.CompressibleConfig, LBM.CubicDefect, LBM.ShockSensor, LBM.NestedRefinement, LBM.FieldSplitting, LBM.LatticeGLM]
 Private = false
 ```
 
