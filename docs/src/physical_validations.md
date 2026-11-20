@@ -97,3 +97,10 @@ rec = compute_reconnection_rate(sim; x_point = (0.0, 0.0))
 - **Verification:** Reaches near-strong-shock compression ($\max \rho / \rho_\infty \approx 3.92$ vs monatomic limit $4.0$, $\max p / p_\infty > 170$) with `floor_hits == 0`, clean magnetic standoff ahead of the unmagnetized cylinder reference, and 3D3C ($M_\infty = 6.0, M_A = 8.0$) parity (`test/test_vectorial_high_mach.jl`, `examples/vectorial_high_mach_bow_shock.jl`).
 
 ![High-Mach Vectorial Boris-MHD Dipole Bow Shock](assets/figures/fig_vectorial_high_mach_bow_shock.png)
+
+## 12. 2D3C Hall-GEM Harris Sheet Reconnection (Quadrupolar Hall $B_z$)
+
+- **Setup:** `2D3C` compressible Harris current sheet (`128 × 64`, `compressible_scheme = :vectorial`, `tau_v = tau_g = 0.525`, `glm = true`, `ConductingWallBoundary` on $y$, `PeriodicBoundary` on $x$, $B_0 = 0.10$, $p_0 = 0.06$, $\delta = 3.0$) comparing resistive MHD (`hall_di = 0.0`) against Hall MHD (`hall_di = 2.5`) with zero initial out-of-plane field ($B_z(t=0) = 0$).
+- **Verification:** Spontaneously generates the textbook 4-quadrant antisymmetric out-of-plane Hall magnetic field $B_z(x, y)$ around the X-point separatrix ($\max |B_z| / B_0 \approx 4.2\%$ vs $0.0$ in resistive MHD) and accelerates reconnected magnetic flux growth $\Delta\Phi(t)$ with `floor_hits == 0` (`test/test_hall_mhd.jl`, `examples/hall_reconnection_2d.jl`).
+
+![2D3C Hall-GEM Magnetic Reconnection and Quadrupolar Hall Field](assets/figures/fig_hall_reconnection_2d.png)

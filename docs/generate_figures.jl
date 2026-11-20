@@ -1173,6 +1173,151 @@ function generate_mpi_performance_summary()
     return nothing
 end
 
+# ------------------------------------------------------------------------------
+# 10. 2D3C Hall-GEM Harris Reconnection: Quadrupolar Hall B_z & Reconnection Rate
+# ------------------------------------------------------------------------------
+function generate_hall_reconnection()
+    println("  [10/10] Hall-GEM 2D3C magnetic reconnection (quadrupolar B_z)...")
+    Nx, Ny = 128, 64
+    Lx, Ly = Float64(Nx), Float64(Ny)
+    B0 = 0.1
+    delta = 3.0
+    p0 = 0.06
+    psi_pert = 0.05 * B0 * Ly / (2.0 * pi)
+    nsteps = 500
+    sample_every = 20
+
+    function run_case(d_i::Float64)
+        w_y = ConductingWallBoundary((0.0, 0.0, 0.0); Bn_wall = 0.0)
+        bcs = DomainBoundaries(2; faces = (PeriodicBoundary(), PeriodicBoundary(), w_y, w_y))
+        sim = Simulation(
+            CPU();
+            dim = 2,
+            n_comp = 3,
+            N = (Nx, Ny),
+            bounds = ((0.0, Lx), (0.0, Ly)),
+            bcs = bcs,
+            mhd = true,
+            tau_g = 0.525,
+            mu_visc = 0.0,
+            tau_v = 0.525,
+            hall_di = d_i,
+            compressible = true,
+            compressible_scheme = :vectorial,
+            gamma = 5.0 / 3.0,
+            glm = true,
+            shock_sensor = false,
+        )
+        init_fields!(
+            sim;
+            rho = x -> begin
+                y = x[2] - 0.5 * Ly
+                1.0 + 0.5 * (B0^2 / p0) * sech(y / delta)^2
+            end,
+            u = (0.0, 0.0, 0.0),
+            p = x -> begin
+                y = x[2] - 0.5 * Ly
+                p0 + 0.5 * B0^2 * sech(y / delta)^2
+            end,
+            B = x -> begin
+                xc = x[1] - 0.5 * Lx
+                yc = x[2] - 0.5 * Ly
+                bx = B0 * tanh(yc / delta) - psi_pert * (pi / Ly) * cos(2.0 * pi * xc / Lx) * sin(pi * yc / Ly)
+                by = psi_pert * (2.0 * pi / Lx) * sin(2.0 * pi * xc / Lx) * cos(pi * yc / Ly)
+                return (bx, by, 0.0)
+            end,
+        )
+        ir = interior_ranges(sim.grid)
+        rec0 = compute_reconnection_rate(sim; x_point = (0.5 * Lx, 0.5 * Ly))
+        flux0 = Float64(rec0.reconnected_flux)
+        ts = Float64[0.0]
+        dflux = Float64[0.0]
+        max_bz = Float64[0.0]
+        for s in sample_every:sample_every:nsteps
+            run_simulation!(sim; nsteps = sample_every)
+            rec = compute_reconnection_rate(sim; x_point = (0.5 * Lx, 0.5 * Ly))
+            push!(ts, Float64(s))
+            push!(dflux, Float64(rec.reconnected_flux) - flux0)
+            push!(max_bz, maximum(abs, sim.state.fields.B[ir..., 3]) / B0)
+        end
+        return sim, ts, dflux, max_bz
+    end
+
+    sim_res, ts, dflux_res, _ = run_case(0.0)
+    sim_hall, _, dflux_hall, bz_peak_hall = run_case(2.5)
+    @assert sim_res.work.floor_hits[1] == 0 && sim_hall.work.floor_hits[1] == 0
+
+    ir = interior_ranges(sim_hall.grid)
+    Bx = Array(sim_hall.state.fields.B[ir..., 1])
+    By = Array(sim_hall.state.fields.B[ir..., 2])
+    Bz = Array(sim_hall.state.fields.B[ir..., 3]) ./ B0
+    J = compute_current_density_field(sim_hall)
+    Jz = J[:, :, 3]
+
+    # Integrate in-plane magnetic flux function A_z (B_x = ∂_y A_z, B_y = -∂_x A_z)
+    Az = zeros(Float64, Nx, Ny)
+    for ix in 2:Nx
+        Az[ix, 1] = Az[ix - 1, 1] - 0.5 * (By[ix - 1, 1] + By[ix, 1])
+    end
+    for iy in 2:Ny, ix in 1:Nx
+        Az[ix, iy] = Az[ix, iy - 1] + 0.5 * (Bx[ix, iy - 1] + Bx[ix, iy])
+    end
+
+    xs = [cell_coord(sim_hall.grid, 1, ix) - 0.5 * Lx for ix in 1:Nx]
+    ys = [cell_coord(sim_hall.grid, 2, iy) - 0.5 * Ly for iy in 1:Ny]
+
+    fig = Figure(; size = (1560, 300), fontsize = 15)
+
+    bz_lim = maximum(abs, Bz)
+    ax1 = Axis(
+        fig[1, 1];
+        title = L"Hall Magnetic Field $B_z / B_0$ ($d_i = 2.5$)",
+        titlesize = 15,
+        xlabel = L"x - L_x/2",
+        ylabel = L"y - L_y/2",
+        aspect = DataAspect(),
+    )
+    hm1 = heatmap!(ax1, xs, ys, Bz; colormap = :RdBu, colorrange = (-bz_lim, bz_lim))
+    contour!(ax1, xs, ys, Az; levels = 14, color = (:black, 0.55), linewidth = 1.0)
+    Colorbar(fig[1, 2], hm1; label = L"B_z / B_0", width = 14)
+
+    jz_lim = maximum(abs, Jz)
+    ax2 = Axis(
+        fig[1, 3];
+        title = L"Current Density $J_z$ (Hall X-Point)",
+        titlesize = 15,
+        xlabel = L"x - L_x/2",
+        ylabel = L"y - L_y/2",
+        aspect = DataAspect(),
+    )
+    hm2 = heatmap!(ax2, xs, ys, Jz; colormap = :inferno, colorrange = (-jz_lim, 0.25 * jz_lim))
+    contour!(ax2, xs, ys, Az; levels = 14, color = (:white, 0.45), linewidth = 0.9)
+    Colorbar(fig[1, 4], hm2; label = L"J_z", width = 14)
+
+    ax3 = Axis(
+        fig[1, 5];
+        title = "Hall vs Resistive Reconnection",
+        titlesize = 15,
+        xlabel = "Lattice Time Steps",
+        ylabel = L"\Delta\Phi(t)\text{ / }\max|B_z|/B_0",
+    )
+    lines!(ax3, ts, dflux_hall; color = :crimson, linewidth = 2.5, label = L"\Delta\Phi\ (d_i = 2.5)")
+    lines!(ax3, ts, dflux_res; color = :royalblue, linestyle = :dash, linewidth = 2.2, label = L"\Delta\Phi\ (d_i = 0)")
+    lines!(ax3, ts, bz_peak_hall; color = :darkorange, linestyle = :dot, linewidth = 2.5, label = L"\max|B_z|/B_0\ (d_i = 2.5)")
+    axislegend(ax3; position = :lt, labelsize = 13, backgroundcolor = (:white, 0.88))
+
+    colsize!(fig.layout, 1, Aspect(1, 2.0))
+    colsize!(fig.layout, 3, Aspect(1, 2.0))
+    colgap!(fig.layout, 1, 8)
+    colgap!(fig.layout, 2, 22)
+    colgap!(fig.layout, 3, 8)
+    colgap!(fig.layout, 4, 24)
+
+    _save_fig(fig, "fig_hall_reconnection_2d")
+    GC.gc()
+    return nothing
+end
+
 function main()
     println("Generating documentation figures into ", relpath(FIGURES_DIR, REPO_ROOT), " ...")
     figures = Dict{String, Any}()
@@ -1254,8 +1399,16 @@ function main()
         "generate_mpi_performance_summary()",
     )
 
+    generate_hall_reconnection()
+    record_figure!(
+        figures,
+        "fig_hall_reconnection_2d",
+        ["docs/generate_figures.jl", "examples/hall_reconnection_2d.jl"],
+        "generate_hall_reconnection()",
+    )
+
     write_manifest!(figures; generated_by = "docs/generate_figures.jl")
-    println("Done generating all 9 documentation figures.")
+    println("Done generating all 10 documentation figures.")
     return nothing
 end
 
