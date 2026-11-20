@@ -235,6 +235,25 @@ using LBM
             @test occursin("test_run_000015.vtr", pvd_txt)
             d_last = load_vtk_fields(joinpath(tmpdir, "test_run_000015.vtr"))
             @test haskey(d_last, :rho) && haskey(d_last, :B)
+
+            # Multi-level nested VTK export writes level 0 + _L1.vtr (with solid_mask on finest level)
+            sim_n = Simulation(
+                CPU();
+                dim = 2, n_comp = 2, N = (16, 16), bounds = ((0.0, 1.0), (0.0, 1.0)),
+                collision = BGKCollision(; tau = 0.7),
+                obstacles = CylinderObstacle((0.5, 0.5), 0.1),
+                refinement = NestedRefinementConfig(NestedBox((5:12, 5:12))),
+            )
+            init_fields!(sim_n; rho = 1.0, u = (0.02, 0.0))
+            run_simulation!(sim_n; nsteps = 3)
+            files_n = write_vtk_fields(sim_n, joinpath(tmpdir, "nested_out"))
+            @test length(files_n) == 2
+            @test isfile(files_n[1]) && isfile(files_n[2])
+            d_l0 = load_vtk_fields(files_n[1])
+            d_l1 = load_vtk_fields(files_n[2])
+            @test size(d_l0.rho) == (16, 16)
+            @test size(d_l1.rho) == (16, 16)
+            @test haskey(d_l1, :solid_mask) && any(>(0.5), d_l1.solid_mask)
         end
     end
 end

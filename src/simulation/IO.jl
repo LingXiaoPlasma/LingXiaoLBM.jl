@@ -472,18 +472,9 @@ function _pack_vtk_int_vec3(arr::Array{FT}, dims3::NTuple{3, Int}, D::Int) where
     return out
 end
 
-"""
-    write_vtk_fields(sim::Simulation, filepath::AbstractString) -> Vector{String}
-    write_vtk_fields(filepath::AbstractString, sim::Simulation) -> Vector{String}
-
-Export interior macroscopic fields (`rho`, `p`, `u`, plus active `T`, `E_tot`, `B`, `B0`,
-`B_tot`, `J`, `psi`, `shock_sensor`, `solid_mask`) in `Float64` to a `.vtr` VTK rectilinear
-grid file and return the written filename(s).
-"""
-function write_vtk_fields(
-        sim::Simulation{D, C, FT, HasMHD, SplitB0}, filepath::AbstractString
+function _write_vtk_single_level(
+        sim::Simulation{D, C, FT, HasMHD, SplitB0}, clean_path::AbstractString
     ) where {D, C, FT, HasMHD, SplitB0}
-    clean_path = endswith(filepath, ".vtr") ? filepath[1:(end - 4)] : String(filepath)
     cc = cell_coords(sim.grid)
     x_pts = collect(Float64, cc[1])
     y_pts = D >= 2 ? collect(Float64, cc[2]) : [0.0]
@@ -522,6 +513,31 @@ function write_vtk_fields(
     vtk["time"] = Float64(sim.t)
     vtk["step"] = Float64(sim.step)
     return vtk_save(vtk)
+end
+
+"""
+    write_vtk_fields(sim::Simulation, filepath::AbstractString) -> Vector{String}
+    write_vtk_fields(filepath::AbstractString, sim::Simulation) -> Vector{String}
+
+Export interior macroscopic fields (`rho`, `p`, `u`, plus active `T`, `E_tot`, `B`, `B0`,
+`B_tot`, `J`, `psi`, `shock_sensor`, `solid_mask`) in `Float64` to `.vtr` VTK rectilinear
+grid file(s) and return the written filename(s). For multi-level nested simulations
+(`sim.fine !== nothing`), exports level 0 to `filepath.vtr` and each refined level `l >= 1`
+to `<filepath>_L<l>.vtr`.
+"""
+function write_vtk_fields(
+        sim::Simulation, filepath::AbstractString
+    )
+    clean_path = endswith(filepath, ".vtr") ? filepath[1:(end - 4)] : String(filepath)
+    out = _write_vtk_single_level(sim, clean_path)
+    cur = sim.fine
+    lvl = 1
+    while cur !== nothing
+        append!(out, _write_vtk_single_level(cur.sim, "$(clean_path)_L$(lvl)"))
+        cur = cur.sim.fine
+        lvl += 1
+    end
+    return out
 end
 
 function write_vtk_fields(filepath::AbstractString, sim::Simulation)

@@ -1915,14 +1915,14 @@ function _link_force_vectorial_lattice(
         B0_h::Array{FT},
         links::BoundaryLinkList{D, C, FT},
         lat::VelocitySet{D, Q, FT},
-        cparams::CompressibleParams{D, C, FT},
+        cparams::CompressibleParams{D, C, FT, HasMHD, SplitB0},
         inv_mu0::FT,
         mode_code::Int,
         has_mhd::Bool,
         split_b0::Bool,
         include_maxwell::Bool,
         l::Int,
-    ) where {D, Q, C, FT}
+    ) where {D, Q, C, FT, HasMHD, SplitB0}
     n_sp = links.n_spatial
     use_curved = mode_code != MODE_BOUNCE_BACK
     return @inbounds begin
@@ -1943,19 +1943,19 @@ function _link_force_vectorial_lattice(
             p_r = links.wall_p[l]
             U_r, F_r = vectorial_state_and_flux(
                 rho_r, u_w, p_r, B1, B0, cparams.gamma, cparams.inv_mu0, cparams.boris_inv_cA2,
-                cparams.U0, Val(D), Val(has_mhd), Val(split_b0),
+                cparams.U0, Val(D), Val(HasMHD), Val(SplitB0),
             )
             col_f1 = (i - 1) * n_sp
             f_f_1 = f_h[sf + col_f1]
             f_in_1 = equilibrium_vectorial(lat, oi, 1, U_r, F_r)
-            dm_flux = f_f_1 - f_in_1
+            dm_flux_r = f_f_1 - f_in_1
             SVector{C, FT}(
                 ntuple(Val(C)) do a
                     m = 1 + a
                     col_fm = (i - 1 + Q * (m - 1)) * n_sp
                     f_fa = f_h[sf + col_fm]
                     f_ina = equilibrium_vectorial(lat, oi, m, U_r, F_r)
-                    (f_fa - f_ina) - u_w[a] * dm_flux
+                    (f_fa - f_ina) - u_w[a] * dm_flux_r
                 end,
             )
         else
@@ -1976,7 +1976,7 @@ function _link_force_vectorial_lattice(
                 f_f_1, f_h[sff + col_f1], f_h[sfff + col_f1],
                 f_h[sf + col_o1], f_h[sff + col_o1], delta_mass, q_val, vup, mode_code,
             )
-            dm_flux = f_f_1 - f_in_1
+            dm_flux_w = f_f_1 - f_in_1
 
             m_Bw = rho_w * u_w
             two_w = FT(2) * lat.w[i]
@@ -1991,7 +1991,7 @@ function _link_force_vectorial_lattice(
                         f_fa, f_h[sff + col_fm], f_h[sf + col_om],
                         two_w * m_Bw[a], q_val, vup, use_curved,
                     )
-                    (f_fa - f_ina) - u_w[a] * dm_flux
+                    (f_fa - f_ina) - u_w[a] * dm_flux_w
                 end,
             )
         end

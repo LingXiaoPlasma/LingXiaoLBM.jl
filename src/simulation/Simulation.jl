@@ -1436,6 +1436,24 @@ function init_fields!(
     return sim
 end
 
+@inline function _filter_bounds(dist::Nothing, bcs, grid, ::Val{D}) where {D}
+    return ntuple(
+        d -> (bcs.faces[2 * d - 1] isa PeriodicBoundary) ?
+            (grid.halo, grid.halo + grid.N[d] + 1) :
+            (grid.halo + 1, grid.halo + grid.N[d]),
+        Val(D),
+    )
+end
+
+@inline function _filter_bounds(dist::DistributedSimContext, bcs, grid, ::Val{D}) where {D}
+    part = dist.partition
+    stab = dist.stabilize_bounds
+    return ntuple(
+        d -> part.periodic[d] ? (grid.halo, grid.halo + grid.N[d] + 1) : stab[d],
+        Val(D),
+    )
+end
+
 function _step_compressible!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, C, FT, HasMHD, SplitB0}
     grid = sim.grid
     lat = sim.lattice
@@ -1650,20 +1668,7 @@ function _step_compressible!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
                     _nq(lat), _nq(lat_t), _nq(lat_m), c_mag_v,
                 )
             end
-            filt_bounds = if sim.dist !== nothing
-                part = sim.dist.partition
-                ntuple(
-                    d -> part.periodic[d] ? (grid.halo, grid.halo + grid.N[d] + 1) : sim.dist.stabilize_bounds[d],
-                    Val(D),
-                )
-            else
-                ntuple(
-                    d -> (sim.bcs.faces[2 * d - 1] isa PeriodicBoundary) ?
-                        (grid.halo, grid.halo + grid.N[d] + 1) :
-                        (grid.halo + 1, grid.halo + grid.N[d]),
-                    Val(D),
-                )
-            end
+            filt_bounds = _filter_bounds(sim.dist, sim.bcs, grid, Val(D))
             if use_cpu_fast
                 compressible_filter_cpu!(
                     f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, h_dst, h_src, g_dst, g_src,
