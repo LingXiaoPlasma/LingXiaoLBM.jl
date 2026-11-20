@@ -111,3 +111,10 @@ rec = compute_reconnection_rate(sim; x_point = (0.0, 0.0))
 - **Verification:** Forms a crisp 3D detached bow shock and compressed dipole magnetosphere with `floor_hits == 0`, drives a two-cell dawn–dusk polar-cap electrostatic potential $\Phi(\theta, \phi)$ rotated by the non-uniform Hall conductance, and maintains symmetric northern/southern cross-polar-cap potential evolution (`test/test_ionosphere_mi.jl`, `examples/magnetosphere_mi_coupling_3d.jl`).
 
 ![3D3C Supersonic Magnetosphere-Ionosphere Coupling Showcase](assets/figures/fig_magnetosphere_mi_coupling_3d.png)
+
+## 14. 3-Level (`4:1`) Telescopic Nested 3D3C Magnetosphere–Ionosphere Showcase
+
+- **Setup:** Three-level (`4:1`) static telescopic nested 3D3C southward-IMF magnetosphere (`40 × 32 × 32` per level, `dx = 0.25 -> 0.125 -> 0.0625`, `122,880` total cells vs `2,621,440` equivalent uniform cells — **`21.3×` cell reduction**) spanning `x ∈ [-3, 7]`, `y, z ∈ [-4, 4]` at $M_\infty \approx 3.9, M_A = 8.3$, with `compressible_scheme = :vectorial`, `boris_cA = 0.22`, `DipoleField` ($m_z < 0, B_{\text{surf}} = 1.0$), `:magnetosphere_inner` `SphereObstacle` (`r = 0.25`), and two-way `IonosphereModel` (`r_sample = 0.40`) on the finest level L2.
+- **Verification:** Seamless bow shock and magnetotail propagation across both `2:1` coarse–fine interfaces with `floor_hits == (0, 0, 0)` on all three levels, clean closed-dipole sampling inside `r_sample = 0.40`, and symmetric two-cell dawn–dusk polar convection potential (`CPCP_N ≈ CPCP_S ≈ 2.25 × 10⁻³`) (`test/test_nested_refinement.jl`, `examples/nested_magnetosphere_3d.jl`).
+
+![3-Level Nested 3D3C Magnetosphere-Ionosphere Showcase](assets/figures/fig_nested_magnetosphere_3d.png)

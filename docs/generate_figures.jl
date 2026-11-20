@@ -1535,6 +1535,232 @@ function generate_magnetosphere_mi_coupling_3d()
     return nothing
 end
 
+function _extract_meridional_slice(sim_lvl, r_sph::Float64)
+    ir = interior_ranges(sim_lvl.grid)
+    Nx, Ny, Nz = sim_lvl.grid.N
+    iy_mid = Ny ÷ 2
+    xs = [cell_coord(sim_lvl.grid, 1, ix) for ix in 1:Nx]
+    zs = [cell_coord(sim_lvl.grid, 3, iz) for iz in 1:Nz]
+    dx = sim_lvl.grid.dx
+    rho_xz = Matrix{Float64}(undef, Nx, Nz)
+    Bx_xz = Matrix{Float64}(undef, Nx, Nz)
+    Bz_xz = Matrix{Float64}(undef, Nx, Nz)
+    for iz in 1:Nz, ix in 1:Nx
+        r = hypot(xs[ix], zs[iz])
+        if r < r_sph
+            rho_xz[ix, iz] = NaN
+            Bx_xz[ix, iz] = 0.0
+            Bz_xz[ix, iz] = 0.0
+        else
+            rho_xz[ix, iz] = sim_lvl.state.fields.rho[ir[1][ix], ir[2][iy_mid], ir[3][iz]]
+            Bx_xz[ix, iz] = sim_lvl.state.fields.B[ir[1][ix], ir[2][iy_mid], ir[3][iz], 1] +
+                sim_lvl.state.fields.B0[ir[1][ix], ir[2][iy_mid], ir[3][iz], 1]
+            Bz_xz[ix, iz] = sim_lvl.state.fields.B[ir[1][ix], ir[2][iy_mid], ir[3][iz], 3] +
+                sim_lvl.state.fields.B0[ir[1][ix], ir[2][iy_mid], ir[3][iz], 3]
+        end
+    end
+    Ay_xz = zeros(Float64, Nx, Nz)
+    for ix in 2:Nx
+        Ay_xz[ix, 1] = Ay_xz[ix - 1, 1] - 0.5 * (Bz_xz[ix, 1] + Bz_xz[ix - 1, 1]) * dx
+    end
+    for iz in 2:Nz, ix in 1:Nx
+        Ay_xz[ix, iz] = Ay_xz[ix, iz - 1] + 0.5 * (Bx_xz[ix, iz] + Bx_xz[ix, iz - 1]) * dx
+    end
+    for iz in 1:Nz, ix in 1:Nx
+        if hypot(xs[ix], zs[iz]) < r_sph * 1.05
+            Ay_xz[ix, iz] = NaN
+        end
+    end
+    return xs, zs, rho_xz, Ay_xz
+end
+
+function generate_nested_magnetosphere_3d()
+    r_sph = 0.25
+    r_cav = 0.65
+    rho_inf = 1.0
+    u_inf = 0.15
+    p_inf = 0.0009
+    p_wall = 0.015
+    Bz_imf = -0.018
+    B_surf = 1.0
+
+    dip = DipoleField((0.0, 0.0, -B_surf * r_sph^3), (0.0, 0.0, 0.0); r_min = 0.08)
+    obs = SphereObstacle(
+        (0.0, 0.0, 0.0), r_sph;
+        hydro_bc = :magnetosphere_inner,
+        rho_wall = 1.0,
+        p_wall = p_wall,
+        magnetic_bc = :conducting,
+    )
+    iono = IonosphereModel(
+        ;
+        r_iono = 0.125,
+        r_sample = 0.4,
+        n_theta = 24,
+        n_phi = 48,
+        sigma_P = 5.0,
+        sigma_H = (th, ph) -> 2.0 * cos(th),
+        couple_every = 4,
+        u_max = 0.08,
+        dirichlet_equator = true,
+        tol = 1.0e-11,
+    )
+    bcs = DomainBoundaries(
+        3;
+        faces = (
+            SupersonicInflowBoundary(rho_inf, (u_inf, 0.0, 0.0), p_inf; dim = 3, B_in = (0.0, 0.0, Bz_imf)),
+            ExtrapolationOutflowBoundary(),
+            ExtrapolationOutflowBoundary(),
+            ExtrapolationOutflowBoundary(),
+            ExtrapolationOutflowBoundary(),
+            ExtrapolationOutflowBoundary(),
+        ),
+    )
+    ref = NestedRefinementConfig(
+        NestedBox((5:24, 9:24, 9:24)),
+        NestedBox((11:30, 9:24, 9:24)),
+    )
+    sim = Simulation(
+        CPU();
+        dim = 3,
+        n_comp = 3,
+        N = (40, 32, 32),
+        bounds = ((-3.0, 7.0), (-4.0, 4.0), (-4.0, 4.0)),
+        bcs = bcs,
+        mhd = true,
+        tau_g = 0.51,
+        mu_visc = 0.0005,
+        compressible = true,
+        compressible_scheme = :vectorial,
+        boris_cA = 0.22,
+        tau_v = 0.535,
+        gamma = 5.0 / 3.0,
+        glm = true,
+        shock_sensor = true,
+        field_splitting = dip,
+        obstacles = obs,
+        ionosphere = iono,
+        refinement = ref,
+    )
+    init_fields!(
+        sim;
+        rho = rho_inf,
+        u = x -> begin
+            r = hypot(x[1], x[2], x[3])
+            fac = clamp((r - r_sph) / (r_cav - r_sph), 0.0, 1.0)^2
+            return (u_inf * fac, 0.0, 0.0)
+        end,
+        p = x -> begin
+            r = hypot(x[1], x[2], x[3])
+            fac = clamp((r - r_sph) / (r_cav - r_sph), 0.0, 1.0)^2
+            return p_wall * (1.0 - fac) + p_inf * fac
+        end,
+        B = (0.0, 0.0, Bz_imf),
+    )
+    run_simulation!(sim; nsteps = 45)
+
+    l0 = level_sim(sim, 0)
+    l1 = level_sim(sim, 1)
+    l2 = level_sim(sim, 2)
+    x0, z0, rho0, Ay0 = _extract_meridional_slice(l0, r_sph)
+    x1, z1, rho1, _ = _extract_meridional_slice(l1, r_sph)
+    x2, z2, rho2, Ay2 = _extract_meridional_slice(l2, r_sph)
+    rho_hi = max(2.2, maximum(Iterators.filter(isfinite, rho2)))
+
+    # Northern polar cap dial projection (colatitude <= 48 deg)
+    c = l2.ionosphere
+    rmax_deg = 48.0
+    n_dial = 160
+    xd = range(-rmax_deg, rmax_deg; length = n_dial)
+    yd = range(-rmax_deg, rmax_deg; length = n_dial)
+    phi_dial = fill(NaN, n_dial, n_dial)
+    for j in 1:n_dial, i in 1:n_dial
+        r_deg = hypot(xd[i], yd[j])
+        if r_deg <= rmax_deg
+            th = deg2rad(r_deg)
+            ph = atan(-xd[i], -yd[j])
+            phi_dial[i, j] = LBM.Ionosphere._bilinear_iono(c.Phi, th, ph, c.dtheta, c.dphi, c.n_theta, c.n_phi)
+        end
+    end
+    phi_lim = max(maximum(abs, Iterators.filter(isfinite, phi_dial)), 1.0e-6)
+
+    fig = Figure(; size = (1560, 380), fontsize = 13)
+    ang = range(0, 2pi; length = 120)
+
+    # Panel 1: Global 3-level composite meridional slice
+    ax1 = Axis(
+        fig[1, 1];
+        title = L"Global 3-Level Composite ($4{:}1$, $21.3\times$ Cell Savings)",
+        titlesize = 14,
+        xlabel = L"x",
+        ylabel = L"z",
+        aspect = DataAspect(),
+    )
+    hm1 = heatmap!(ax1, x0, z0, rho0; colormap = :inferno, colorrange = (0.6, rho_hi))
+    heatmap!(ax1, x1, z1, rho1; colormap = :inferno, colorrange = (0.6, rho_hi))
+    heatmap!(ax1, x2, z2, rho2; colormap = :inferno, colorrange = (0.6, rho_hi))
+    contour!(ax1, x0, z0, Ay0; levels = 18, color = (:white, 0.45), linewidth = 0.8)
+    # Level 1 & Level 2 nesting boxes
+    b1x, b1z = l1.grid.bounds[1], l1.grid.bounds[3]
+    b2x, b2z = l2.grid.bounds[1], l2.grid.bounds[3]
+    lines!(ax1, [b1x[1], b1x[2], b1x[2], b1x[1], b1x[1]], [b1z[1], b1z[1], b1z[2], b1z[2], b1z[1]]; color = :cyan, linestyle = :dash, linewidth = 1.5)
+    lines!(ax1, [b2x[1], b2x[2], b2x[2], b2x[1], b2x[1]], [b2z[1], b2z[1], b2z[2], b2z[2], b2z[1]]; color = :lime, linewidth = 1.6)
+    poly!(ax1, Point2f.(r_sph .* cos.(ang), r_sph .* sin.(ang)); color = :gray15, strokecolor = :white, strokewidth = 1.2)
+    text!(ax1, b1x[2] - 0.15, b1z[2] - 0.18; text = "L1 (2×)", color = :cyan, align = (:right, :top), fontsize = 11)
+    text!(ax1, b2x[2] - 0.1, b2z[2] - 0.12; text = "L2 (4×)", color = :lime, align = (:right, :top), fontsize = 11)
+    Colorbar(fig[1, 2], hm1; label = L"\rho / \rho_\infty", width = 14)
+
+    # Panel 2: Zoomed Level 2 inner magnetosphere + dipole field lines + FAC shell
+    ax2 = Axis(
+        fig[1, 3];
+        title = L"Finest Level L2 ($\Delta x = 0.0625$, Bow Shock & Dipole)",
+        titlesize = 14,
+        xlabel = L"x",
+        ylabel = L"z",
+        aspect = DataAspect(),
+    )
+    hm2 = heatmap!(ax2, x2, z2, rho2; colormap = :inferno, colorrange = (0.6, rho_hi))
+    contour!(ax2, x2, z2, Ay2; levels = 18, color = (:white, 0.55), linewidth = 0.9)
+    poly!(ax2, Point2f.(r_sph .* cos.(ang), r_sph .* sin.(ang)); color = :gray15, strokecolor = :white, strokewidth = 1.4)
+    lines!(ax2, 0.4 .* cos.(ang), 0.4 .* sin.(ang); color = (:cyan, 0.85), linestyle = :dash, linewidth = 1.2)
+    Colorbar(fig[1, 4], hm2; label = L"\rho / \rho_\infty", width = 14)
+
+    # Panel 3: Northern Polar Cap Ionospheric Potential Phi
+    ax3 = Axis(
+        fig[1, 5];
+        title = L"Northern Ionosphere Potential $\Phi(\theta, \phi)$",
+        titlesize = 14,
+        aspect = DataAspect(),
+        limits = ((-70, 70), (-60, 60)),
+    )
+    hidedecorations!(ax3)
+    hidespines!(ax3)
+    hm3 = heatmap!(ax3, xd, yd, phi_dial .* 1.0e3; colormap = :RdBu, colorrange = (-phi_lim * 1.0e3, phi_lim * 1.0e3))
+    contour!(ax3, xd, yd, phi_dial .* 1.0e3; levels = 10, color = (:black, 0.55), linewidth = 0.9)
+    for rdeg in (15.0, 30.0, 45.0)
+        lines!(ax3, rdeg .* cos.(ang), rdeg .* sin.(ang); color = (:gray30, 0.65), linestyle = :dot, linewidth = 0.9)
+    end
+    lines!(ax3, rmax_deg .* cos.(ang), rmax_deg .* sin.(ang); color = :black, linewidth = 1.2)
+    text!(ax3, 0.0, 50.5; text = "Noon (12 MLT)", align = (:center, :bottom), fontsize = 11)
+    text!(ax3, 0.0, -50.5; text = "Midnight (00)", align = (:center, :top), fontsize = 11)
+    text!(ax3, 50.5, 0.0; text = "Dawn\n(06)", align = (:left, :center), fontsize = 10)
+    text!(ax3, -50.5, 0.0; text = "Dusk\n(18)", align = (:right, :center), fontsize = 10)
+    Colorbar(fig[1, 6], hm3; label = L"\Phi\ (\times 10^{-3})", width = 14)
+
+    colsize!(fig.layout, 1, Aspect(1, 10.0 / 8.0))
+    colsize!(fig.layout, 3, Aspect(1, 2.5 / 2.0))
+    colsize!(fig.layout, 5, Aspect(1, 70.0 / 60.0))
+    colgap!(fig.layout, 1, 8)
+    colgap!(fig.layout, 2, 18)
+    colgap!(fig.layout, 3, 8)
+    colgap!(fig.layout, 4, 18)
+    colgap!(fig.layout, 5, 8)
+
+    _save_fig(fig, "fig_nested_magnetosphere_3d")
+    GC.gc()
+    return nothing
+end
+
 function main()
     println("Generating documentation figures into ", relpath(FIGURES_DIR, REPO_ROOT), " ...")
     figures = Dict{String, Any}()
@@ -1632,8 +1858,16 @@ function main()
         "generate_magnetosphere_mi_coupling_3d()",
     )
 
+    generate_nested_magnetosphere_3d()
+    record_figure!(
+        figures,
+        "fig_nested_magnetosphere_3d",
+        ["docs/generate_figures.jl", "examples/nested_magnetosphere_3d.jl"],
+        "generate_nested_magnetosphere_3d()",
+    )
+
     write_manifest!(figures; generated_by = "docs/generate_figures.jl")
-    println("Done generating all 11 documentation figures.")
+    println("Done generating all 12 documentation figures.")
     return nothing
 end
 
