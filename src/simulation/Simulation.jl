@@ -611,8 +611,8 @@ function Simulation(
         )
         sph_obs = obs_bundle.obstacles[sph_idx]::SphereObstacle
         dip = field_splitting::DipoleField
-        (iszero(dip.moment[1]) && iszero(dip.moment[2]) && !iszero(dip.moment[3])) || throw(
-            ArgumentError("IonosphereModel requires a z-aligned DipoleField moment (0, 0, m_z) with m_z != 0, got $(dip.moment)."),
+        any(!iszero, dip.moment) || throw(
+            ArgumentError("IonosphereModel requires a non-zero DipoleField moment, got $(dip.moment)."),
         )
         (dip.center[1] == sph_obs.center[1] && dip.center[2] == sph_obs.center[2] && dip.center[3] == sph_obs.center[3]) || throw(
             ArgumentError("IonosphereModel requires DipoleField center $(dip.center) to match SphereObstacle center $(sph_obs.center)."),
@@ -624,6 +624,7 @@ function Simulation(
             iono_local, obs_bundle, grid, backend;
             r_inner = sph_obs.radius,
             center = (sph_obs.center[1], sph_obs.center[2], sph_obs.center[3]),
+            dipole_moment = (dip.moment[1], dip.moment[2], dip.moment[3]),
             FT = FT,
         )
         coupler.r_sample * coupler.r_sample > dip.r_min_sq || throw(

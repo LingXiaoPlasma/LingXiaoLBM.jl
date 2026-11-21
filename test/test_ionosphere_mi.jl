@@ -37,12 +37,17 @@ using StaticArrays
             mhd = true, compressible = true, compressible_scheme = :vectorial,
             field_splitting = dip3, obstacles = sph_ns, ionosphere = iono, # no :magnetosphere_inner
         )
-        # Invalid dipole / obstacle geometry combinations
+        @test_throws ArgumentError IonosphereModel(; aurora_P = -1.0)
+        @test_throws ArgumentError IonosphereModel(; aurora_H = -1.0)
+        @test_throws ArgumentError IonosphereModel(; aurora_J0 = 0.0)
+        @test_throws ArgumentError IonosphereModel(; omega_corot = [0.0, 0.0])
+
+        # Invalid dipole / obstacle geometry combinations (zero dipole moment)
         @test_throws ArgumentError Simulation(
             ;
             dim = 3, n_comp = 3, N = (12, 12, 12), bounds = ((-1.0, 1.0), (-1.0, 1.0), (-1.0, 1.0)),
             mhd = true, compressible = true, compressible_scheme = :vectorial,
-            field_splitting = DipoleField((0.02, 0.0, -0.05), (0.0, 0.0, 0.0); r_min = 0.08),
+            field_splitting = DipoleField((0.0, 0.0, 0.0), (0.0, 0.0, 0.0); r_min = 0.08),
             obstacles = sph_res, ionosphere = iono, # tilted dipole
         )
         @test_throws ArgumentError Simulation(
@@ -416,6 +421,224 @@ using StaticArrays
             @test maximum(abs, s_re.ionosphere.Phi) == 0.0
             @test maximum(abs, s_re.obstacles.links_f.wall_u) == 0.0
             @test maximum(abs, s_re.obstacles.solid_bmap.wall_u) == 0.0
+        end
+    end
+
+    @testset "M-I Physics Extensions: Tilted Dipole, Planetary Corotation & Dynamic Auroral Conductance" begin
+        # 1) Tilted dipole (30° in x-z plane): exact rotation invariance of mapped E = -u x B0 line integral
+        psi = deg2rad(30.0)
+        r_m = 0.25
+        r_i = 0.125
+        m_mag = 0.3 * r_m^3
+        m_tilt = (-m_mag * sin(psi), 0.0, -m_mag * cos(psi)) # north magnetic pole tilted +30° toward +x
+        dip_t = DipoleField(m_tilt, (0.0, 0.0, 0.0); r_min = 0.08)
+        m_iono = IonosphereModel(; r_iono = r_i, r_sample = 0.45, n_theta = 32, n_phi = 64, sigma_P = 5.0, u_max = 100.0, dirichlet_equator = false)
+        c_t = build_ionosphere_coupler(m_iono, nothing, nothing, CPU(); r_inner = r_m, dipole_moment = m_tilt)
+        # Orthonormal frame check: R_dip' * R_dip == I, R_dip * e3 == -m_hat
+        @test maximum(abs, transpose(c_t.R_dip) * c_t.R_dip .- SMatrix{3, 3, Float64}(1, 0, 0, 0, 1, 0, 0, 0, 1)) <= 1.0e-14
+        @test maximum(abs, c_t.R_dip[:, 3] .- SVector(sin(psi), 0.0, cos(psi))) <= 1.0e-14
+
+        # Set analytical Phi = sin(th_I) * sin(ph) in dipole frame => verify E ⋅ B0 == 0 & line integral in lab frame!
+        for j in 1:(c_t.n_phi), i in 1:(c_t.n_theta)
+            th = (i - 0.5) * c_t.dtheta
+            ph = (j - 0.5) * c_t.dphi
+            c_t.E_theta[i, j] = -(cos(th) * sin(ph)) / r_i
+            c_t.E_phi[i, j] = -(cos(ph)) / r_i
+        end
+        th_arc = 0.65
+        th_i_arc = asin(sqrt(r_i / r_m) * sin(th_arc))
+        ph_a, ph_b = 0.2, 1.8
+        n_int = 200
+        dph_int = (ph_b - ph_a) / n_int
+        int_ph = 0.0
+        for k in 1:n_int
+            ph = ph_a + (k - 0.5) * dph_int
+            pos_dip = SVector(r_m * sin(th_arc) * cos(ph), r_m * sin(th_arc) * sin(ph), r_m * cos(th_arc))
+            pos_lab = c_t.R_dip * pos_dip
+            u_c = LBM.Ionosphere._map_convection_velocity(pos_lab, c_t, dip_t)
+            B0 = evaluate_B0(dip_t, pos_lab, Val(3))
+            @test abs(sum(u_c .* B0)) <= 1.0e-13 * sqrt(sum(B0 .^ 2))
+            E_m = SVector(
+                -(u_c[2] * B0[3] - u_c[3] * B0[2]),
+                -(u_c[3] * B0[1] - u_c[1] * B0[3]),
+                -(u_c[1] * B0[2] - u_c[2] * B0[1]),
+            )
+            e_ph_lab = c_t.R_dip * SVector(-sin(ph), cos(ph), 0.0)
+            int_ph -= sum(E_m .* e_ph_lab) * (r_m * sin(th_arc) * dph_int)
+        end
+        dphi_exact = sin(th_i_arc) * (sin(ph_b) - sin(ph_a))
+        @test abs(int_ph - dphi_exact) / abs(dphi_exact) < 0.02
+
+        # Equatorial dipole (|e3[1]| == 1 >= 0.9 branch, dip_sign == +1) & general 3D tilt frame orthogonality
+        for m_vec in ((m_mag, 0.0, 0.0), (0.6 * m_mag, -0.5 * m_mag, 0.6 * m_mag))
+            c_orb = build_ionosphere_coupler(m_iono, nothing, nothing, CPU(); r_inner = r_m, dipole_moment = m_vec)
+            @test maximum(abs, transpose(c_orb.R_dip) * c_orb.R_dip .- SMatrix{3, 3, Float64}(1, 0, 0, 0, 1, 0, 0, 0, 1)) <= 1.0e-14
+            det_R = c_orb.R_dip[1, 1] * (c_orb.R_dip[2, 2] * c_orb.R_dip[3, 3] - c_orb.R_dip[2, 3] * c_orb.R_dip[3, 2]) -
+                c_orb.R_dip[1, 2] * (c_orb.R_dip[2, 1] * c_orb.R_dip[3, 3] - c_orb.R_dip[2, 3] * c_orb.R_dip[3, 1]) +
+                c_orb.R_dip[1, 3] * (c_orb.R_dip[2, 1] * c_orb.R_dip[3, 2] - c_orb.R_dip[2, 2] * c_orb.R_dip[3, 1])
+            @test abs(det_R - 1.0) <= 1.0e-14
+        end
+
+        # 3D omega_corot + u_max velocity capping check
+        m_cor3 = IonosphereModel(; r_iono = r_i, r_sample = 0.45, n_theta = 16, n_phi = 32, omega_corot = (0.2, -0.3, 0.5), u_max = 0.05)
+        c_cor3 = build_ionosphere_coupler(m_cor3, nothing, nothing, CPU(); r_inner = r_m)
+        u_cap = LBM.Ionosphere._corotation_velocity(SVector(0.25, 0.0, 0.0), c_cor3)
+        @test abs(sqrt(sum(u_cap .^ 2)) - 0.05) <= 1.0e-14
+
+        # 2) Planetary corotation on resting J_r = 0 plasma: exact rigid-body Ω × (r - c) on wall_u
+        om_z = 0.16
+        iono_cor = IonosphereModel(
+            ; r_iono = 0.125, r_sample = 0.45, n_theta = 16, n_phi = 32,
+            sigma_P = 5.0, omega_corot = om_z, u_max = 0.15, couple_every = 1,
+        )
+        dip_z = DipoleField((0.0, 0.0, -0.35 * r_m^3), (0.0, 0.0, 0.0); r_min = 0.08)
+        obs_z = SphereObstacle(
+            (0.0, 0.0, 0.0), r_m;
+            hydro_bc = :magnetosphere_inner, rho_wall = 1.0, p_wall = 0.004, magnetic_bc = :conducting,
+        )
+        sim_cor = Simulation(
+            CPU();
+            dim = 3, n_comp = 3, N = (12, 12, 12), bounds = ((-1.0, 1.0), (-1.0, 1.0), (-1.0, 1.0)),
+            mhd = true, tau_g = 0.56, mu_visc = 0.003, tau_v = 0.54,
+            compressible = true, compressible_scheme = :vectorial, boris_cA = 0.25, gamma = 5 / 3,
+            field_splitting = dip_z, obstacles = obs_z, ionosphere = iono_cor,
+        )
+        init_fields!(sim_cor; rho = 1.0, u = (0.0, 0.0, 0.0), p = 0.004, B = (0.0, 0.0, 0.0))
+        # At t = 0 (reset_ionosphere!), wall_u already matches exact rigid-body corotation Ω × r
+        links_c = sim_cor.obstacles.links_f
+        max_cor_err = 0.0
+        for l in 1:(links_c.n_links)
+            px, py, pz = links_c.cut_pos[l, 1], links_c.cut_pos[l, 2], links_c.cut_pos[l, 3]
+            ux_ex, uy_ex, uz_ex = -om_z * py, om_z * px, 0.0
+            max_cor_err = max(
+                max_cor_err,
+                abs(links_c.wall_u[l, 1] - ux_ex),
+                abs(links_c.wall_u[l, 2] - uy_ex),
+                abs(links_c.wall_u[l, 3] - uz_ex),
+            )
+        end
+        @test max_cor_err <= 1.0e-14
+        @test maximum(abs, links_c.wall_u) > 0.01
+
+        # 3) Dynamic auroral conductance enhancement: upward FAC boosts Σ_P -> reduces CPCP (conductance loading),
+        #    and aurora_H reverses Hall sign with dipole polarity while vanishing at the exact magnetic equator
+        function solve_with_aurora(ap::Float64, ah::Float64; dipole_moment = (0.0, 0.0, -1.0), dirichlet_eq::Bool = true)
+            m = IonosphereModel(
+                ; r_iono = 0.125, r_sample = 0.45, n_theta = 24, n_phi = 48,
+                sigma_P = 3.0, sigma_H = 0.0, aurora_P = ap, aurora_H = ah, aurora_J0 = 0.5,
+                dirichlet_equator = dirichlet_eq, tol = 1.0e-11,
+            )
+            c = build_ionosphere_coupler(m, nothing, nothing, CPU(); r_inner = 0.25, dipole_moment = dipole_moment)
+            # Impose dipolar Region-1-like FAC pattern: J_r > 0 (upward) on dusk (sin φ < 0), J_r < 0 on dawn
+            for j in 1:(c.n_phi), i in 1:(c.n_theta)
+                th = (i - 0.5) * c.dtheta
+                ph = (j - 0.5) * c.dphi
+                c.h_Jr[i, j] = c.active[i, j] ? (-2.0 * sin(2 * th) * sin(ph)) : 0.0
+            end
+            LBM.Ionosphere._update_auroral_conductance!(c)
+            solve_ionosphere_potential!(c, c.h_Jr)
+            return c
+        end
+        c_base = solve_with_aurora(0.0, 0.0)
+        c_aurP = solve_with_aurora(6.0, 0.0)
+        c_aurPH_neg = solve_with_aurora(6.0, 4.0; dipole_moment = (0.0, 0.0, -1.0))
+        c_aurPH_pos = solve_with_aurora(6.0, 4.0; dipole_moment = (0.0, 0.0, +1.0))
+        c_aur_eq = solve_with_aurora(6.0, 4.0; dirichlet_eq = false)
+        cp_base = compute_cross_polar_cap_potential(c_base)
+        cp_aurP = compute_cross_polar_cap_potential(c_aurP)
+        @test maximum(c_aurP.s_pp_ph) > maximum(c_base.s_pp_ph) + 1.0
+        @test cp_aurP.north < 0.85 * cp_base.north # enhanced Pedersen conductance reduces CPCP
+        @test cp_aurP.south < 0.85 * cp_base.south
+        @test maximum(abs, c_aurPH_neg.Phi .- c_aurP.Phi) / maximum(abs, c_aurP.Phi) > 5.0e-3
+        # Hall perturbation flips sign between Earth-like (dip_sign=-1) and positive (dip_sign=+1) dipoles
+        @test maximum(abs, c_aurPH_neg.s_tp_th .+ c_aurPH_pos.s_tp_th) <= 1.0e-14
+        dPhi_neg = c_aurPH_neg.Phi .- c_aurP.Phi
+        dPhi_pos = c_aurPH_pos.Phi .- c_aurP.Phi
+        cos_hall = sum(dPhi_neg .* dPhi_pos) / sqrt(sum(dPhi_neg .^ 2) * sum(dPhi_pos .^ 2))
+        @test cos_hall < -0.5 # opposite-sign Hall potential rotation for dip_sign = -1 vs +1
+        # Exact equatorial face (θ = π/2, B_0r = 0) has zero auroral Hall conductance regardless of Float64/Float32
+        @test maximum(abs, c_aur_eq.s_tp_th[(c_aur_eq.n_theta ÷ 2) + 1, :]) == 0.0
+
+        # 4) Full 3D3C driven tilted-dipole + corotation + auroral conductance: CPU/KA, MPI, 0 B alloc, JLD2 restart
+        function build_ext_mi(use_ka::Bool, comm, procs)
+            p_inf = 0.004
+            bcs = DomainBoundaries(
+                3;
+                faces = (
+                    SupersonicInflowBoundary(1.0, (0.15, 0.0, 0.0), p_inf; dim = 3, B_in = (0.0, 0.0, -0.02)),
+                    ExtrapolationOutflowBoundary(),
+                    ExtrapolationOutflowBoundary(),
+                    ExtrapolationOutflowBoundary(),
+                    ExtrapolationOutflowBoundary(),
+                    ExtrapolationOutflowBoundary(),
+                ),
+            )
+            iono_e = IonosphereModel(
+                ; r_iono = 0.125, r_sample = 0.45, n_theta = 16, n_phi = 32,
+                sigma_P = 4.0, sigma_H = (th, ph) -> 1.5 * cos(th),
+                aurora_P = 4.0, aurora_H = 2.0, aurora_J0 = 0.05,
+                omega_corot = (0.0, 0.0, 0.05),
+                couple_every = 2, u_max = 0.08, dirichlet_equator = true, tol = 1.0e-11,
+            )
+            s = Simulation(
+                CPU();
+                dim = 3, n_comp = 3, N = (16, 12, 12),
+                bounds = ((-1.0, 1.0), (-0.75, 0.75), (-0.75, 0.75)),
+                bcs = bcs, mhd = true, tau_g = 0.55, mu_visc = 0.002,
+                compressible = true, compressible_scheme = :vectorial,
+                boris_cA = 0.25, tau_v = 0.53, gamma = 5 / 3,
+                glm = true, shock_sensor = true,
+                field_splitting = dip_t, obstacles = obs_z, ionosphere = iono_e,
+                comm = comm, procs = procs, use_ka_on_cpu = use_ka,
+            )
+            init_fields!(
+                s;
+                rho = 1.0,
+                u = x -> begin
+                    r = hypot(x[1], x[2], x[3])
+                    fac = clamp((r - r_m) / (0.55 - r_m), 0.0, 1.0)^2
+                    return (0.15 * fac, 0.0, 0.0)
+                end,
+                p = p_inf,
+                B = (0.0, 0.0, -0.02),
+            )
+            run_simulation!(s; nsteps = 4)
+            return s
+        end
+
+        se_cpu = build_ext_mi(false, nothing, nothing)
+        se_ka = build_ext_mi(true, nothing, nothing)
+        @test se_cpu.work.floor_hits[1] == 0
+        @test se_ka.work.floor_hits[1] == 0
+        ir_e = interior_ranges(se_cpu.grid)
+        @test maximum(abs, se_cpu.state.fields.B[ir_e..., :] .- se_ka.state.fields.B[ir_e..., :]) <= 1.0e-12
+        @test maximum(abs, se_cpu.ionosphere.Phi .- se_ka.ionosphere.Phi) <= 1.0e-12
+
+        # 0 B CPU steady-state allocations even with tilted dipole + corotation + dynamic auroral conductance!
+        step!(se_cpu) # warmup
+        step!(se_cpu)
+        alloc_e = @allocated step!(se_cpu)
+        @test alloc_e == 0
+
+        # 2-rank SimulatedMPIComm parity
+        se_ref = build_ext_mi(false, nothing, nothing)
+        sims_e = run_simulated_ranks(c -> build_ext_mi(false, c, (2, 1, 1)), make_simulated_comms(2))
+        for sr in sims_e
+            @test maximum(abs, sr.ionosphere.Phi .- se_ref.ionosphere.Phi) <= 1.0e-12
+        end
+
+        # JLD2 checkpoint round-trip bitwise parity
+        mktempdir() do tmpd
+            ck = joinpath(tmpd, "mi_ext_ckpt.jld2")
+            save_checkpoint(se_ref, ck)
+            se_rl = load_checkpoint(ck, CPU())
+            @test se_rl.ionosphere.R_dip == se_ref.ionosphere.R_dip
+            @test se_rl.ionosphere.omega_corot == se_ref.ionosphere.omega_corot
+            @test se_rl.ionosphere.aurora_P == se_ref.ionosphere.aurora_P
+            run_simulation!(se_ref; nsteps = 2)
+            run_simulation!(se_rl; nsteps = 2)
+            @test maximum(abs, se_ref.ionosphere.Phi .- se_rl.ionosphere.Phi) == 0.0
+            @test maximum(abs, se_ref.state.fields.B .- se_rl.state.fields.B) == 0.0
         end
     end
 end

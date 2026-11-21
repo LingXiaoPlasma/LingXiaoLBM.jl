@@ -1,7 +1,7 @@
 module Ionosphere
 
 using KernelAbstractions: @Const, @index, @kernel, CPU, KernelAbstractions, synchronize
-using StaticArrays: SVector
+using StaticArrays: SMatrix, SVector
 using ..Bouzidi: HYDRO_RESERVOIR, ObstacleBundle
 using ..DistributedDomain: global_reduce!
 using ..FieldSplitting: DipoleField, evaluate_B0
@@ -23,6 +23,10 @@ export IonosphereModel,
         n_phi = 64,
         sigma_P = 5.0,
         sigma_H = 0.0,
+        aurora_P = 0.0,
+        aurora_H = 0.0,
+        aurora_J0 = 1.0,
+        omega_corot = (0.0, 0.0, 0.0),
         couple_every = 1,
         u_max = 0.15,
         use_dip_factor = false,
@@ -35,17 +39,21 @@ Configuration for 2D spherical height-integrated magnetosphere–ionosphere (M�
 electrostatic potential coupling onto a `:magnetosphere_inner` [`SphereObstacle`](@ref):
 
 1. Samples field-aligned current `J_∥ = J ⋅ b̂` on a magnetospheric shell `r_sample > R_inner`
-   and maps `J_r = J_∥ sin(I)` along dipolar field lines to the ionospheric shell `r_iono`.
-2. Solves the 2D spherical elliptic conductance equation
-   `∇_⊥ ⋅ (Σ(θ, φ) ⋅ ∇_⊥ Φ) = J_r` via pre-allocated matrix-free Jacobi-BiCGSTAB.
+   and maps `J_r = J_∥ sin(I)` along dipolar field lines (in the dipole's orthonormal frame,
+   supporting arbitrary 3D dipole tilt) to the ionospheric shell `r_iono`.
+2. Optionally enhances Pedersen/Hall conductances from upward field-aligned current
+   (`J_up = max(J_r, 0)`) via saturating auroral precipitation
+   `ΔΣ = aurora_{P,H} * J_up / (J_up + aurora_J0)` and solves the 2D spherical elliptic
+   conductance equation `∇_⊥ ⋅ (Σ(θ, φ) ⋅ ∇_⊥ Φ) = J_r` via pre-allocated matrix-free
+   Jacobi-BiCGSTAB.
 3. Maps `E = -∇Φ` (with `E ⋅ B₀ = 0`) back onto the inner-shell reservoir boundary as
-   `u_conv = (E × B₀) / |B₀|²` (capped at `|u_conv| <= u_max` for lattice CFL safety).
+   `u_wall = (E × B₀) / |B₀|² + Ω_corot × (r - c)` (capped at `|u_wall| <= u_max` for
+   lattice CFL safety).
 
-`sigma_P` (`> 0`) and `sigma_H` may be constants (`Real`) or callables `(theta, phi) -> Real`,
-where `sigma_H` denotes the signed off-diagonal conductance `Σ_θφ(θ, φ)` (a constant scalar
-gives uniform `Σ_θφ` whose discrete curl vanishes; for physically reversing northern/southern
-Hall polarity pass a callable such as `(th, ph) -> Σ_H0 * sign(cos(th))`).
-Requires a `z`-aligned `DipoleField` centered on a stationary `:magnetosphere_inner`
+`sigma_P` (`> 0`) and `sigma_H` may be constants (`Real`) or callables `(theta, phi) -> Real`
+in dipole spherical coordinates, where `sigma_H` denotes the signed off-diagonal conductance
+`Σ_θφ(θ, φ)`. `omega_corot` may be a scalar `ω_z` or 3-component vector `(ω_x, ω_y, ω_z)`.
+Requires a non-zero `DipoleField` centered on a stationary `:magnetosphere_inner`
 `SphereObstacle`.
 """
 struct IonosphereModel{SP, SH}
@@ -55,6 +63,10 @@ struct IonosphereModel{SP, SH}
     n_phi::Int
     sigma_P::SP
     sigma_H::SH
+    aurora_P::Float64
+    aurora_H::Float64
+    aurora_J0::Float64
+    omega_corot::SVector{3, Float64}
     couple_every::Int
     u_max::Float64
     use_dip_factor::Bool
@@ -71,6 +83,10 @@ function IonosphereModel(
         n_phi::Integer = 64,
         sigma_P = 5.0,
         sigma_H = 0.0,
+        aurora_P::Real = 0.0,
+        aurora_H::Real = 0.0,
+        aurora_J0::Real = 1.0,
+        omega_corot::Union{Real, NTuple{3, Real}, AbstractVector{<:Real}} = (0.0, 0.0, 0.0),
         couple_every::Integer = 1,
         u_max::Real = 0.15,
         use_dip_factor::Bool = false,
@@ -88,6 +104,18 @@ function IonosphereModel(
     if sigma_P isa Real
         Float64(sigma_P) > 0.0 || throw(ArgumentError("sigma_P must be > 0, got $sigma_P"))
     end
+    ap = Float64(aurora_P)
+    ah = Float64(aurora_H)
+    aj0 = Float64(aurora_J0)
+    ap >= 0.0 || throw(ArgumentError("aurora_P must be >= 0, got $ap"))
+    ah >= 0.0 || throw(ArgumentError("aurora_H must be >= 0, got $ah"))
+    aj0 > 0.0 || throw(ArgumentError("aurora_J0 must be > 0, got $aj0"))
+    om_vec = if omega_corot isa Real
+        SVector{3, Float64}(0.0, 0.0, Float64(omega_corot))
+    else
+        length(omega_corot) == 3 || throw(ArgumentError("omega_corot must have length 3, got $(length(omega_corot))"))
+        SVector{3, Float64}(Float64(omega_corot[1]), Float64(omega_corot[2]), Float64(omega_corot[3]))
+    end
     ce = Int(couple_every)
     ce >= 1 || throw(ArgumentError("couple_every must be >= 1, got $ce"))
     um = Float64(u_max)
@@ -103,6 +131,10 @@ function IonosphereModel(
         np,
         sigma_P,
         sigma_H,
+        ap,
+        ah,
+        aj0,
+        om_vec,
         ce,
         um,
         Bool(use_dip_factor),
@@ -130,12 +162,19 @@ mutable struct IonosphereCoupler{FT <: AbstractFloat, DevMat <: AbstractMatrix{F
     r_inner::FT
     r_sample::FT
     center::SVector{3, FT}
+    R_dip::SMatrix{3, 3, FT, 9} # columns = (e1, e2, e3) mapping dipole frame -> lab frame
+    dip_sign::FT                # +1 if m points along +e3, -1 if m points along -e3 (Earth-like)
+    omega_corot::SVector{3, FT}
     couple_every::Int
     u_max::FT
+    use_dip_factor::Bool
     dirichlet_equator::Bool
     tol::FT
     max_iter::Int
     sigma_ref::FT
+    aurora_P::FT
+    aurora_H::FT
+    aurora_J0::FT
 
     # 1D colatitude geometry
     sin_th::Vector{FT}
@@ -147,8 +186,12 @@ mutable struct IonosphereCoupler{FT <: AbstractFloat, DevMat <: AbstractMatrix{F
     # Active polar-cap mask (false => Dirichlet Phi = 0 in equatorial gap)
     active::Matrix{Bool}
 
-    # Precomputed face conductances:
+    # Precomputed background (base) and active face conductances:
     # north/south faces: (n_theta + 1, n_phi)
+    s_tt_th_base::Matrix{FT}
+    s_tp_th_base::Matrix{FT}
+    s_tp_ph_base::Matrix{FT}
+    s_pp_ph_base::Matrix{FT}
     s_tt_th::Matrix{FT}
     s_tp_th::Matrix{FT}
     # east/west faces: (n_theta, n_phi) — face (i, j) is between j and mod1(j+1, n_phi)
@@ -191,6 +234,97 @@ end
 @inline function _dipole_dip_sin2(th::FT) where {FT}
     c = cos(th)
     return (FT(4) * c * c) / (one(FT) + FT(3) * c * c)
+end
+
+function _dipole_frame(moment::SVector{3, FT}) where {FT <: AbstractFloat}
+    mn = sqrt(moment[1]^2 + moment[2]^2 + moment[3]^2)
+    mn > zero(FT) || throw(ArgumentError("DipoleField moment must be non-zero for IonosphereModel"))
+    m_hat = moment / mn
+    dip_sign = m_hat[3] < zero(FT) ? -one(FT) : one(FT)
+    e3 = dip_sign * m_hat
+    if abs(e3[1]) < FT(0.9)
+        v1 = SVector{3, FT}(one(FT) - e3[1] * e3[1], -e3[1] * e3[2], -e3[1] * e3[3])
+        e1 = v1 / sqrt(v1[1]^2 + v1[2]^2 + v1[3]^2)
+        e2 = SVector{3, FT}(
+            e3[2] * e1[3] - e3[3] * e1[2],
+            e3[3] * e1[1] - e3[1] * e1[3],
+            e3[1] * e1[2] - e3[2] * e1[1],
+        )
+    else
+        v2 = SVector{3, FT}(-e3[2] * e3[1], one(FT) - e3[2] * e3[2], -e3[2] * e3[3])
+        e2 = v2 / sqrt(v2[1]^2 + v2[2]^2 + v2[3]^2)
+        e1 = SVector{3, FT}(
+            e2[2] * e3[3] - e2[3] * e3[2],
+            e2[3] * e3[1] - e2[1] * e3[3],
+            e2[1] * e3[2] - e2[2] * e3[1],
+        )
+    end
+    R = SMatrix{3, 3, FT, 9}(
+        e1[1], e1[2], e1[3],
+        e2[1], e2[2], e2[3],
+        e3[1], e3[2], e3[3],
+    )
+    return R, dip_sign
+end
+
+function _update_auroral_conductance!(c::IonosphereCoupler{FT}) where {FT <: AbstractFloat}
+    (c.aurora_P > zero(FT) || c.aurora_H > zero(FT)) || return nothing
+    nt, np = c.n_theta, c.n_phi
+    dtheta = c.dtheta
+    dphi = c.dphi
+    inv_r2 = one(FT) / (c.r_iono * c.r_iono)
+    inv_dth2 = one(FT) / (dtheta * dtheta)
+    inv_dph2 = one(FT) / (dphi * dphi)
+    ap = c.aurora_P
+    ah = c.aurora_H
+    j0 = c.aurora_J0
+    use_dip = c.use_dip_factor
+
+    # North/south faces (i_f = 2:nt)
+    eq_face = (nt ÷ 2) + 1
+    hall_pol = -c.dip_sign
+    @inbounds for j in 1:np
+        for i_f in 2:nt
+            j_up = FT(0.5) * (max(c.h_Jr[i_f - 1, j], zero(FT)) + max(c.h_Jr[i_f, j], zero(FT)))
+            f_aur = j_up / (j_up + j0)
+            th_f = FT(i_f - 1) * dtheta
+            dip_fac = use_dip ? one(FT) / max(_dipole_dip_sin2(th_f), FT(0.05)) : one(FT)
+            hemi = i_f == eq_face ? zero(FT) : (cos(th_f) >= zero(FT) ? hall_pol : -hall_pol)
+            c.s_tt_th[i_f, j] = c.s_tt_th_base[i_f, j] + ap * f_aur * dip_fac
+            c.s_tp_th[i_f, j] = c.s_tp_th_base[i_f, j] + hemi * ah * f_aur * (use_dip ? sqrt(dip_fac) : one(FT))
+        end
+    end
+
+    # East/west faces (j = 1:np)
+    @inbounds for j in 1:np
+        jp = j == np ? 1 : (j + 1)
+        for i in 1:nt
+            j_up = FT(0.5) * (max(c.h_Jr[i, j], zero(FT)) + max(c.h_Jr[i, jp], zero(FT)))
+            f_aur = j_up / (j_up + j0)
+            th = (FT(i) - FT(0.5)) * dtheta
+            dip_fac = use_dip ? one(FT) / max(_dipole_dip_sin2(th), FT(0.05)) : one(FT)
+            hemi = c.cos_th[i] >= zero(FT) ? hall_pol : -hall_pol
+            c.s_pp_ph[i, j] = c.s_pp_ph_base[i, j] + ap * f_aur
+            c.s_tp_ph[i, j] = c.s_tp_ph_base[i, j] + hemi * ah * f_aur * (use_dip ? sqrt(dip_fac) : one(FT))
+        end
+    end
+
+    # Recompute Jacobi diagonal preconditioner in-place
+    @inbounds for j in 1:np
+        jm = j == 1 ? np : (j - 1)
+        for i in 1:nt
+            if !c.active[i, j]
+                c.inv_diag[i, j] = one(FT)
+            else
+                s_i = c.sin_th[i]
+                c_th = (c.sin_th_face[i + 1] * c.s_tt_th[i + 1, j] + c.sin_th_face[i] * c.s_tt_th[i, j]) * inv_dth2
+                c_ph = (c.s_pp_ph[i, j] + c.s_pp_ph[i, jm]) * (inv_dph2 / s_i)
+                diag_val = -(inv_r2 / s_i) * (c_th + c_ph)
+                c.inv_diag[i, j] = one(FT) / diag_val
+            end
+        end
+    end
+    return nothing
 end
 
 function _precompute_ionosphere_operator!(
@@ -270,7 +404,8 @@ end
         grid::Union{Nothing, UniformGrid{3, FT}},
         backend;
         r_inner::Real = 1.0,
-        center::SVector{3, FT} = zero(SVector{3, FT}),
+        center::NTuple{3, Real} = (0.0, 0.0, 0.0),
+        dipole_moment::NTuple{3, Real} = (0.0, 0.0, -1.0),
         FT::Type{<:AbstractFloat} = Float64,
     ) -> IonosphereCoupler{FT}
 
@@ -285,6 +420,7 @@ function build_ionosphere_coupler(
         backend;
         r_inner::Real = 1.0,
         center::NTuple{3, Real} = (0.0, 0.0, 0.0),
+        dipole_moment::NTuple{3, Real} = (0.0, 0.0, -1.0),
         FT::Type{<:AbstractFloat} = Float64,
     )
     r_in = FT(r_inner)
@@ -385,6 +521,12 @@ function build_ionosphere_coupler(
         h_smap_pos = zeros(FT, 0, 3)
     end
 
+    R_dip, dip_sign = _dipole_frame(SVector{3, FT}(FT(dipole_moment[1]), FT(dipole_moment[2]), FT(dipole_moment[3])))
+    s_tt_th_base = copy(s_tt_th)
+    s_tp_th_base = copy(s_tp_th)
+    s_tp_ph_base = copy(s_tp_ph)
+    s_pp_ph_base = copy(s_pp_ph)
+
     return IonosphereCoupler{FT, typeof(d_Jr)}(
         nt,
         np,
@@ -394,18 +536,29 @@ function build_ionosphere_coupler(
         r_in,
         r_sa,
         SVector{3, FT}(FT(center[1]), FT(center[2]), FT(center[3])),
+        R_dip,
+        dip_sign,
+        SVector{3, FT}(FT(model.omega_corot[1]), FT(model.omega_corot[2]), FT(model.omega_corot[3])),
         model.couple_every,
         FT(model.u_max),
+        model.use_dip_factor,
         model.dirichlet_equator,
         FT(model.tol),
         model.max_iter,
         sigma_ref,
+        FT(model.aurora_P),
+        FT(model.aurora_H),
+        FT(model.aurora_J0),
         sin_th,
         cos_th,
         sin_th_face,
         area_weight,
         tot_a,
         active,
+        s_tt_th_base,
+        s_tp_th_base,
+        s_tp_ph_base,
+        s_pp_ph_base,
         s_tt_th,
         s_tp_th,
         s_tp_ph,
@@ -782,7 +935,8 @@ end
 @inline function _sample_Jr_point(
         i::Int, j::Int,
         B_arr, dip::DipoleField{FT}, grid::UniformGrid{3, FT},
-        dtheta::FT, dphi::FT, r_iono::FT, r_sample::FT, center::SVector{3, FT}, inv_mu0::FT,
+        dtheta::FT, dphi::FT, r_iono::FT, r_sample::FT, center::SVector{3, FT},
+        R_dip::SMatrix{3, 3, FT, 9}, dip_sign::FT, inv_mu0::FT,
     ) where {FT}
     th_i = (FT(i) - FT(0.5)) * dtheta
     ph = (FT(j) - FT(0.5)) * dphi
@@ -796,9 +950,11 @@ end
     sin_s = sqrt(sin_s_sq)
     cos_s = copysign(sqrt(max(one(FT) - sin_s_sq, zero(FT))), cos_i)
 
-    xs = center[1] + r_sample * sin_s * cos(ph)
-    ys = center[2] + r_sample * sin_s * sin(ph)
-    zs = center[3] + r_sample * cos_s
+    r_dip_unit = SVector{3, FT}(sin_s * cos(ph), sin_s * sin(ph), cos_s)
+    r_lab = R_dip * r_dip_unit
+    xs = center[1] + r_sample * r_lab[1]
+    ys = center[2] + r_sample * r_lab[2]
+    zs = center[3] + r_sample * r_lab[3]
 
     dx = grid.dx
     ox, oy, oz = grid.origin[1], grid.origin[2], grid.origin[3]
@@ -853,21 +1009,19 @@ end
     J_par_s = (J_vec[1] * B0_s[1] + J_vec[2] * B0_s[2] + J_vec[3] * B0_s[3]) / b0_norm
 
     # Flux-tube mapping B_I / B_s = (r_s / r_I)^3 * sqrt((1 + 3 cos^2 th_I) / (1 + 3 cos^2 th_s))
-    # multiplied by (b̂_0 ⋅ r̂) = sign(m_z) * 2 cos(th_I) / sqrt(1 + 3 cos^2 th_I)
-    # => sqrt(1 + 3 cos^2 th_I) cancels cleanly, and dip_sign enforces current continuity
-    # ∇_⊥ ⋅ (Σ ⋅ ∇_⊥ Φ) = +J_r^out(R_I^+) for both Earth-like (m_z < 0) and positive (m_z > 0) dipoles.
-    dip_sign = ifelse(dip.moment[3] >= zero(FT), one(FT), -one(FT))
+    # multiplied by (b̂_0 ⋅ r̂) = dip_sign * 2 cos(th_I) / sqrt(1 + 3 cos^2 th_I)
     b_scale_sinI = dip_sign * (ratio * ratio * ratio) * (FT(2) * cos_i) / sqrt(one(FT) + FT(3) * cos_s * cos_s)
     return J_par_s * b_scale_sinI
 end
 
 @kernel function _sample_Jr_kernel!(
         d_Jr, @Const(B_arr), dip::DipoleField{FT}, grid::UniformGrid{3, FT},
-        dtheta::FT, dphi::FT, r_iono::FT, r_sample::FT, center::SVector{3, FT}, inv_mu0::FT,
+        dtheta::FT, dphi::FT, r_iono::FT, r_sample::FT, center::SVector{3, FT},
+        R_dip::SMatrix{3, 3, FT, 9}, dip_sign::FT, inv_mu0::FT,
     ) where {FT}
     i, j = @index(Global, NTuple)
     @inbounds d_Jr[i, j] = _sample_Jr_point(
-        i, j, B_arr, dip, grid, dtheta, dphi, r_iono, r_sample, center, inv_mu0,
+        i, j, B_arr, dip, grid, dtheta, dphi, r_iono, r_sample, center, R_dip, dip_sign, inv_mu0,
     )
 end
 
@@ -893,25 +1047,53 @@ end
     end
 end
 
+@inline function _corotation_velocity(pos::SVector{3, FT}, c::IonosphereCoupler{FT}) where {FT}
+    dr = pos - c.center
+    om = c.omega_corot
+    u_cor = SVector{3, FT}(
+        om[2] * dr[3] - om[3] * dr[2],
+        om[3] * dr[1] - om[1] * dr[3],
+        om[1] * dr[2] - om[2] * dr[1],
+    )
+    um = sqrt(u_cor[1]^2 + u_cor[2]^2 + u_cor[3]^2)
+    return um > c.u_max ? (u_cor * (c.u_max / um)) : u_cor
+end
+
 @inline function _map_convection_velocity(
         pos::SVector{3, FT}, c::IonosphereCoupler{FT}, dip::DipoleField{FT}
     ) where {FT}
-    rx = pos[1] - c.center[1]
-    ry = pos[2] - c.center[2]
-    rz = pos[3] - c.center[3]
-    r = sqrt(rx * rx + ry * ry + rz * rz)
+    dr_lab = pos - c.center
+    r = sqrt(dr_lab[1]^2 + dr_lab[2]^2 + dr_lab[3]^2)
     r > FT(1.0e-12) || return zero(SVector{3, FT})
+
+    # Corotation velocity Ω_planet × (r - c) in lab frame
+    om = c.omega_corot
+    u_cor_x = om[2] * dr_lab[3] - om[3] * dr_lab[2]
+    u_cor_y = om[3] * dr_lab[1] - om[1] * dr_lab[3]
+    u_cor_z = om[1] * dr_lab[2] - om[2] * dr_lab[1]
+
+    # Transform displacement into dipole-aligned frame
+    dr_dip = transpose(c.R_dip) * dr_lab
+    rx, ry, rz = dr_dip[1], dr_dip[2], dr_dip[3]
 
     cos_th = clamp(rz / r, -one(FT), one(FT))
     sin_th = sqrt(max(one(FT) - cos_th * cos_th, zero(FT)))
-    sin_th > FT(1.0e-8) || return zero(SVector{3, FT})
+    if sin_th <= FT(1.0e-8)
+        u_mag = sqrt(u_cor_x^2 + u_cor_y^2 + u_cor_z^2)
+        return u_mag > c.u_max ?
+            SVector{3, FT}(u_cor_x * (c.u_max / u_mag), u_cor_y * (c.u_max / u_mag), u_cor_z * (c.u_max / u_mag)) :
+            SVector{3, FT}(u_cor_x, u_cor_y, u_cor_z)
+    end
     ph = atan(ry, rx)
 
     # Dipole mapping: sin^2(th_I) = (r_iono / r) * sin^2(th)
     ratio_in = c.r_iono / max(r, c.r_iono)
     sin_i_sq = ratio_in * sin_th * sin_th
     if c.dirichlet_equator && sin_i_sq >= (c.r_iono / c.r_inner)
-        return zero(SVector{3, FT})
+        u_mag = sqrt(u_cor_x^2 + u_cor_y^2 + u_cor_z^2)
+        return u_mag > c.u_max ?
+            SVector{3, FT}(u_cor_x * (c.u_max / u_mag), u_cor_y * (c.u_max / u_mag), u_cor_z * (c.u_max / u_mag)) :
+            SVector{3, FT}(u_cor_x, u_cor_y, u_cor_z)
     end
     sin_i = sqrt(min(sin_i_sq, one(FT)))
     cos_i = copysign(sqrt(max(one(FT) - sin_i * sin_i, FT(1.0e-12))), cos_th)
@@ -921,33 +1103,35 @@ end
     E_ph_i = _bilinear_iono(c.E_phi, th_i, ph, c.dtheta, c.dphi, c.n_theta, c.n_phi)
 
     # Dipole mapping Jacobian along equipotential field lines (sin(th_I) = sqrt(r_iono / r) * sin(th)):
-    # E_ph_m = (r_iono * sin_i) / (r * sin_th) * E_ph_i = (r_iono / r)^(3/2) * E_ph_i
-    # E_th_m = (r_iono / r) * (d(th_I)/d(th)) * E_th_i  = (r_iono / r)^(3/2) * (cos_th / cos_i) * E_th_i
-    # E_r_m  = -(E_th_m * B0_th) / B0_r so E ⋅ B0 = 0 identically
     s_ratio = ratio_in * sqrt(ratio_in)
     E_ph_m = s_ratio * E_ph_i
     E_th_m = s_ratio * (cos_th / cos_i) * E_th_i
 
     B0 = evaluate_B0(dip, pos, Val(3))
     b0_sq = B0[1]^2 + B0[2]^2 + B0[3]^2
-    b0_sq > FT(1.0e-30) || return zero(SVector{3, FT})
+    if b0_sq <= FT(1.0e-30)
+        u_mag = sqrt(u_cor_x^2 + u_cor_y^2 + u_cor_z^2)
+        return u_mag > c.u_max ?
+            SVector{3, FT}(u_cor_x * (c.u_max / u_mag), u_cor_y * (c.u_max / u_mag), u_cor_z * (c.u_max / u_mag)) :
+            SVector{3, FT}(u_cor_x, u_cor_y, u_cor_z)
+    end
 
     cos_ph = rx / (r * sin_th)
     sin_ph = ry / (r * sin_th)
-    e_r = SVector{3, FT}(sin_th * cos_ph, sin_th * sin_ph, cos_th)
-    e_th = SVector{3, FT}(cos_th * cos_ph, cos_th * sin_ph, -sin_th)
-    e_ph = SVector{3, FT}(-sin_ph, cos_ph, zero(FT))
+    e_r = c.R_dip * SVector{3, FT}(sin_th * cos_ph, sin_th * sin_ph, cos_th)
+    e_th = c.R_dip * SVector{3, FT}(cos_th * cos_ph, cos_th * sin_ph, -sin_th)
+    e_ph = c.R_dip * SVector{3, FT}(-sin_ph, cos_ph, zero(FT))
 
     B0_r = B0[1] * e_r[1] + B0[2] * e_r[2] + B0[3] * e_r[3]
     B0_th = B0[1] * e_th[1] + B0[2] * e_th[2] + B0[3] * e_th[3]
     E_r_m = abs(B0_r) > FT(1.0e-12) * sqrt(b0_sq) ? -(E_th_m * B0_th / B0_r) : zero(FT)
 
     E_vec = E_r_m * e_r + E_th_m * e_th + E_ph_m * e_ph
-    # u_conv = (E × B0) / |B0|^2
+    # u_wall = (E × B0) / |B0|^2 + Ω_corot × (r - c)
     inv_b0_sq = one(FT) / b0_sq
-    u_x = (E_vec[2] * B0[3] - E_vec[3] * B0[2]) * inv_b0_sq
-    u_y = (E_vec[3] * B0[1] - E_vec[1] * B0[3]) * inv_b0_sq
-    u_z = (E_vec[1] * B0[2] - E_vec[2] * B0[1]) * inv_b0_sq
+    u_x = (E_vec[2] * B0[3] - E_vec[3] * B0[2]) * inv_b0_sq + u_cor_x
+    u_y = (E_vec[3] * B0[1] - E_vec[1] * B0[3]) * inv_b0_sq + u_cor_y
+    u_z = (E_vec[1] * B0[2] - E_vec[2] * B0[1]) * inv_b0_sq + u_cor_z
 
     u_mag = sqrt(u_x * u_x + u_y * u_y + u_z * u_z)
     if u_mag > c.u_max
@@ -961,10 +1145,11 @@ end
     update_ionosphere!(c, B_arr, dip, obs, grid, inv_mu0, comm, backend; use_ka=false)
 
 Execute one magnetosphere–ionosphere coupling cycle:
-1. Sample `J_∥` on `r_sample` and map `J_r` to the ionosphere grid (`CPU` or `KA`/`CUDA`).
+1. Sample `J_∥` on `r_sample` and map `J_r` to the dipole-aligned ionosphere grid (`CPU` or `KA`/`CUDA`).
 2. Globally reduce `J_r` across MPI ranks (`global_reduce!`).
-3. Solve `∇_⊥ ⋅ (Σ ⋅ ∇_⊥ Φ) = J_r` via [`solve_ionosphere_potential!`](@ref).
-4. Map `u_conv = (E × B₀) / |B₀|²` onto `:magnetosphere_inner` `wall_u` buffers.
+3. Update dynamic auroral Pedersen/Hall conductances (when `aurora_P > 0` or `aurora_H > 0`)
+   and solve `∇_⊥ ⋅ (Σ ⋅ ∇_⊥ Φ) = J_r` via [`solve_ionosphere_potential!`](@ref).
+4. Map `u_wall = (E × B₀) / |B₀|² + Ω_corot × (r - c)` onto `:magnetosphere_inner` `wall_u` buffers.
 """
 function update_ionosphere!(
         c::IonosphereCoupler{FT},
@@ -981,13 +1166,15 @@ function update_ionosphere!(
     if !use_ka && backend isa CPU && B_arr isa Array
         @inbounds for j in 1:np, i in 1:nt
             c.h_Jr[i, j] = _sample_Jr_point(
-                i, j, B_arr, dip, grid, c.dtheta, c.dphi, c.r_iono, c.r_sample, c.center, inv_mu0,
+                i, j, B_arr, dip, grid, c.dtheta, c.dphi, c.r_iono, c.r_sample, c.center,
+                c.R_dip, c.dip_sign, inv_mu0,
             )
         end
     else
         k = _sample_Jr_kernel!(backend)
         k(
-            c.d_Jr, B_arr, dip, grid, c.dtheta, c.dphi, c.r_iono, c.r_sample, c.center, inv_mu0;
+            c.d_Jr, B_arr, dip, grid, c.dtheta, c.dphi, c.r_iono, c.r_sample, c.center,
+            c.R_dip, c.dip_sign, inv_mu0;
             ndrange = (nt, np),
         )
         synchronize(backend)
@@ -997,6 +1184,7 @@ function update_ionosphere!(
     end
 
     global_reduce!(c.h_Jr, +, comm)
+    _update_auroral_conductance!(c)
     solve_ionosphere_potential!(c, c.h_Jr)
 
     # Update inner-shell reservoir wall_u on links_f and solid_bmap
@@ -1040,23 +1228,34 @@ function reset_ionosphere!(
     fill!(c.x_v, zero(FT))
     c.last_iters = 0
     c.last_rel_res = zero(FT)
+    if c.aurora_P > zero(FT) || c.aurora_H > zero(FT)
+        copyto!(c.s_tt_th, c.s_tt_th_base)
+        copyto!(c.s_tp_th, c.s_tp_th_base)
+        copyto!(c.s_tp_ph, c.s_tp_ph_base)
+        copyto!(c.s_pp_ph, c.s_pp_ph_base)
+        _update_auroral_conductance!(c)
+    end
     if !(backend isa CPU)
         fill!(c.d_Jr, zero(FT))
     end
     n_links = length(c.h_links_hydro_kind)
     @inbounds for l in 1:n_links
         if c.h_links_hydro_kind[l] == HYDRO_RESERVOIR
-            c.h_links_wall_u[l, 1] = zero(FT)
-            c.h_links_wall_u[l, 2] = zero(FT)
-            c.h_links_wall_u[l, 3] = zero(FT)
+            pos = SVector{3, FT}(c.h_links_cut_pos[l, 1], c.h_links_cut_pos[l, 2], c.h_links_cut_pos[l, 3])
+            u_c = _corotation_velocity(pos, c)
+            c.h_links_wall_u[l, 1] = u_c[1]
+            c.h_links_wall_u[l, 2] = u_c[2]
+            c.h_links_wall_u[l, 3] = u_c[3]
         end
     end
     n_s = length(c.h_smap_hydro_kind)
     @inbounds for idx in 1:n_s
         if c.h_smap_hydro_kind[idx] == HYDRO_RESERVOIR
-            c.h_smap_wall_u[idx, 1] = zero(FT)
-            c.h_smap_wall_u[idx, 2] = zero(FT)
-            c.h_smap_wall_u[idx, 3] = zero(FT)
+            pos = SVector{3, FT}(c.h_smap_pos[idx, 1], c.h_smap_pos[idx, 2], c.h_smap_pos[idx, 3])
+            u_c = _corotation_velocity(pos, c)
+            c.h_smap_wall_u[idx, 1] = u_c[1]
+            c.h_smap_wall_u[idx, 2] = u_c[2]
+            c.h_smap_wall_u[idx, 3] = u_c[3]
         end
     end
     if !(backend isa CPU)
