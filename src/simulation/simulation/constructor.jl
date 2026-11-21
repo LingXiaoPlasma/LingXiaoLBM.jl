@@ -193,6 +193,7 @@ function Simulation(
         comm = nothing,
         procs::Union{Nothing, Tuple{Vararg{Integer}}} = nothing,
         partition::Union{Nothing, CartesianPartition} = nothing,
+        gpu_aware_mpi::Union{Bool, Symbol} = false,
         use_ka_on_cpu::Bool = false,
         enable_timer::Bool = false,
         FT::Type{<:AbstractFloat} = Float64,
@@ -592,6 +593,24 @@ function Simulation(
     work = create_step_workspace(
         backend, grid, Val(C); need_grad_u = need_grad, need_filt_weight = need_filt,
     )
+    (gpu_aware_mpi isa Bool || gpu_aware_mpi === :auto) || throw(
+        ArgumentError("gpu_aware_mpi must be `false`, `true`, or `:auto`, got $(repr(gpu_aware_mpi))"),
+    )
+    use_gpu_mpi = if gpu_aware_mpi === true
+        if part !== nothing && !(backend isa CPU) && !mpi_has_cuda(comm)
+            throw(
+                ArgumentError(
+                    "gpu_aware_mpi=true requested on non-CPU backend $(typeof(backend)), " *
+                        "but mpi_has_cuda(comm) is false (MPI library is not CUDA-aware).",
+                ),
+            )
+        end
+        !(backend isa CPU)
+    elseif gpu_aware_mpi === :auto
+        !(backend isa CPU) && comm !== nothing && mpi_has_cuda(comm)
+    else
+        false
+    end
     dist_ctx = if part !== nothing
         max_comp = max(
             is_vec ? length(lat.w) * (C + 2) : length(lat.w),
@@ -599,7 +618,7 @@ function Simulation(
             mhd ? length(lat_m.w) * (use_glm ? C + 1 : C) : 1,
             C,
         )
-        ex = create_ghost_exchange(grid, backend; max_comp = max_comp)
+        ex = create_ghost_exchange(grid, backend; max_comp = max_comp, gpu_aware = use_gpu_mpi)
         h_grid = grid.halo
         stab_bounds = ntuple(Val(D)) do d
             lo_d = first(part.global_ranges[d]) > 1 ? h_grid : (h_grid + 1)
@@ -817,6 +836,7 @@ function Simulation(
                 units = units_fine,
                 comm = child_comm,
                 partition = part_fine,
+                gpu_aware_mpi = gpu_aware_mpi,
                 use_ka_on_cpu = use_ka_on_cpu,
                 enable_timer = enable_timer,
                 FT = FT,

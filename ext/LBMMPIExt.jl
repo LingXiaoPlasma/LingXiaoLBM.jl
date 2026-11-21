@@ -12,11 +12,13 @@ import LBM.DistributedDomain:
     mpi_barrier,
     mpi_exchange_axis_begin!,
     mpi_exchange_axis_end!,
+    mpi_has_cuda,
     mpi_waitall!
 
 comm_rank(comm::MPI.Comm) = Int(MPI.Comm_rank(comm))
 comm_size(comm::MPI.Comm) = Int(MPI.Comm_size(comm))
 mpi_barrier(comm::MPI.Comm) = (MPI.Barrier(comm); nothing)
+mpi_has_cuda(::MPI.Comm) = MPI.has_cuda()
 
 function comm_split(comm::MPI.Comm, color::Int, key::Int)
     sub = MPI.Comm_split(comm, color < 0 ? nothing : Cint(color), Cint(key))
@@ -66,14 +68,18 @@ function mpi_exchange_axis_begin!(
     n_c = Cint(n_elem)
 
     if lo_peer >= 0
-        rbuf = MPI.Buffer(ex.recv_lo[d], n_c, dt)
-        sbuf = MPI.Buffer(ex.send_lo[d], n_c, dt)
+        r_lo = ex.gpu_aware ? ex.dev_recv_lo[d] : ex.recv_lo[d]
+        s_lo = ex.gpu_aware ? ex.dev_send_lo[d] : ex.send_lo[d]
+        rbuf = MPI.Buffer(r_lo, n_c, dt)
+        sbuf = MPI.Buffer(s_lo, n_c, dt)
         MPI.Irecv!(rbuf, lo_peer, tag_base + f_hi, comm, mreqs[1])
         MPI.Isend(sbuf, lo_peer, tag_base + f_lo, comm, mreqs[2])
     end
     if hi_peer >= 0
-        rbuf = MPI.Buffer(ex.recv_hi[d], n_c, dt)
-        sbuf = MPI.Buffer(ex.send_hi[d], n_c, dt)
+        r_hi = ex.gpu_aware ? ex.dev_recv_hi[d] : ex.recv_hi[d]
+        s_hi = ex.gpu_aware ? ex.dev_send_hi[d] : ex.send_hi[d]
+        rbuf = MPI.Buffer(r_hi, n_c, dt)
+        sbuf = MPI.Buffer(s_hi, n_c, dt)
         MPI.Irecv!(rbuf, hi_peer, tag_base + f_lo, comm, mreqs[3])
         MPI.Isend(sbuf, hi_peer, tag_base + f_hi, comm, mreqs[4])
     end

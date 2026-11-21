@@ -16,7 +16,8 @@ using ..DistributedDomain:
     exchange_halos!,
     global_reduce,
     global_reduce!,
-    mpi_barrier
+    mpi_barrier,
+    mpi_has_cuda
 using ..Distributions:
     MacroscopicFields,
     MagneticPopulationBuffer,
@@ -146,6 +147,7 @@ function _pack_sim_dict(
         "glm_ch2" => sim.glm_ch2,
         "glm_damping" => sim.glm_damping,
         "enable_timer" => sim.timer !== nothing,
+        "gpu_aware_mpi" => sim.dist === nothing ? false : sim.dist.exchange.gpu_aware,
         "qm_val" => qm_val,
         "cm_val" => cm_val,
     )
@@ -456,7 +458,9 @@ function _unpack_sim_dict(
             HasMHD ? length(lat_m.w) * (use_glm ? C + 1 : C) : 1,
             C,
         )
-        ex = create_ghost_exchange(grid, backend; max_comp = max_comp)
+        req_gpu_mpi = get(params, "gpu_aware_mpi", false)::Bool
+        use_gpu_mpi = req_gpu_mpi && !(backend isa CPU) && mpi_has_cuda(comm)
+        ex = create_ghost_exchange(grid, backend; max_comp = max_comp, gpu_aware = use_gpu_mpi)
         h_grid = grid.halo
         stab_bounds = ntuple(Val(D)) do d
             lo_d = first(part_t.global_ranges[d]) > 1 ? h_grid : (h_grid + 1)

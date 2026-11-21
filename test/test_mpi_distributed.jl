@@ -975,6 +975,32 @@ else
             end
         end
 
+        @testset "CUDA-Aware MPI Flag, mpi_has_cuda & Direct Buffer Path" begin
+            @test mpi_has_cuda(nothing) === false
+            @test mpi_has_cuda(comm) === MPI.has_cuda()
+            @test_throws ArgumentError Simulation(
+                be; dim = 2, N = (16, 16), comm = comm, gpu_aware_mpi = :invalid,
+            )
+            s_auto = Simulation(
+                be; dim = 2, N = (16, 16), comm = comm, gpu_aware_mpi = :auto,
+            )
+            @test s_auto.dist.exchange.gpu_aware == false
+            # Directly exercise the gpu_aware=true buffer branch in LBMMPIExt on CPU
+            part = s_auto.dist.partition
+            ex_direct = create_ghost_exchange(part.local_grid, be; max_comp = 1, gpu_aware = true)
+            @test ex_direct.gpu_aware == true
+            arr = fill(Float64(comm_rank(comm) + 1), part.local_grid.N_tot...)
+            exchange_halos!(arr, ex_direct, part, comm, be)
+            h = part.local_grid.halo
+            @test all(isfinite, arr)
+            if part.neighbors[1] >= 0
+                @test arr[h, h + 1] == Float64(part.neighbors[1] + 1)
+            end
+            if part.neighbors[2] >= 0
+                @test arr[h + part.local_grid.N[1] + 1, h + 1] == Float64(part.neighbors[2] + 1)
+            end
+        end
+
         if nr >= 4
             @testset "Real Multi-Process Partial-Overlap Sub-Communicator Nested MPI ($(nr) Ranks)" begin
                 s_ref = Simulation(

@@ -15,6 +15,7 @@ export CartesianPartition,
     run_simulated_ranks,
     comm_rank,
     comm_size,
+    mpi_has_cuda,
     mpi_barrier,
     global_reduce,
     global_reduce!,
@@ -244,6 +245,14 @@ comm_rank(::Nothing) = 0
 Total rank count within `comm` (`1` when `comm === nothing`).
 """
 comm_size(::Nothing) = 1
+
+"""
+    mpi_has_cuda(comm) -> Bool
+
+Return `true` when `comm` is backed by a CUDA-aware MPI library (`MPI.has_cuda()` under
+`LBMMPIExt`), and `false` for serial (`nothing`), `SimulatedMPIComm`, or host-only MPI.
+"""
+mpi_has_cuda(::Any) = false
 
 """
     mpi_barrier(comm)
@@ -550,17 +559,19 @@ struct GhostExchange{D, FT <: AbstractFloat, DevVec <: AbstractVector{FT}}
     dev_send_hi::NTuple{D, DevVec}
     dev_recv_lo::NTuple{D, DevVec}
     dev_recv_hi::NTuple{D, DevVec}
+    gpu_aware::Bool
     mpi_reqs::Base.RefValue{Any}
 end
 
 """
-    create_ghost_exchange(grid::UniformGrid{D, FT}, backend = CPU(); max_comp = 1) -> GhostExchange
+    create_ghost_exchange(grid::UniformGrid{D, FT}, backend = CPU(); max_comp = 1, gpu_aware = false) -> GhostExchange
 
 Allocate reusable Plimpton slab buffers sized for `grid` and up to `max_comp` trailing
-components per cell (e.g. `Q`, `Qm * C_mag`, or `C`).
+components per cell (e.g. `Q`, `Qm * C_mag`, or `C`). Set `gpu_aware = true` to pass
+device slab buffers directly to a CUDA-aware MPI library without host staging.
 """
 function create_ghost_exchange(
-        grid::UniformGrid{D, FT}, backend = CPU(); max_comp::Integer = 1
+        grid::UniformGrid{D, FT}, backend = CPU(); max_comp::Integer = 1, gpu_aware::Bool = false
     ) where {D, FT <: AbstractFloat}
     mc = Int(max_comp)
     mc >= 1 || throw(ArgumentError("max_comp must be >= 1, got $max_comp"))
@@ -583,6 +594,7 @@ function create_ghost_exchange(
             h, mc, slab_cells,
             send_lo, send_hi, recv_lo, recv_hi,
             send_lo, send_hi, recv_lo, recv_hi,
+            gpu_aware,
             Ref{Any}(nothing),
         )
     else
@@ -594,6 +606,7 @@ function create_ghost_exchange(
             h, mc, slab_cells,
             send_lo, send_hi, recv_lo, recv_hi,
             d_slo, d_shi, d_rlo, d_rhi,
+            gpu_aware,
             Ref{Any}(nothing),
         )
     end
@@ -968,6 +981,7 @@ function exchange_halos!(
     n_sp = prod(partition.local_grid.N_tot)
     K = div(length(arr), n_sp)
     is_dev = !(backend isa CPU) || !(arr isa Array)
+    stage_host = is_dev && !(ex.gpu_aware && !(comm isa SimulatedMPIComm))
 
     for d in 1:D
         if partition.procs[d] > 1 && comm !== nothing
@@ -976,12 +990,12 @@ function exchange_halos!(
             (has_lo || has_hi) || continue
             n_elem = ex.slab_cells[d] * K
             pack_halo_axis!(ex, arr, partition, d, backend; use_ka = use_ka)
-            if is_dev
+            if stage_host
                 _stage_axis_to_host!(ex, d, n_elem, has_lo, has_hi)
             end
             reqs = mpi_exchange_axis_begin!(ex, d, n_elem, partition, comm; tag_base = tag_base + 10 * d)
             mpi_exchange_axis_end!(ex, d, n_elem, comm, reqs)
-            if is_dev
+            if stage_host
                 _stage_axis_to_device!(ex, d, n_elem, has_lo, has_hi)
             end
             unpack_halo_axis!(arr, ex, partition, d, backend; use_ka = use_ka)

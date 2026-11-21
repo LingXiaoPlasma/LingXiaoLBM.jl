@@ -48,7 +48,8 @@ using ..DistributedDomain:
     create_ghost_exchange,
     exchange_bool_halos!,
     exchange_halos!,
-    global_reduce
+    global_reduce,
+    mpi_has_cuda
 using ..Distributions:
     active_dst, active_src, allocate_state_bundle
 using ..Equilibrium:
