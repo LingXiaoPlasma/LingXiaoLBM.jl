@@ -6,10 +6,16 @@ const SUITE = BenchmarkGroup()
 
 function ideal_bytes_per_lu(sim::Simulation{D, C, FT, HasMHD}) where {D, C, FT, HasMHD}
     qf = length(sim.lattice.w)
-    qt = (C > D && sim.comp_params === nothing) ? (C - D) * length(sim.transverse_lattice.w) : 0
-    qh = sim.comp_params === nothing ? 0 : qf
+    is_vec = sim.comp_params !== nothing && sim.comp_params.scheme === :vectorial
+    if is_vec
+        q_hydro = (C + 2) * qf
+    else
+        qt = (C > D && sim.comp_params === nothing) ? (C - D) * length(sim.transverse_lattice.w) : 0
+        qh = sim.comp_params === nothing ? 0 : qf
+        q_hydro = qf + qt + qh
+    end
     qm = HasMHD ? (C + (!isempty(sim.state.fields.psi) ? 1 : 0)) * length(sim.magnetic_lattice.w) : 0
-    return 2 * (qf + qt + qh + qm) * sizeof(FT)
+    return 2 * (q_hydro + qm) * sizeof(FT)
 end
 
 function step_allocations(sim::Simulation; warmup::Int = 2)
@@ -47,11 +53,84 @@ function check_allocations()
     )
     init_fields!(s3_cmhd; rho = 1.0, u = (0.02, 0.0, 0.0), p = 0.1, B = (0.05, 0.02, 0.0))
 
+    s3_vec_hall = Simulation(
+        CPU();
+        dim = 3,
+        n_comp = 3,
+        N = (8, 8, 8),
+        collision = BGKCollision(; tau = 0.6),
+        mhd = true,
+        tau_g = 0.6,
+        compressible = true,
+        compressible_scheme = :vectorial,
+        tau_v = 0.6,
+        gamma = 5 / 3,
+        glm = true,
+        boris_cA = 0.25,
+        hall_di = 0.15,
+    )
+    init_fields!(s3_vec_hall; rho = 1.0, u = (0.04, 0.0, 0.0), p = 0.02, B = (0.03, 0.01, -0.02))
+
+    s3_mi = Simulation(
+        CPU();
+        dim = 3,
+        n_comp = 3,
+        N = (12, 12, 12),
+        bounds = ((-3.0, 3.0), (-3.0, 3.0), (-3.0, 3.0)),
+        collision = BGKCollision(; tau = 0.6),
+        mhd = true,
+        tau_g = 0.6,
+        compressible = true,
+        compressible_scheme = :vectorial,
+        tau_v = 0.6,
+        gamma = 5 / 3,
+        glm = true,
+        boris_cA = 0.25,
+        field_splitting = DipoleField(
+            (0.05 * sind(30.0), 0.0, -0.05 * cosd(30.0)),
+            (0.0, 0.0, 0.0);
+            r_min = 0.5,
+        ),
+        obstacles = SphereObstacle((0.0, 0.0, 0.0), 0.8; hydro_bc = :magnetosphere_inner, rho_wall = 1.0, p_wall = 0.02),
+        ionosphere = IonosphereModel(;
+            sigma_P = 5.0,
+            sigma_H = 2.0,
+            n_theta = 12,
+            n_phi = 16,
+            omega_corot = 0.01,
+            aurora_P = 3.0,
+            aurora_H = 1.5,
+            aurora_J0 = 0.05,
+        ),
+    )
+    init_fields!(s3_mi; rho = 1.0, u = (0.04, 0.0, 0.0), p = 0.02, B = (0.0, 0.0, -0.01))
+
+    s2_nested = Simulation(
+        CPU();
+        dim = 2,
+        n_comp = 2,
+        N = (16, 16),
+        bounds = ((0.0, 1.0), (0.0, 1.0)),
+        collision = BGKCollision(; tau = 0.6),
+        mhd = true,
+        tau_g = 0.6,
+        compressible = true,
+        compressible_scheme = :vectorial,
+        tau_v = 0.6,
+        gamma = 5 / 3,
+        glm = true,
+        refinement = NestedRefinementConfig(NestedBox(((0.25, 0.75), (0.25, 0.75))); reflux = true),
+    )
+    init_fields!(s2_nested; rho = 1.0, u = (0.04, -0.02), p = 0.02, B = (0.02, -0.02))
+
     allocs = (
         d1_bgk = step_allocations(s1),
         d2_hrr = step_allocations(s2),
         d2_mhd = step_allocations(s2_mhd),
         d3_cmhd_glm = step_allocations(s3_cmhd),
+        d3_vec_boris_hall = step_allocations(s3_vec_hall),
+        d3_mi_tilted = step_allocations(s3_mi),
+        d2_nested_reflux = step_allocations(s2_nested),
     )
     for (k, v) in pairs(allocs)
         v == 0 || error("Expected 0-byte per-step CPU allocation for $k, got $v bytes")
@@ -197,6 +276,107 @@ SUITE["obstacles_mpi"]["2d_plimpton_halo"] = @benchmarkable exchange_halos!(
 )
 
 # -----------------------------------------------------------------------------
+# 4b. Vectorial Boris/Hall MHD, M-I Coupling & Static 2:1 Nested Refinement
+# -----------------------------------------------------------------------------
+SUITE["magnetosphere_nested"] = BenchmarkGroup()
+
+sim_3d_vec_hall = Simulation(
+    CPU();
+    dim = 3,
+    n_comp = 3,
+    N = (16, 16, 16),
+    collision = BGKCollision(; tau = 0.6),
+    mhd = true,
+    tau_g = 0.6,
+    compressible = true,
+    compressible_scheme = :vectorial,
+    tau_v = 0.6,
+    gamma = 5 / 3,
+    glm = true,
+    boris_cA = 0.25,
+    hall_di = 0.15,
+)
+init_fields!(sim_3d_vec_hall; rho = 1.0, u = (0.04, 0.0, 0.0), p = 0.02, B = (0.03, 0.01, -0.02))
+SUITE["magnetosphere_nested"]["3d3c_vec_boris_hall"] = @benchmarkable step!($sim_3d_vec_hall)
+
+sim_3d_mi_tilted = Simulation(
+    CPU();
+    dim = 3,
+    n_comp = 3,
+    N = (16, 16, 16),
+    bounds = ((-3.0, 3.0), (-3.0, 3.0), (-3.0, 3.0)),
+    collision = BGKCollision(; tau = 0.6),
+    mhd = true,
+    tau_g = 0.6,
+    compressible = true,
+    compressible_scheme = :vectorial,
+    tau_v = 0.6,
+    gamma = 5 / 3,
+    glm = true,
+    boris_cA = 0.25,
+    field_splitting = DipoleField(
+        (0.05 * sind(30.0), 0.0, -0.05 * cosd(30.0)),
+        (0.0, 0.0, 0.0);
+        r_min = 0.5,
+    ),
+    obstacles = SphereObstacle((0.0, 0.0, 0.0), 0.8; hydro_bc = :magnetosphere_inner, rho_wall = 1.0, p_wall = 0.02),
+    ionosphere = IonosphereModel(;
+        sigma_P = 5.0,
+        sigma_H = 2.0,
+        n_theta = 16,
+        n_phi = 32,
+        omega_corot = 0.01,
+        aurora_P = 3.0,
+        aurora_H = 1.5,
+        aurora_J0 = 0.05,
+    ),
+)
+init_fields!(sim_3d_mi_tilted; rho = 1.0, u = (0.04, 0.0, 0.0), p = 0.02, B = (0.0, 0.0, -0.01))
+SUITE["magnetosphere_nested"]["3d3c_mi_tilted_aurora"] = @benchmarkable step!($sim_3d_mi_tilted)
+
+sim_2d_nested_reflux = Simulation(
+    CPU();
+    dim = 2,
+    n_comp = 2,
+    N = (24, 24),
+    bounds = ((0.0, 1.0), (0.0, 1.0)),
+    collision = BGKCollision(; tau = 0.6),
+    mhd = true,
+    tau_g = 0.6,
+    compressible = true,
+    compressible_scheme = :vectorial,
+    tau_v = 0.6,
+    gamma = 5 / 3,
+    glm = true,
+    refinement = NestedRefinementConfig(NestedBox(((0.25, 0.75), (0.25, 0.75))); reflux = true),
+)
+init_fields!(sim_2d_nested_reflux; rho = 1.0, u = (0.04, -0.02), p = 0.02, B = (0.02, -0.02))
+SUITE["magnetosphere_nested"]["2d2c_nested_reflux"] = @benchmarkable step!($sim_2d_nested_reflux)
+
+sim_3d_nested_mi = Simulation(
+    CPU();
+    dim = 3,
+    n_comp = 3,
+    N = (16, 16, 16),
+    bounds = ((-4.0, 4.0), (-4.0, 4.0), (-4.0, 4.0)),
+    collision = BGKCollision(; tau = 0.6),
+    mhd = true,
+    tau_g = 0.6,
+    compressible = true,
+    compressible_scheme = :vectorial,
+    tau_v = 0.6,
+    gamma = 5 / 3,
+    glm = true,
+    boris_cA = 0.25,
+    field_splitting = DipoleField((0.0, 0.0, -0.05), (0.0, 0.0, 0.0); r_min = 0.5),
+    obstacles = SphereObstacle((0.0, 0.0, 0.0), 0.7; hydro_bc = :magnetosphere_inner, rho_wall = 1.0, p_wall = 0.02),
+    ionosphere = IonosphereModel(; sigma_P = 5.0, sigma_H = 2.0, n_theta = 12, n_phi = 16),
+    refinement = NestedRefinementConfig(NestedBox(((-2.0, 2.0), (-2.0, 2.0), (-2.0, 2.0))); reflux = true),
+)
+init_fields!(sim_3d_nested_mi; rho = 1.0, u = (0.04, 0.0, 0.0), p = 0.02, B = (0.0, 0.0, -0.01))
+SUITE["magnetosphere_nested"]["3d3c_nested_mi"] = @benchmarkable step!($sim_3d_nested_mi)
+
+# -----------------------------------------------------------------------------
 # 5. Zero-Allocation Gate (CPU steady-state must stay 0 B)
 # -----------------------------------------------------------------------------
 SUITE["allocations"] = BenchmarkGroup()
@@ -261,6 +441,8 @@ const BENCH_SIM_MAP = Dict(
     ("mhd_compressible", "2d2c_orszag_glm") => sim_2d2c_comp,
     ("mhd_compressible", "3d3c_orszag_glm") => sim_3d3c_comp,
     ("obstacles_mpi", "2d_bouzidi_cylinder") => sim_bouzidi,
+    ("magnetosphere_nested", "3d3c_vec_boris_hall") => sim_3d_vec_hall,
+    ("magnetosphere_nested", "3d3c_mi_tilted_aurora") => sim_3d_mi_tilted,
 )
 
 function run_benchmarks(; seconds::Float64 = 0.5, samples::Int = 5)

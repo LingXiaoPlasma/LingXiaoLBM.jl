@@ -60,3 +60,13 @@ F = compute_obstacle_force(sim)
 ![2D Cylinder Wake with Curved Bouzidi](assets/figures/fig_cylinder_wake.png)
 
 ![Supersonic MHD Magnetized Cylinder Bow Shock](assets/figures/fig_magnetized_bow_shock.png)
+
+## 4. Magnetosphere–Ionosphere (M–I) Coupling (`IonosphereModel`)
+
+For 3D3C compressible vectorial MHD runs with a non-zero `DipoleField` and a spherical `:magnetosphere_inner` obstacle, passing `ionosphere = IonosphereModel(...)` couples a 2D spherical thin-shell height-integrated ionospheric potential solver on $(\theta, \phi)$ to the inner magnetosphere boundary:
+
+- **Arbitrary 3D Dipole Tilt:** The solver constructs an orthonormal dipole-aligned spherical frame `(R_dip, dip_sign)` from any non-zero 3D dipole moment $\mathbf{m}$, preserving exact identity alignment for $z$-aligned dipoles.
+- **Current-Continuity Elliptic Solve:** Samples radial field-aligned current $J_r = \hat{\mathbf{r}} \cdot (\nabla \times \mathbf{B}_1)/\mu_0$ on a shell outside the obstacle, solves $\nabla_\perp \cdot (\boldsymbol{\Sigma} \cdot \nabla_\perp \Phi) = -J_r$ on the spherical $(\theta, \phi)$ grid with Jacobi-preconditioned BiCGSTAB, and maps $\mathbf{u}_{\text{conv}} = (\mathbf{E} \times \mathbf{B}_0)/|\mathbf{B}_0|^2$ back onto `:magnetosphere_inner` cut links (clamped by `u_max`).
+- **Planetary Corotation (`omega_corot`):** Accepts a scalar $\omega_z$ or 3-vector $\boldsymbol{\Omega}_{\text{corot}}$ to superpose rigid-body corotation $\boldsymbol{\Omega}_{\text{corot}} \times (\mathbf{r} - \mathbf{c})$ on the inner-shell velocity from $t = 0$.
+- **Dynamic Auroral Conductance (`aurora_P`, `aurora_H`, `aurora_J0`):** Updates Pedersen and Hall face conductances in-place (`0 B` allocations) from upward FAC $J_{\text{up}} = \max(J_r, 0)$ via $\Delta\Sigma = \Delta\Sigma_{\text{aur}}\, J_{\text{up}} / (J_{\text{up}} + J_0)$ with dipole-polarity-consistent Hall sign (`-dip_sign`) and zero equatorial-face Hall conductance.
+- **Diagnostics:** [`compute_cross_polar_cap_potential`](@ref) returns northern and southern hemisphere cross-polar-cap potentials (`cpcp.north`, `cpcp.south`). See `examples/magnetosphere_mi_coupling_3d.jl` and `examples/nested_magnetosphere_3d.jl`.

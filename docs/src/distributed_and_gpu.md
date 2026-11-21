@@ -56,3 +56,38 @@ masses = run_simulated_ranks(comms) do c
     compute_total_mass(sim)
 end
 ```
+
+## 3. Distributed Static `2:1` Nested Refinement
+
+Static `2:1` telescopic nested levels (`refinement = NestedRefinementConfig(...)`) run across MPI ranks in two modes under `LBMMPIExt` and `SimulatedMPIComm`:
+
+- **Co-located Nested MPI:** When all ranks intersect a child `NestedBox` (each overlapping by at least the required coarse margin), every rank holds its local slice of both parent and child grids and advances both levels in lockstep with local coarse↔fine prolongation, restriction, and Berger–Colella flux refluxing.
+- **Partial-Overlap Sub-Communicator Nested MPI:** When a refined `NestedBox` covers only a subset of ranks in the parent communicator, `Simulation` splits the parent communicator via `comm_split` into an active child sub-communicator for intersecting ranks and assigns a lightweight `NestedInactiveLevel` placeholder to non-intersecting ranks. Cross-communicator halo prolongation, coarse-cell restriction, and refluxing stay local to active child ranks, while global reductions ([`compute_obstacle_force`](@ref), [`compute_obstacle_torque`](@ref), and [`compute_cross_polar_cap_potential`](@ref)) aggregate cleanly on the root communicator.
+- **Parallel I/O & Sharded Restart:** Multi-rank nested runs export per-level parallel `.pvtr` / `.vtr` files and rank-0 `.pvd` collections via [`write_vtk_fields`](@ref) / [`VTKCallback`](@ref), and save/restore sharded per-rank JLD2 checkpoints via [`save_checkpoint`](@ref) / [`load_checkpoint!`](@ref).
+
+```julia
+using KernelAbstractions: CPU
+using LBM
+
+comms = make_simulated_comms(4)
+masses = run_simulated_ranks(comms) do c
+    sim = Simulation(
+        CPU();
+        dim = 2,
+        n_comp = 2,
+        N = (32, 32),
+        bounds = ((0.0, 1.0), (0.0, 1.0)),
+        mhd = true,
+        compressible = true,
+        compressible_scheme = :vectorial,
+        tau_v = 0.6,
+        glm = true,
+        refinement = NestedRefinementConfig(NestedBox(((0.125, 0.375), (0.25, 0.75))); reflux = true),
+        comm = c,
+        procs = (2, 2),
+    )
+    init_fields!(sim; rho = 1.0, u = (0.04, 0.0), p = 0.05, B = (0.0, 0.02))
+    run_simulation!(sim; nsteps = 4)
+    compute_total_mass(sim)
+end
+```

@@ -19,11 +19,11 @@ Every physics regime tests host `Polyester` kernels against portable `KernelAbst
 
 ## 4. Distributed MPI Parity (`L∞ ≤ 10⁻¹⁴`)
 
-`test/test_mpi_distributed.jl` compares 2-rank and 4-rank decompositions against 1-rank serial references across 1D, 2D, and 3D isothermal and compressible Hydro/MHD (including curved Bouzidi obstacles crossing rank boundaries) under both `SimulatedMPIComm` and real `mpiexec` processes (`LBMMPIExt`), verifying machine-precision $L_\infty \le 10^{-14}$ parity.
+`test/test_mpi_distributed.jl` compares 2-rank and 4-rank decompositions against 1-rank serial references across 1D, 2D, and 3D isothermal and compressible Hydro/MHD (including curved Bouzidi obstacles crossing rank boundaries, parallel `.pvtr` export, and sharded JLD2 checkpoint/restart) under both `SimulatedMPIComm` and real `mpiexec` processes (`LBMMPIExt`), verifying machine-precision $L_\infty \le 10^{-14}$ parity. `test/test_nested_refinement.jl` and `test/test_ionosphere_mi.jl` further verify multi-rank parity for co-located and partial-overlap sub-communicator static `2:1` nested MPI and coupled M–I runs.
 
 ## 5. Steady-State Allocation Floor (`test/test_alloc_scaling.jl`)
 
-Single-step steady `step!(sim)` execution on CPU (`1D1C` through `3D3C`, `BGK`/`TRT`/`MRT`/`HRR`, compressible MHD + GLM) is gated at **`0 B` heap allocations** across grid sizes and thread counts (`@allocated == 0` after warmup).
+Single-step steady `step!(sim)` execution on CPU (`1D1C` through `3D3C`, `BGK`/`TRT`/`MRT`/`HRR`, compressible MHD + GLM, `:vectorial` Boris/Hall MHD, tilted-dipole M–I with corotation and auroral conductance, and static `2:1` nested refinement with refluxing) is gated at **`0 B` heap allocations** across grid sizes and thread counts (`@allocated == 0` after warmup).
 
 ## 6. Reference Fingerprints (`test/reference_fingerprints.jl`)
 
@@ -39,12 +39,13 @@ Every benchmark table, plot, and regression metric in this documentation maps to
 
 | Result Category | Script / Gate | Command Prefix & Notes |
 | :--- | :--- | :--- |
-| Full BenchmarkTools suite (6 groups + alloc gate) | `benchmark/benchmarks.jl` | `--project=benchmark` (`BenchmarkTools` suite & allocation check) |
+| Full BenchmarkTools suite (7 groups + alloc gate) | `benchmark/benchmarks.jl` | `--project=benchmark` (`BenchmarkTools` suite & allocation check) |
 | CPU 1T / 4T MLUPS & KA comparison | `benchmark/cpu_kernels.jl` | `--threads=4 --project=benchmark` (`arrowlake-s` host baseline) |
 | GPU vs CPU FP32/FP64 & DRAM roof-line | `benchmark/gpu_kernels.jl` | `--project=benchmark` (`CUDABackend()` vs `CPU()` parity & GB/s) |
 | MS-MPI 1/2/4-rank strong & weak scaling | `benchmark/mpi_scaling.jl` | `mpiexec -n 4 julia --project=benchmark` (strong & weak scaling) |
+| Vectorial Boris/Hall, M–I & nested 2:1 benchmarks | `benchmark/nested_mi_benchmarks.jl` | `--threads=1` / `--threads=4 --project=benchmark` (`0 B` alloc & reflux audit) |
 | CPU steady-state `0 B` allocation regression | `test/test_alloc_scaling.jl` | `--project=.` (`@allocated == 0` across 1D–3D Hydro/MHD) |
 | Numerical reference fingerprints | `test/reference_fingerprints.jl` | `--project=.` (regression SHA & state locks) |
 | Full unit & integration test suite | `test/runtests.jl` | `Pkg.test()` (`Aqua`, `ExplicitImports`, unit/physics, MPI, docs) |
-| Documentation figure generation (`CairoMakie`) | `docs/generate_figures.jl` | `--project=docs` (writes 8 PNGs & updates `docs/figures.toml`) |
+| Documentation figure generation (`CairoMakie`) | `docs/generate_figures.jl` | `--project=docs` (writes 12 PNGs & updates `docs/figures.toml`) |
 | Example scripts smoke execution (`LBM_EXAMPLE_STEPS=2`) | `docs/run_examples.jl` | `--project=.` (sequential smoke verification of `examples/`) |

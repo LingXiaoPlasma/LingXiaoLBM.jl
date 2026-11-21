@@ -2,9 +2,12 @@
 
 `LBM.jl` decouples compute kernels from visualization, writing standard VTK Rectilinear Grid (`.vtr`) and ParaView Time Series (`.pvd`) files via `WriteVTK.jl` alongside `JLD2.jl` binary restart checkpoints.
 
-## 1. ParaView `.vtr` & `.pvd` Output (`VTKCallback` & `write_vtk_fields`)
+## 1. ParaView `.vtr`, Parallel `.pvtr` & `.pvd` Output (`VTKCallback` & `write_vtk_fields`)
 
-All macroscopic quantities — `rho`, `velocity`, `p`, and (when active) `T`, `E_tot`, `B`, `B0`, `B_tot`, `psi`, `shock_sensor`, and `solid_mask` — are exported on cell centers covering the interior grid [`interior_ranges`](@ref). On GPU runs, [`stage_to_host!`](@ref) transfers arrays safely before disk writes, and distributed MPI ranks write partitioned sub-grids cleanly with global coordinates.
+All macroscopic quantities — `rho`, `velocity`, `p`, and (when active) `T`, `E_tot`, `B`, `B0`, `B_tot`, `psi`, `shock_sensor`, and `solid_mask` — are exported on cell centers covering the interior grid [`interior_ranges`](@ref). On GPU runs, [`stage_to_host!`](@ref) transfers arrays safely before disk writes:
+
+- **Static `2:1` Nested Levels:** `write_vtk_fields` and `VTKCallback` export each active refinement level (`level0`, `level1`, …) with its exact physical coordinates.
+- **Multi-Rank Parallel VTK (`.pvtr` + `.pvd`):** Under MPI (`nr > 1`), each active rank writes its local `.vtr` piece with `+1` seam-node overlap along shared rank boundaries for seamless ParaView contouring/slicing, while rank 0 writes the parallel `.pvtr` descriptor and time-series `.pvd` manifest.
 
 ```julia
 using KernelAbstractions: CPU
@@ -33,7 +36,7 @@ end
 
 ## 2. Restart Checkpointing (`save_checkpoint` & `load_checkpoint!`)
 
-Exact population buffers (`f`, `phi`, `h`, `g`), macroscopic arrays, step index, parity flag, and simulation time `t` serialize to HDF5-backed `.jld2` archives:
+Exact population buffers (`f`, `phi`, `h`, `g`), macroscopic arrays, step index, parity flag, simulation time `t`, nested refinement levels, and full `IonosphereCoupler` state (including dipole tilt frame `R_dip`, corotation `omega_corot`, and auroral conductances) serialize to HDF5-backed `.jld2` archives. On multi-rank MPI runs (including partial-overlap nested MPI), `save_checkpoint` and `load_checkpoint!` automatically write and restore sharded per-rank `.jld2` files with bitwise restart parity:
 
 ```julia
 using KernelAbstractions: CPU

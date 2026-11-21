@@ -53,3 +53,25 @@ Measured under `mpiexec -n 1/2/4` running full `CompMHD+GLM`:
 | Weak `3D3C (24³ / rank)` | $0.56$ | $1.08$ ($93.2\%$ / $6.81\%$) | $1.99$ ($89.8\%$ / $9.77\%$) |
 
 ![CPU, RTX 5070 GPU, and MS-MPI Scaling Summary](assets/figures/fig_mpi_performance_summary.png)
+
+## 5. Vectorial Boris/Hall, M–I Coupling & Static `2:1` Nested Refinement (`benchmark/nested_mi_benchmarks.jl`)
+
+Measured in `Float64` on the same `arrowlake-s` host (Julia `v1.13.3`) with **`0 B` heap allocations** and **`0` positivity floor hits** across all configurations:
+
+| Single-Level 3D3C Case (`32³`, `Float64`) | 1 Thread (`ms/step` / MLUPS) | 4 Threads (`ms/step` / MLUPS) | 4T Speedup | Alloc (B) |
+| :--- | :---: | :---: | :---: | :---: |
+| `Vectorial Boris-MHD + GLM` | $29.40$ / $1.11$ | $5.69$ / $5.76$ | $5.17\times$ | `0` |
+| `Vectorial Boris + Hall MHD + GLM` | $26.96$ / $1.22$ | $5.67$ / $5.78$ | $4.75\times$ | `0` |
+| `Vectorial 30° Dipole + M–I (Corot + Aur)` | $30.86$ / $1.06$ | $6.57$ / $4.99$ | $4.70\times$ | `0` |
+
+| Static `2:1` Nested Refinement Case (`Float64`) | Total Cells | 1T (`ms/coarse step`) | 4T (`ms/coarse step`) | Reflux | Alloc (B) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `2D2C 1-level uniform (64²)` | $4{,}096$ | $1.10$ | $0.32$ | `n/a` | `0` |
+| `2D2C 2-level nested (64² + 64²)` | $8{,}192$ | $3.73$ | $1.18$ | `off` | `0` |
+| `2D2C 2-level nested (64² + 64²)` | $8{,}192$ | $3.57$ | $1.17$ | `on` | `0` |
+| `2D2C 3-level nested (64² × 3)` | $12{,}288$ | $8.26$ | $2.91$ | `on` | `0` |
+| `3D3C 1-level M–I (24³)` | $13{,}824$ | $12.89$ | $2.52$ | `n/a` | `0` |
+| `3D3C 2-level nested M–I (24³ + 24³)` | $27{,}648$ | $41.78$ | $12.73$ | `off` | `0` |
+| `3D3C 2-level nested M–I (24³ + 24³)` | $27{,}648$ | $43.03$ | $12.59$ | `on` | `0` |
+
+Conservative Berger–Colella flux refluxing (`reflux = true`) adds $\le 3\%$ wall-clock overhead on 3D3C nested M–I steps while preserving `0 B` CPU steady-state allocations. Compared to a uniform fine 3D mesh at the same inner resolution ($48^3 = 110{,}592$ cells requiring $2$ fine steps per coarse step, i.e., $8\times$ more fine-grid updates), the 2-level `24³ + 24³` telescopic grid reduces both memory footprint ($4\times$) and compute cost while concentrating resolution around the planetary dipole and inner shell.
