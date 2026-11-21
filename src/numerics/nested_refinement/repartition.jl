@@ -123,6 +123,7 @@ end
 
 function build_repartition_plan(
         coarse_part,
+        comm,
         fine_procs::NTuple{D, Int},
         global_p_ranges::NTuple{D, UnitRange{Int}},
         stage_sim::CoarseStageSim,
@@ -135,12 +136,17 @@ function build_repartition_plan(
     h_c = coarse_part.local_grid.halo
     span_c = ntuple(d -> length(global_p_ranges[d]), Val(D))
 
-    # Global coarse box owned by each coarse rank r_c
+    # Gather each rank's actual coarse global_ranges (handles non-uniform / 3-level local_ranges)
+    ext_mat = zeros(Int, 2 * D, nr)
+    for d in 1:D
+        ext_mat[2 * d - 1, my_r + 1] = first(coarse_part.global_ranges[d])
+        ext_mat[2 * d, my_r + 1] = last(coarse_part.global_ranges[d])
+    end
+    global_reduce!(ext_mat, +, comm)
     c_boxes = Vector{NTuple{D, UnitRange{Int}}}(undef, nr)
     c_ranks = collect(0:(nr - 1))
     for r_c in 0:(nr - 1)
-        cc = _rank_coords(r_c, coarse_part.procs)
-        c_boxes[r_c + 1] = ntuple(d -> _split_1d(coarse_part.global_N[d], coarse_part.procs[d], cc[d]), Val(D))
+        c_boxes[r_c + 1] = ntuple(d -> ext_mat[2 * d - 1, r_c + 1]:ext_mat[2 * d, r_c + 1], Val(D))
     end
 
     # Global coarse footprint c_own and halo-expanded c_need for each fine rank r_f

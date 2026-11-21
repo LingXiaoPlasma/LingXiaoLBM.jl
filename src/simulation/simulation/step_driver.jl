@@ -296,6 +296,7 @@ function _step_single_level!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
                 apply_magnetic_bcs!(
                     g_src, grid, lat_m, sim.bcs, vc, sim.backend;
                     use_ka = sim.use_ka_on_cpu, ch2 = sim.glm_ch2,
+                    B0_arr = SplitB0 ? fields.B0 : nothing,
                 )
             end
             if obs !== nothing

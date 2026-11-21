@@ -699,6 +699,13 @@ function Simulation(
                         shock_sensor = false,
                         vectorial = is_vec,
                     )
+                    if mhd && split_b0
+                        populate_B0!(
+                            stage_state.fields.B0, stage_grid, field_splitting, Val(C);
+                            global_origin = part.global_origin,
+                            index_offset = ntuple(d -> first(c_own_glob[d]) - 1, Val(D)),
+                        )
+                    end
                     stage_sim = CoarseStageSim(
                         stage_grid, lat, lat_t, lat_m, stage_state, coll, forcing, cparams,
                         inv_mu0_val, backend, work, nothing, nothing, use_ka_on_cpu, false,
@@ -710,7 +717,7 @@ function Simulation(
                         C,
                     )
                     rep_plan = build_repartition_plan(
-                        part, fine_procs, global_p_ranges, stage_sim,
+                        part, comm, fine_procs, global_p_ranges, stage_sim,
                         is_vec && refinement.reflux, max_comp_rep, FT,
                     )
                     p_ranges = ntuple(d -> 1:stage_N[d], Val(D))
@@ -826,7 +833,8 @@ function Simulation(
                 cf_mask = ntuple(_ -> true, Val(6))
             end
             if !is_active_fine
-                return NestedInactiveLevel{D}(n_sub_rem)
+                n_finest_p = length(refinement.levels[end])
+                return NestedInactiveLevel{D}(n_sub_rem, n_finest_p)
             end
             coll_fine = rescale_collision_2to1(coll)
             tau_f_fine = collision_tau(coll_fine)

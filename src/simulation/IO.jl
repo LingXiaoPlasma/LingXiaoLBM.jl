@@ -24,6 +24,7 @@ using ..Distributions:
     PopulationBuffer,
     StateBundle,
     allocate_state_bundle
+using ..FieldSplitting: populate_B0!
 using ..Grids: UniformGrid, cell_coords, interior_ranges
 using ..Ionosphere: IonosphereCoupler
 using ..NestedRefinement:
@@ -165,6 +166,7 @@ function _pack_sim_dict(
             return Dict{String, Any}(
                 "inactive" => true,
                 "n_sub_levels" => lvl.n_sub_levels,
+                "n_finest_patches" => lvl.n_finest_patches,
             )
         else
             return Dict{String, Any}(
@@ -499,7 +501,9 @@ function _unpack_sim_dict(
             nothing
         end
         if is_inactive
-            return NestedInactiveLevel{D}(fc["n_sub_levels"]::Int)
+            return NestedInactiveLevel{D}(
+                fc["n_sub_levels"]::Int, get(fc, "n_finest_patches", 1)::Int,
+            )
         end
         f_sim = _unpack_sim_dict(fc["sim"], backend; comm = child_comm, use_ka_on_cpu = use_ka_on_cpu)
         p_ranges_f = fc["parent_ranges"]::NTuple{D, UnitRange{Int}}
@@ -530,6 +534,13 @@ function _unpack_sim_dict(
                 shock_sensor = false,
                 vectorial = is_vec_r,
             )
+            if HasMHD && SplitB0
+                populate_B0!(
+                    stage_state.fields.B0, stage_grid, field_splitting, Val(C);
+                    global_origin = part_p.global_origin,
+                    index_offset = ntuple(d -> first(c_own_g[d]) - 1, Val(D)),
+                )
+            end
             stage_sim = CoarseStageSim(
                 stage_grid, lat, lat_t, lat_m, stage_state, coll, forcing, cparams,
                 params["inv_mu0"]::FT, backend, work, nothing, nothing, use_ka, params["parity"]::Bool,
@@ -540,7 +551,7 @@ function _unpack_sim_dict(
                 HasMHD ? length(lat_m.w) * (use_glm_r ? C + 1 : C) : 1,
                 C,
             )
-            build_repartition_plan(part_p, fine_procs_r, g_pr, stage_sim, has_reflux, max_comp_r, FT)
+            build_repartition_plan(part_p, comm, fine_procs_r, g_pr, stage_sim, has_reflux, max_comp_r, FT)
         else
             nothing
         end

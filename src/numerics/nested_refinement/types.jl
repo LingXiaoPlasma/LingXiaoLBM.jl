@@ -286,7 +286,9 @@ allocating zero fine-level memory.
 """
 struct NestedInactiveLevel{D}
     n_sub_levels::Int
+    n_finest_patches::Int
 end
+NestedInactiveLevel{D}(n_sub_levels::Int) where {D} = NestedInactiveLevel{D}(n_sub_levels, 1)
 
 """
     NestedPatchGroup{D, PatchesT <: Tuple}

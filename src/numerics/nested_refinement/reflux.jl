@@ -466,7 +466,9 @@ function num_patches(sim, level::Int = 1)
         level == 1 && return length(sim.fine.patches)
         throw(ArgumentError("Requested level $level exceeds num_levels(sim) - 1"))
     end
-    sim.fine isa NestedInactiveLevel && return 1
+    if sim.fine isa NestedInactiveLevel
+        return level == sim.fine.n_sub_levels ? sim.fine.n_finest_patches : 1
+    end
     return num_patches(sim.fine.sim, level - 1)
 end
 
@@ -526,7 +528,11 @@ function is_level_active(sim, level::Int; patch::Int = 1)
     level >= 0 || throw(ArgumentError("Refinement level must be >= 0, got $level"))
     level < num_levels(sim) || throw(ArgumentError("Requested level $level exceeds num_levels(sim) - 1"))
     level == 0 && return true
-    sim.fine isa NestedInactiveLevel && return false
+    if sim.fine isa NestedInactiveLevel
+        np = level == sim.fine.n_sub_levels ? sim.fine.n_finest_patches : 1
+        1 <= patch <= np || throw(ArgumentError("Patch index $patch out of range 1:$np"))
+        return false
+    end
     if sim.fine isa NestedPatchGroup
         1 <= patch <= length(sim.fine.patches) || throw(
             ArgumentError("Patch index $patch out of range 1:$(length(sim.fine.patches))"),

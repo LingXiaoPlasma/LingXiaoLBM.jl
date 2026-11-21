@@ -4,7 +4,7 @@ using Atomix: Atomix
 using KernelAbstractions: @Const, @index, @kernel, CPU, KernelAbstractions, synchronize
 using StaticArrays: SMatrix, SVector
 using ..Collisions: BGKCollision, HRRCollision, MRTCollision, TRTCollision, collision_tau
-using ..DistributedDomain: exchange_halos!, mpi_p2p_exchange!
+using ..DistributedDomain: exchange_halos!, global_reduce!, mpi_p2p_exchange!
 using ..Distributions:
     MacroscopicFields,
     PopulationBuffer,

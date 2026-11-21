@@ -140,7 +140,7 @@ function mpi_p2p_exchange!(
         if p == my_r
             while true
                 self_j += 1
-                if recv_peers[self_j] == my_r
+                if recv_peers[self_j] == my_r && recv_counts[self_j] > 0
                     copyto!(recv_bufs[self_j], 1, send_bufs[i], 1, n)
                     break
                 end

@@ -1205,5 +1205,74 @@ using LBM
                 end
             end
         end
+
+        # 2) Regression: SplitB0 + repartition=true + load_checkpoint must preserve B0 on stage_sim
+        bg_b0 = UniformBackgroundField((0.0, 0.5))
+        ref_b0_ser = NestedRefinementConfig(box_c; reflux = true, repartition = false)
+        ref_b0_rep = NestedRefinementConfig(box_c; reflux = true, repartition = true)
+        s_b0_ser = Simulation(
+            CPU();
+            dim = 2, n_comp = 2, N = (32, 24), bounds = ((0.0, 1.0), (0.0, 0.75)),
+            mhd = true, field_splitting = bg_b0, tau_g = 0.7,
+            compressible = true, compressible_scheme = :vectorial, tau_v = 0.65, gamma = 5 / 3,
+            refinement = ref_b0_ser,
+        )
+        init_fields!(s_b0_ser; rho = rho_fn, u = u_fn, p = 0.25, B = B_fn)
+        run_simulation!(s_b0_ser; nsteps = 4)
+        mktempdir() do tmpdir
+            ckpt_b0 = joinpath(tmpdir, "rep_splitb0.jld2")
+            res_b0 = run_simulated_ranks(make_simulated_comms(4)) do c
+                sm = Simulation(
+                    CPU();
+                    dim = 2, n_comp = 2, N = (32, 24), bounds = ((0.0, 1.0), (0.0, 0.75)),
+                    mhd = true, field_splitting = bg_b0, tau_g = 0.7,
+                    compressible = true, compressible_scheme = :vectorial, tau_v = 0.65, gamma = 5 / 3,
+                    comm = c, procs = (4, 1), refinement = ref_b0_rep,
+                )
+                init_fields!(sm; rho = rho_fn, u = u_fn, p = 0.25, B = B_fn)
+                run_simulation!(sm; nsteps = 2)
+                save_checkpoint(sm, ckpt_b0)
+                sm_rl = load_checkpoint(ckpt_b0, CPU(); comm = c)
+                run_simulation!(sm; nsteps = 2)
+                run_simulation!(sm_rl; nsteps = 2)
+                ir_loc = interior_ranges(sm.grid)
+                gr = sm.dist.partition.global_ranges
+                ir_ser = interior_ranges(s_b0_ser.grid)
+                d_ser = maximum(abs, sm.state.fields.p[ir_loc...] .- s_b0_ser.state.fields.p[ir_ser[1][gr[1]], ir_ser[2][gr[2]]])
+                d_rl = maximum(abs, sm.state.fields.p[ir_loc...] .- sm_rl.state.fields.p[ir_loc...])
+                (d_ser, d_rl)
+            end
+            for (d_ser, d_rl) in res_b0
+                @test d_ser <= 1.0e-13
+                @test d_rl == 0.0
+            end
+        end
+
+        # 3) Regression: 3-level repartition=true with non-divisible Level-1 span (11 cells / 4 ranks)
+        ref_3r_ser = NestedRefinementConfig(NestedBox((10:20, 6:19)), NestedBox((5:16, 6:21)); reflux = true, repartition = false)
+        ref_3r_rep = NestedRefinementConfig(NestedBox((10:20, 6:19)), NestedBox((5:16, 6:21)); reflux = true, repartition = true)
+        s_3r_ser = Simulation(
+            CPU();
+            dim = 2, n_comp = 2, N = (32, 24), bounds = ((0.0, 1.0), (0.0, 0.75)),
+            compressible = true, compressible_scheme = :vectorial, tau_v = 0.65, gamma = 5 / 3,
+            refinement = ref_3r_ser,
+        )
+        init_fields!(s_3r_ser; rho = rho_fn, u = u_fn, p = 0.25)
+        run_simulation!(s_3r_ser; nsteps = 2)
+        res_3r = run_simulated_ranks(make_simulated_comms(4)) do c
+            sm = Simulation(
+                CPU();
+                dim = 2, n_comp = 2, N = (32, 24), bounds = ((0.0, 1.0), (0.0, 0.75)),
+                compressible = true, compressible_scheme = :vectorial, tau_v = 0.65, gamma = 5 / 3,
+                comm = c, procs = (4, 1), refinement = ref_3r_rep,
+            )
+            init_fields!(sm; rho = rho_fn, u = u_fn, p = 0.25)
+            run_simulation!(sm; nsteps = 2)
+            ir_loc = interior_ranges(sm.grid)
+            gr = sm.dist.partition.global_ranges
+            ir_ser = interior_ranges(s_3r_ser.grid)
+            maximum(abs, sm.state.fields.rho[ir_loc...] .- s_3r_ser.state.fields.rho[ir_ser[1][gr[1]], ir_ser[2][gr[2]]])
+        end
+        @test maximum(res_3r) <= 1.0e-13
     end
 end
