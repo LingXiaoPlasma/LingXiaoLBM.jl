@@ -11,8 +11,10 @@ using ..DistributedDomain:
     CartesianPartition,
     comm_rank,
     comm_size,
+    comm_split,
     create_ghost_exchange,
     exchange_halos!,
+    global_reduce,
     global_reduce!,
     mpi_barrier
 using ..Distributions:
@@ -22,7 +24,7 @@ using ..Distributions:
     StateBundle
 using ..Grids: cell_coords, interior_ranges
 using ..Ionosphere: IonosphereCoupler
-using ..NestedRefinement: NestedLevel, build_reflux_register
+using ..NestedRefinement: NestedInactiveLevel, NestedLevel, build_reflux_register
 using ..SimulationModule: DistributedSimContext, Simulation, _is_vectorial
 using ..Workspace: StepWorkspace
 
@@ -138,7 +140,16 @@ function _pack_sim_dict(
     )
 
     iono_host = sim.ionosphere === nothing ? nothing : _iono_to_host(sim.ionosphere)
-    fine_ckpt = sim.fine === nothing ? nothing : Dict{String, Any}(
+    fine_ckpt = if sim.fine === nothing
+        nothing
+    elseif sim.fine isa NestedInactiveLevel
+        Dict{String, Any}(
+            "inactive" => true,
+            "n_sub_levels" => sim.fine.n_sub_levels,
+        )
+    else
+        Dict{String, Any}(
+            "inactive" => false,
             "sim" => _pack_sim_dict(sim.fine.sim),
             "parent_ranges" => sim.fine.parent_ranges,
             "tau_ratio" => sim.fine.tau_ratio,
@@ -146,6 +157,7 @@ function _pack_sim_dict(
             "cf_mask" => sim.fine.cf_mask,
             "has_reflux" => sim.fine.reflux !== nothing,
         )
+    end
 
     return Dict{String, Any}(
         "params" => params,
@@ -440,20 +452,36 @@ function _unpack_sim_dict(
     iono = iono_host === nothing ? nothing : _iono_to_backend(iono_host, obs, backend)
     fine_ckpt = get(data, "fine_ckpt", nothing)
     fine_lvl = if fine_ckpt !== nothing
-        f_sim = _unpack_sim_dict(fine_ckpt["sim"], backend; comm = comm, use_ka_on_cpu = use_ka_on_cpu)
-        p_ranges_f = fine_ckpt["parent_ranges"]::NTuple{D, UnitRange{Int}}
-        cf_mask = get(fine_ckpt, "cf_mask", ntuple(_ -> true, Val(6)))::NTuple{6, Bool}
-        has_reflux = get(fine_ckpt, "has_reflux", false)::Bool
-        reflux_reg = has_reflux ?
-            build_reflux_register(p_ranges_f, lat, lat_m, C + 2, C, HasMHD, backend, FT) : nothing
-        NestedLevel{D, typeof(f_sim), FT}(
-            f_sim,
-            p_ranges_f,
-            fine_ckpt["tau_ratio"]::FT,
-            fine_ckpt["inv_tau_ratio"]::FT,
-            cf_mask,
-            reflux_reg,
-        )
+        is_inactive = get(fine_ckpt, "inactive", false)::Bool
+        child_comm = if comm !== nothing
+            n_act = global_reduce(is_inactive ? 0 : 1, +, comm)
+            if n_act < comm_size(comm)
+                sub_rk = is_inactive ? 0 : (fine_ckpt["sim"]["partition"]::CartesianPartition).rank
+                comm_split(comm, is_inactive ? -1 : 1, sub_rk)
+            else
+                comm
+            end
+        else
+            nothing
+        end
+        if is_inactive
+            NestedInactiveLevel{D}(fine_ckpt["n_sub_levels"]::Int)
+        else
+            f_sim = _unpack_sim_dict(fine_ckpt["sim"], backend; comm = child_comm, use_ka_on_cpu = use_ka_on_cpu)
+            p_ranges_f = fine_ckpt["parent_ranges"]::NTuple{D, UnitRange{Int}}
+            cf_mask = get(fine_ckpt, "cf_mask", ntuple(_ -> true, Val(6)))::NTuple{6, Bool}
+            has_reflux = get(fine_ckpt, "has_reflux", false)::Bool
+            reflux_reg = has_reflux ?
+                build_reflux_register(p_ranges_f, lat, lat_m, C + 2, C, HasMHD, backend, FT) : nothing
+            NestedLevel{D, typeof(f_sim), FT}(
+                f_sim,
+                p_ranges_f,
+                fine_ckpt["tau_ratio"]::FT,
+                fine_ckpt["inv_tau_ratio"]::FT,
+                cf_mask,
+                reflux_reg,
+            )
+        end
     else
         nothing
     end
@@ -759,10 +787,13 @@ function write_vtk_fields(
     out = _write_vtk_single_level(sim, clean_path)
     cur = sim.fine
     lvl = 1
-    while cur !== nothing
+    while cur !== nothing && !(cur isa NestedInactiveLevel)
         append!(out, _write_vtk_single_level(cur.sim, "$(clean_path)_L$(lvl)"))
         cur = cur.sim.fine
         lvl += 1
+    end
+    if sim.dist !== nothing && sim.dist.comm !== nothing && sim.fine !== nothing
+        mpi_barrier(sim.dist.comm)
     end
     return out
 end

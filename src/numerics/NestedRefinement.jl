@@ -222,6 +222,17 @@ function NestedLevel{D, SimT, FT}(
 end
 
 """
+    NestedInactiveLevel{D}
+
+Lightweight marker stored in `sim.fine` on outer MPI ranks that do not intersect a nested
+patch, keeping parent-level halo collectives in lockstep with active inner ranks while
+allocating zero fine-level memory.
+"""
+struct NestedInactiveLevel{D}
+    n_sub_levels::Int
+end
+
+"""
     resolve_nested_ranges(box::NestedBox{D}, parent_grid::UniformGrid{D, FT}; margin=2) -> NTuple{D, UnitRange{Int}}
 
 Resolve and validate a [`NestedBox`](@ref) against `parent_grid`, returning exact 1-based
@@ -372,13 +383,14 @@ end
 # Handles ALL tau > 0.5 (including tau_c = 1.0 where f*_c - f_eq == 0!) and Guo forcing!
 # ------------------------------------------------------------------------------
 @inline function _strain_rate_at_cell(u_arr, idx::NTuple{1, Int}, ::Type{FT}) where {FT}
-    i = idx[1]
+    i = clamp(idx[1], 2, size(u_arr, 1) - 1)
     @inbounds s11 = FT(0.5) * (u_arr[i + 1, 1] - u_arr[i - 1, 1])
     return SMatrix{1, 1, FT}(s11)
 end
 
 @inline function _strain_rate_at_cell(u_arr, idx::NTuple{2, Int}, ::Type{FT}) where {FT}
-    i, j = idx
+    i = clamp(idx[1], 2, size(u_arr, 1) - 1)
+    j = clamp(idx[2], 2, size(u_arr, 2) - 1)
     @inbounds begin
         dux_dx = FT(0.5) * (u_arr[i + 1, j, 1] - u_arr[i - 1, j, 1])
         duy_dy = FT(0.5) * (u_arr[i, j + 1, 2] - u_arr[i, j - 1, 2])
@@ -390,7 +402,9 @@ end
 end
 
 @inline function _strain_rate_at_cell(u_arr, idx::NTuple{3, Int}, ::Type{FT}) where {FT}
-    i, j, k = idx
+    i = clamp(idx[1], 2, size(u_arr, 1) - 1)
+    j = clamp(idx[2], 2, size(u_arr, 2) - 1)
+    k = clamp(idx[3], 2, size(u_arr, 3) - 1)
     @inbounds begin
         dux_dx = FT(0.5) * (u_arr[i + 1, j, k, 1] - u_arr[i - 1, j, k, 1])
         duy_dy = FT(0.5) * (u_arr[i, j + 1, k, 2] - u_arr[i, j - 1, k, 2])
@@ -1742,7 +1756,9 @@ Return the total number of grid levels in `sim` (`1` for a uniform grid, `L >= 2
 nested multi-level simulation).
 """
 function num_levels(sim)
-    return sim.fine === nothing ? 1 : (1 + num_levels(sim.fine.sim))
+    sim.fine === nothing && return 1
+    sim.fine isa NestedInactiveLevel && return 1 + sim.fine.n_sub_levels
+    return 1 + num_levels(sim.fine.sim)
 end
 
 """
@@ -1755,16 +1771,18 @@ function level_sim(sim, level::Int)
     level >= 0 || throw(ArgumentError("Refinement level must be >= 0, got $level"))
     level == 0 && return sim
     sim.fine === nothing && throw(ArgumentError("Requested level $level exceeds num_levels(sim) - 1"))
+    sim.fine isa NestedInactiveLevel && throw(ArgumentError("Current MPI rank does not own refinement level $level"))
     return level_sim(sim.fine.sim, level - 1)
 end
 
 """
     finest_level(sim)
 
-Return the finest-level `Simulation` in `sim` (returns `sim` itself for a uniform grid).
+Return the finest-level `Simulation` owned by this rank in `sim` (returns `sim` itself for a
+uniform grid or an inactive outer MPI rank).
 """
 function finest_level(sim)
-    return sim.fine === nothing ? sim : finest_level(sim.fine.sim)
+    return (sim.fine === nothing || sim.fine isa NestedInactiveLevel) ? sim : finest_level(sim.fine.sim)
 end
 
 end # module NestedRefinement

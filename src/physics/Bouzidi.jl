@@ -2029,6 +2029,7 @@ function _compute_obstacle_force_bundle(
         obstacle_id::Union{Nothing, Integer},
         include_maxwell::Bool,
         scale::Symbol,
+        reduce_comm,
     ) where {D, C, FT}
     _sync_force_halos!(sim)
     f_h, phi_tup, rho_h, B_h, B0_h = _extract_active_host_arrays(sim)
@@ -2091,10 +2092,11 @@ function _compute_obstacle_force_bundle(
         end
     end
 
-    if sim.dist !== nothing
-        F_tot = SVector{C, FT}(global_reduce(SVector{C, Float64}(F_tot), +, sim.dist.comm))
+    F_scaled = F_tot * _force_scale_factor(sim, scale, Val(D), FT)
+    if reduce_comm !== nothing
+        F_scaled = SVector{C, FT}(global_reduce(SVector{C, Float64}(F_scaled), +, reduce_comm))
     end
-    return F_tot * _force_scale_factor(sim, scale, Val(D), FT)
+    return F_scaled
 end
 
 """
@@ -2109,18 +2111,30 @@ function compute_obstacle_force(
         obstacle_id::Union{Nothing, Integer} = nothing,
         include_maxwell::Bool = true,
         scale::Symbol = :grid,
+        _reduce_comm = nothing,
     )
+    rcomm = _reduce_comm === nothing ? (sim.dist === nothing ? nothing : sim.dist.comm) : _reduce_comm
     obs = sim.obstacles
     if obs === nothing && hasproperty(sim, :fine) && sim.fine !== nothing
-        return compute_obstacle_force(
-            sim.fine.sim;
-            obstacle_id = obstacle_id,
-            include_maxwell = include_maxwell,
-            scale = scale,
-        )
+        if hasproperty(sim.fine, :sim)
+            return compute_obstacle_force(
+                sim.fine.sim;
+                obstacle_id = obstacle_id,
+                include_maxwell = include_maxwell,
+                scale = scale,
+                _reduce_comm = rcomm,
+            )
+        end
+        z = _zero_force_from_state(sim.state)
+        if rcomm !== nothing
+            C = length(z)
+            FT = eltype(z)
+            return SVector{C, FT}(global_reduce(SVector{C, Float64}(z), +, rcomm))
+        end
+        return z
     end
     obs === nothing && return _zero_force_from_state(sim.state)
-    return _compute_obstacle_force_bundle(sim, obs, obstacle_id, include_maxwell, scale)
+    return _compute_obstacle_force_bundle(sim, obs, obstacle_id, include_maxwell, scale, rcomm)
 end
 
 function _to_host_links(links::BoundaryLinkList{D, C, FT, Vector{Int}, Vector{FT}, Matrix{FT}}) where {D, C, FT}
@@ -2177,6 +2191,7 @@ function _compute_obstacle_torque_bundle(
         obstacle_id::Union{Nothing, Integer},
         include_maxwell::Bool,
         scale::Symbol,
+        reduce_comm,
     ) where {D, C, FT}
     D >= 2 || throw(ArgumentError("Torque is undefined for 1D geometry"))
     _sync_force_halos!(sim)
@@ -2224,10 +2239,11 @@ function _compute_obstacle_torque_bundle(
                 tau_z += rx * Fl[2] - ry * Fl[1]
             end
         end
-        if sim.dist !== nothing
-            tau_z = FT(global_reduce(Float64(tau_z), +, sim.dist.comm))
+        tau_z_scaled = tau_z * force_scale
+        if reduce_comm !== nothing
+            tau_z_scaled = FT(global_reduce(Float64(tau_z_scaled), +, reduce_comm))
         end
-        return tau_z * force_scale
+        return tau_z_scaled
     else
         tau = zero(SVector{3, FT})
         @inbounds for l in 1:links_h.n_links
@@ -2252,10 +2268,11 @@ function _compute_obstacle_torque_bundle(
                 tau += SVector{3, FT}(ry * fz - rz * fy, rz * fx - rx * fz, rx * fy - ry * fx)
             end
         end
-        if sim.dist !== nothing
-            tau = SVector{3, FT}(global_reduce(SVector{3, Float64}(tau), +, sim.dist.comm))
+        tau_scaled = tau * force_scale
+        if reduce_comm !== nothing
+            tau_scaled = SVector{3, FT}(global_reduce(SVector{3, Float64}(tau_scaled), +, reduce_comm))
         end
-        return tau * force_scale
+        return tau_scaled
     end
 end
 
@@ -2272,19 +2289,35 @@ function compute_obstacle_torque(
         obstacle_id::Union{Nothing, Integer} = nothing,
         include_maxwell::Bool = true,
         scale::Symbol = :grid,
+        _reduce_comm = nothing,
     )
+    rcomm = _reduce_comm === nothing ? (sim.dist === nothing ? nothing : sim.dist.comm) : _reduce_comm
     obs = sim.obstacles
     if obs === nothing && hasproperty(sim, :fine) && sim.fine !== nothing
-        return compute_obstacle_torque(
-            sim.fine.sim,
-            center;
-            obstacle_id = obstacle_id,
-            include_maxwell = include_maxwell,
-            scale = scale,
-        )
+        if hasproperty(sim.fine, :sim)
+            return compute_obstacle_torque(
+                sim.fine.sim,
+                center;
+                obstacle_id = obstacle_id,
+                include_maxwell = include_maxwell,
+                scale = scale,
+                _reduce_comm = rcomm,
+            )
+        end
+        z = _zero_torque_from_state(sim.state)
+        if rcomm !== nothing
+            if z isa SVector
+                FT = eltype(z)
+                return SVector{3, FT}(global_reduce(SVector{3, Float64}(z), +, rcomm))
+            else
+                FT = typeof(z)
+                return FT(global_reduce(Float64(z), +, rcomm))
+            end
+        end
+        return z
     end
     obs === nothing && return _zero_torque_from_state(sim.state)
-    return _compute_obstacle_torque_bundle(sim, obs, center, obstacle_id, include_maxwell, scale)
+    return _compute_obstacle_torque_bundle(sim, obs, center, obstacle_id, include_maxwell, scale, rcomm)
 end
 
 end # module Bouzidi

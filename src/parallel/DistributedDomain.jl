@@ -295,6 +295,14 @@ Wait until all communication handles in `reqs` complete on communicator `comm`.
 function mpi_waitall! end
 
 """
+    comm_split(comm, color::Int, key::Int)
+
+Split communicator `comm` into disjoint sub-communicators grouped by non-negative `color`
+(ordered by `key`). Ranks passing `color < 0` receive `nothing` (mirroring `MPI_UNDEFINED`).
+"""
+function comm_split end
+
+"""
     SimulatedCluster
 
 Concretely typed in-process channel fabric backing `SimulatedMPIComm` across `n_ranks`
@@ -307,6 +315,8 @@ struct SimulatedCluster
     reduce_out::Vector{Channel{Vector{UInt8}}}
     barrier_in::Vector{Channel{Nothing}}
     barrier_out::Vector{Channel{Nothing}}
+    split_in::Vector{Channel{Tuple{Int, Int, Int}}}
+    split_out::Vector{Channel{Any}}
 end
 
 function SimulatedCluster(n_ranks::Integer)
@@ -317,7 +327,9 @@ function SimulatedCluster(n_ranks::Integer)
     reduce_out = [Channel{Vector{UInt8}}(64) for _ in 1:nr]
     barrier_in = [Channel{Nothing}(64) for _ in 1:nr]
     barrier_out = [Channel{Nothing}(64) for _ in 1:nr]
-    return SimulatedCluster(nr, p2p, reduce_in, reduce_out, barrier_in, barrier_out)
+    split_in = [Channel{Tuple{Int, Int, Int}}(64) for _ in 1:nr]
+    split_out = [Channel{Any}(64) for _ in 1:nr]
+    return SimulatedCluster(nr, p2p, reduce_in, reduce_out, barrier_in, barrier_out, split_in, split_out)
 end
 
 """
@@ -466,6 +478,35 @@ function global_reduce!(buf::Array{FT}, op, comm::SimulatedMPIComm) where {FT <:
     res_raw = take!(cl.reduce_out[comm.rank + 1])
     copyto!(vec(buf), reinterpret(FT, res_raw))
     return buf
+end
+
+function comm_split(comm::SimulatedMPIComm, color::Int, key::Int)
+    if comm.size == 1
+        return color < 0 ? nothing : SimulatedMPIComm(0, 1)
+    end
+    cl = comm.cluster
+    put!(cl.split_in[comm.rank + 1], (comm.rank, color, key))
+    if comm.rank == 0
+        entries = Tuple{Int, Int, Int}[take!(cl.split_in[r]) for r in 1:(comm.size)]
+        groups = Dict{Int, Vector{Tuple{Int, Int}}}()
+        for (rk, col, ky) in entries
+            col < 0 && continue
+            push!(get!(groups, col, Tuple{Int, Int}[]), (ky, rk))
+        end
+        results = Vector{Any}(fill(nothing, comm.size))
+        for (_col, members) in groups
+            sort!(members)
+            sub_cl = SimulatedCluster(length(members))
+            for (idx, (_ky, orig_rk)) in enumerate(members)
+                results[orig_rk + 1] = SimulatedMPIComm(idx - 1, length(members), sub_cl)
+            end
+        end
+        for r in 1:(comm.size)
+            put!(cl.split_out[r], results[r])
+        end
+    end
+    res = take!(cl.split_out[comm.rank + 1])
+    return res === nothing ? nothing : (res::SimulatedMPIComm)
 end
 
 """

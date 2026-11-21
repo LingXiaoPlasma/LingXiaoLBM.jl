@@ -44,6 +44,7 @@ using ..DistributedDomain:
     CartesianPartition,
     comm_rank,
     comm_size,
+    comm_split,
     create_ghost_exchange,
     exchange_bool_halos!,
     exchange_halos!,
@@ -112,6 +113,7 @@ using ..KernelsMHDKA:
     step_mhd_ka!
 using ..Lattices: D1Q3, D1Q3_mag, D2Q5, D2Q9, D3Q7, D3Q19, VelocitySet
 using ..NestedRefinement:
+    NestedInactiveLevel,
     NestedLevel,
     NestedRefinementConfig,
     build_reflux_register,
@@ -749,54 +751,110 @@ function Simulation(
     fine_level = if has_fine
         box1 = refinement.boxes[1]
         margin_req = max(2, grid.halo)
+        is_active_fine = true
+        child_comm = comm
         if part !== nothing
             global_parent_grid = UniformGrid(
                 part.global_N; halo = grid.halo, origin = part.global_origin, dx = grid.dx, FT = FT
             )
             global_p_ranges = resolve_nested_ranges(box1, global_parent_grid; margin = margin_req)
-            local_min_ov = typemax(Int)
-            for d in 1:D
+            ov_lens = ntuple(Val(D)) do d
                 lo_g = max(first(global_p_ranges[d]), first(part.global_ranges[d]))
                 hi_g = min(last(global_p_ranges[d]), last(part.global_ranges[d]))
-                local_min_ov = min(local_min_ov, hi_g - lo_g + 1)
+                hi_g - lo_g + 1
             end
+            is_active_fine = all(>(0), ov_lens)
+            n_active = comm !== nothing ? global_reduce(is_active_fine ? 1 : 0, +, comm) : (is_active_fine ? 1 : 0)
+            n_active >= 1 || throw(
+                ArgumentError("NestedBox (global coarse cells $global_p_ranges) does not intersect any MPI rank."),
+            )
+            local_min_ov = is_active_fine ? minimum(ov_lens) : typemax(Int)
             min_ov = comm !== nothing ? global_reduce(local_min_ov, min, comm) : local_min_ov
             min_ov >= margin_req || throw(
                 ArgumentError(
-                    "NestedBox (global coarse cells $global_p_ranges) overlaps at least one MPI rank slice by $min_ov cells (< required $margin_req). " *
-                        "Co-located MPI nested refinement requires every rank slice along split axes to overlap the NestedBox by at least $margin_req coarse cells.",
+                    "NestedBox (global coarse cells $global_p_ranges) overlaps an active MPI rank slice by $min_ov cells (< required $margin_req). " *
+                        "Every MPI rank that intersects a NestedBox must overlap it by at least $margin_req coarse cells along every axis.",
                 ),
             )
-            p_ranges = ntuple(Val(D)) do d
-                lo_g = max(first(global_p_ranges[d]), first(part.global_ranges[d]))
-                hi_g = min(last(global_p_ranges[d]), last(part.global_ranges[d]))
-                (lo_g - part.index_offset[d]):(hi_g - part.index_offset[d])
+            bad_reflux_seam_local = false
+            if is_active_fine && is_vec && refinement.reflux && n_active < part.n_ranks
+                for d in 1:D
+                    lo_g = max(first(global_p_ranges[d]), first(part.global_ranges[d]))
+                    hi_g = min(last(global_p_ranges[d]), last(part.global_ranges[d]))
+                    if (lo_g == first(global_p_ranges[d]) && lo_g == first(part.global_ranges[d])) ||
+                            (hi_g == last(global_p_ranges[d]) && hi_g == last(part.global_ranges[d]))
+                        bad_reflux_seam_local = true
+                        break
+                    end
+                end
             end
-            fine_global_ranges = ntuple(Val(D)) do d
-                lo_g = max(first(global_p_ranges[d]), first(part.global_ranges[d]))
-                hi_g = min(last(global_p_ranges[d]), last(part.global_ranges[d]))
-                g0 = first(global_p_ranges[d])
-                (2 * (lo_g - g0) + 1):(2 * (hi_g - g0 + 1))
-            end
-            N_fine = ntuple(d -> 2 * length(global_p_ranges[d]), Val(D))
-            bounds_fine = ntuple(Val(D)) do d
-                ox = part.global_origin[d]
-                dx_c = grid.dx
-                (ox + FT(first(global_p_ranges[d]) - 1) * dx_c, ox + FT(last(global_p_ranges[d])) * dx_c)
-            end
-            part_fine = CartesianPartition(
-                part.rank,
-                part.procs,
-                N_fine;
-                halo = grid.halo,
-                bounds = bounds_fine,
-                periodic = ntuple(_ -> false, Val(D)),
-                local_ranges = fine_global_ranges,
-                FT = FT,
+            bad_reflux_seam = comm !== nothing ? (global_reduce(bad_reflux_seam_local ? 1 : 0, +, comm) > 0) : bad_reflux_seam_local
+            bad_reflux_seam && throw(
+                ArgumentError(
+                    "Partial-overlap MPI nested refinement with reflux=true requires coarse-fine faces of NestedBox " *
+                        "$global_p_ranges to lie at least 1 coarse cell inside active ranks (not flush on an inactive-rank MPI seam); " *
+                        "shift the NestedBox by 1 coarse cell or pass reflux=false.",
+                ),
             )
-            cf_mask = ntuple(Val(6)) do f
-                d = (f + 1) ÷ 2
-                d <= D && part_fine.neighbors[f] == -1
+
+            if n_active < part.n_ranks
+                c_lo = ntuple(
+                    d -> global_reduce(is_active_fine ? part.coords[d] : typemax(Int), min, comm), Val(D),
+                )
+                c_hi = ntuple(
+                    d -> global_reduce(is_active_fine ? part.coords[d] : -1, max, comm), Val(D),
+                )
+                sub_procs = ntuple(d -> c_hi[d] - c_lo[d] + 1, Val(D))
+                sub_rank = if is_active_fine
+                    sc = ntuple(d -> part.coords[d] - c_lo[d], Val(D))
+                    sc[1] + (D >= 2 ? sub_procs[1] * sc[2] : 0) + (D == 3 ? sub_procs[1] * sub_procs[2] * sc[3] : 0)
+                else
+                    0
+                end
+                child_comm = comm_split(comm, is_active_fine ? 1 : -1, sub_rank)
+            else
+                sub_procs = part.procs
+                sub_rank = part.rank
+            end
+
+            if is_active_fine
+                p_ranges = ntuple(Val(D)) do d
+                    lo_g = max(first(global_p_ranges[d]), first(part.global_ranges[d]))
+                    hi_g = min(last(global_p_ranges[d]), last(part.global_ranges[d]))
+                    (lo_g - part.index_offset[d]):(hi_g - part.index_offset[d])
+                end
+                fine_global_ranges = ntuple(Val(D)) do d
+                    lo_g = max(first(global_p_ranges[d]), first(part.global_ranges[d]))
+                    hi_g = min(last(global_p_ranges[d]), last(part.global_ranges[d]))
+                    g0 = first(global_p_ranges[d])
+                    (2 * (lo_g - g0) + 1):(2 * (hi_g - g0 + 1))
+                end
+                N_fine = ntuple(d -> 2 * length(global_p_ranges[d]), Val(D))
+                bounds_fine = ntuple(Val(D)) do d
+                    ox = part.global_origin[d]
+                    dx_c = grid.dx
+                    (ox + FT(first(global_p_ranges[d]) - 1) * dx_c, ox + FT(last(global_p_ranges[d])) * dx_c)
+                end
+                part_fine = CartesianPartition(
+                    sub_rank,
+                    sub_procs,
+                    N_fine;
+                    halo = grid.halo,
+                    bounds = bounds_fine,
+                    periodic = ntuple(_ -> false, Val(D)),
+                    local_ranges = fine_global_ranges,
+                    FT = FT,
+                )
+                cf_mask = ntuple(Val(6)) do f
+                    d = (f + 1) ÷ 2
+                    d <= D && part_fine.neighbors[f] == -1
+                end
+            else
+                p_ranges = ntuple(_ -> 1:0, Val(D))
+                N_fine = ntuple(_ -> 0, Val(D))
+                bounds_fine = ntuple(_ -> (zero(FT), zero(FT)), Val(D))
+                part_fine = nothing
+                cf_mask = ntuple(_ -> false, Val(6))
             end
         else
             p_ranges = resolve_nested_ranges(box1, grid; margin = margin_req)
@@ -809,95 +867,99 @@ function Simulation(
             part_fine = nothing
             cf_mask = ntuple(_ -> true, Val(6))
         end
-        coll_fine = rescale_collision_2to1(coll)
-        tau_f_fine = collision_tau(coll_fine)
-        tau_g_fine = mhd ? (FT(0.5) + FT(2) * (tau_g_val - FT(0.5))) : nothing
-        forcing_fine = rescale_forcing_2to1(forcing)
-        mu_visc_fine = mu_visc === nothing ? nothing : (FT(2) * FT(mu_visc))
-        zeta_visc_fine = FT(2) * FT(zeta_visc)
-        tau_psi_fine = tau_psi === nothing ? nothing : (FT(0.5) + FT(2) * (FT(tau_psi) - FT(0.5)))
-        tau_max_fine = max(FT(tau_max), tau_f_fine + one(FT))
-        units_fine = units === nothing ? nothing : LBMUnits{FT}(
-                units.L_ref,
-                units.u_ref,
-                units.rho_ref,
-                units.B_ref,
-                units.p_ref,
-                FT(0.5) * units.dx,
-                FT(0.5) * units.dt,
-                units.mu0_lat,
-                FT(2) * units.nu_lat,
-                FT(2) * units.eta_lat,
-                tau_f_fine,
-                tau_g_fine === nothing ? units.tau_g : tau_g_fine,
+        if !is_active_fine
+            NestedInactiveLevel{D}(length(refinement.boxes))
+        else
+            coll_fine = rescale_collision_2to1(coll)
+            tau_f_fine = collision_tau(coll_fine)
+            tau_g_fine = mhd ? (FT(0.5) + FT(2) * (tau_g_val - FT(0.5))) : nothing
+            forcing_fine = rescale_forcing_2to1(forcing)
+            mu_visc_fine = mu_visc === nothing ? nothing : (FT(2) * FT(mu_visc))
+            zeta_visc_fine = FT(2) * FT(zeta_visc)
+            tau_psi_fine = tau_psi === nothing ? nothing : (FT(0.5) + FT(2) * (FT(tau_psi) - FT(0.5)))
+            tau_max_fine = max(FT(tau_max), tau_f_fine + one(FT))
+            units_fine = units === nothing ? nothing : LBMUnits{FT}(
+                    units.L_ref,
+                    units.u_ref,
+                    units.rho_ref,
+                    units.B_ref,
+                    units.p_ref,
+                    FT(0.5) * units.dx,
+                    FT(0.5) * units.dt,
+                    units.mu0_lat,
+                    FT(2) * units.nu_lat,
+                    FT(2) * units.eta_lat,
+                    tau_f_fine,
+                    tau_g_fine === nothing ? units.tau_g : tau_g_fine,
+                )
+            bcs_fine = DomainBoundaries(D; faces = ntuple(_ -> InternalRankBoundary(), 2 * D))
+            sub_ref = length(refinement.boxes) > 1 ?
+                NestedRefinementConfig(refinement.boxes[2:end]; reflux = refinement.reflux) : nothing
+            fine_sim = Simulation(
+                backend;
+                dim = D,
+                n_comp = C,
+                N = N_fine,
+                bounds = bounds_fine,
+                lattice = lattice,
+                transverse_lattice = transverse_lattice,
+                magnetic_lattice = magnetic_lattice,
+                collision = coll_fine,
+                forcing = forcing_fine,
+                forcing_scheme = forcing_scheme,
+                les = les,
+                bcs = bcs_fine,
+                obstacles = obstacles,
+                obstacle_mode = obstacle_mode,
+                ionosphere = ionosphere,
+                refinement = sub_ref,
+                mhd = mhd,
+                field_splitting = field_splitting,
+                tau_g = tau_g_fine,
+                mu0 = mu0,
+                hall_di = FT(2) * hall_di_val,
+                compressible = compressible,
+                compressible_scheme = compressible_scheme,
+                boris_cA = boris_cA,
+                tau_v = tau_v,
+                gamma = gamma,
+                prandtl = prandtl,
+                R_gas = R_gas,
+                mu_visc = mu_visc_fine,
+                zeta_visc = zeta_visc_fine,
+                constant_transport = constant_transport,
+                cubic_defect = cubic_defect,
+                shock_sensor = shock_sensor,
+                glm = glm,
+                glm_alpha = FT(0.5) * FT(glm_alpha),
+                glm_ch = glm_ch,
+                tau_psi = tau_psi_fine,
+                rho_floor = rho_floor,
+                p_floor = p_floor,
+                chi_th = chi_th,
+                chi_sat = chi_sat,
+                c_art_bulk = c_art_bulk,
+                c_art_shear = c_art_shear,
+                c_art_kappa = c_art_kappa,
+                c_art_eta = c_art_eta,
+                c_hyper = c_hyper,
+                c_filter = c_filter,
+                tau_max = tau_max_fine,
+                units = units_fine,
+                comm = child_comm,
+                partition = part_fine,
+                use_ka_on_cpu = use_ka_on_cpu,
+                enable_timer = enable_timer,
+                FT = FT,
+                metadata = copy(metadata),
+                _dt_scale = units === nothing ? (FT(0.5) * FT(_dt_scale)) : one(FT),
+                _is_nested_child = true,
             )
-        bcs_fine = DomainBoundaries(D; faces = ntuple(_ -> InternalRankBoundary(), 2 * D))
-        sub_ref = length(refinement.boxes) > 1 ?
-            NestedRefinementConfig(refinement.boxes[2:end]; reflux = refinement.reflux) : nothing
-        fine_sim = Simulation(
-            backend;
-            dim = D,
-            n_comp = C,
-            N = N_fine,
-            bounds = bounds_fine,
-            lattice = lattice,
-            transverse_lattice = transverse_lattice,
-            magnetic_lattice = magnetic_lattice,
-            collision = coll_fine,
-            forcing = forcing_fine,
-            forcing_scheme = forcing_scheme,
-            les = les,
-            bcs = bcs_fine,
-            obstacles = obstacles,
-            obstacle_mode = obstacle_mode,
-            ionosphere = ionosphere,
-            refinement = sub_ref,
-            mhd = mhd,
-            field_splitting = field_splitting,
-            tau_g = tau_g_fine,
-            mu0 = mu0,
-            hall_di = FT(2) * hall_di_val,
-            compressible = compressible,
-            compressible_scheme = compressible_scheme,
-            boris_cA = boris_cA,
-            tau_v = tau_v,
-            gamma = gamma,
-            prandtl = prandtl,
-            R_gas = R_gas,
-            mu_visc = mu_visc_fine,
-            zeta_visc = zeta_visc_fine,
-            constant_transport = constant_transport,
-            cubic_defect = cubic_defect,
-            shock_sensor = shock_sensor,
-            glm = glm,
-            glm_alpha = FT(0.5) * FT(glm_alpha),
-            glm_ch = glm_ch,
-            tau_psi = tau_psi_fine,
-            rho_floor = rho_floor,
-            p_floor = p_floor,
-            chi_th = chi_th,
-            chi_sat = chi_sat,
-            c_art_bulk = c_art_bulk,
-            c_art_shear = c_art_shear,
-            c_art_kappa = c_art_kappa,
-            c_art_eta = c_art_eta,
-            c_hyper = c_hyper,
-            c_filter = c_filter,
-            tau_max = tau_max_fine,
-            units = units_fine,
-            comm = comm,
-            partition = part_fine,
-            use_ka_on_cpu = use_ka_on_cpu,
-            enable_timer = enable_timer,
-            FT = FT,
-            metadata = copy(metadata),
-            _dt_scale = units === nothing ? (FT(0.5) * FT(_dt_scale)) : one(FT),
-            _is_nested_child = true,
-        )
-        t_rat = is_vec ? one(FT) : (tau_f_fine / (FT(2) * tau_f_val))
-        reflux_reg = (is_vec && refinement.reflux) ?
-            build_reflux_register(p_ranges, lat, lat_m, C + 2, C, mhd, backend, FT) : nothing
-        NestedLevel{D, typeof(fine_sim), FT}(fine_sim, p_ranges, t_rat, one(FT) / t_rat, cf_mask, reflux_reg)
+            t_rat = is_vec ? one(FT) : (tau_f_fine / (FT(2) * tau_f_val))
+            reflux_reg = (is_vec && refinement.reflux) ?
+                build_reflux_register(p_ranges, lat, lat_m, C + 2, C, mhd, backend, FT) : nothing
+            NestedLevel{D, typeof(fine_sim), FT}(fine_sim, p_ranges, t_rat, one(FT) / t_rat, cf_mask, reflux_reg)
+        end
     else
         nothing
     end
@@ -1496,7 +1558,15 @@ function init_fields!(
             )
         end
     end
-    if sim.fine !== nothing
+    if sim.fine isa NestedInactiveLevel
+        if !is_comp && !HasMHD && sim.dist !== nothing
+            exchange_halos!(
+                fields.u, sim.dist.exchange, sim.dist.partition, sim.dist.comm, sim.backend;
+                use_ka = sim.use_ka_on_cpu, tag_base = 610,
+            )
+        end
+        _sync_nested_parent_halos!(sim)
+    elseif sim.fine !== nothing
         init_fields!(sim.fine.sim; rho = rho, u = u, p = p, T = T, B = B, psi = psi)
         restrict_to_coarse!(sim, sim.fine)
         _sync_nested_parent_halos!(sim)
@@ -1920,6 +1990,18 @@ space-time prolongation and conservative fine-to-coarse restriction).
 function step!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, C, FT, HasMHD, SplitB0}
     if sim.fine === nothing
         return _step_single_level!(sim)
+    elseif sim.fine isa NestedInactiveLevel
+        _sync_nested_parent_halos!(sim)
+        _step_single_level!(sim)
+        _sync_nested_parent_halos!(sim)
+        if sim.comp_params === nothing && !HasMHD && sim.dist !== nothing
+            exchange_halos!(
+                sim.state.fields.u, sim.dist.exchange, sim.dist.partition, sim.dist.comm, sim.backend;
+                use_ka = sim.use_ka_on_cpu, tag_base = 610,
+            )
+        end
+        _sync_nested_parent_halos!(sim)
+        return sim
     end
     _sync_nested_parent_halos!(sim)
     prolongate_ghost_halo!(sim.fine, sim, zero(FT))
@@ -2306,8 +2388,18 @@ TimerOutputs.print_timer(sim::Simulation; kwargs...) = TimerOutputs.print_timer(
 
 function Ionosphere.compute_cross_polar_cap_potential(sim::Simulation)
     leaf = finest_level(sim)
-    leaf.ionosphere !== nothing || throw(ArgumentError("Simulation has no IonosphereModel attached."))
-    return compute_cross_polar_cap_potential(leaf.ionosphere)
+    if sim.dist === nothing
+        leaf.ionosphere !== nothing || throw(ArgumentError("Simulation has no IonosphereModel attached."))
+        return compute_cross_polar_cap_potential(leaf.ionosphere)
+    end
+    comm = sim.dist.comm
+    has_any = global_reduce(leaf.ionosphere !== nothing ? 1 : 0, +, comm) > 0
+    has_any || throw(ArgumentError("Simulation has no IonosphereModel attached."))
+    loc = leaf.ionosphere !== nothing ? compute_cross_polar_cap_potential(leaf.ionosphere) : (north = 0.0, south = 0.0)
+    return (
+        north = global_reduce(Float64(loc.north), max, comm),
+        south = global_reduce(Float64(loc.south), max, comm),
+    )
 end
 
 end # module SimulationModule

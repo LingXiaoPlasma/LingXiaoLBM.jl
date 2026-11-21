@@ -66,7 +66,7 @@ function _compare_local_vs_serial(sim_rank::Simulation{D, C, FT, HasMHD}, sim_re
     if sim_ref.ionosphere !== nothing
         max_err = max(max_err, Float64(maximum(abs, sim_rank.ionosphere.Phi .- sim_ref.ionosphere.Phi)))
     end
-    if sim_ref.fine !== nothing
+    if sim_ref.fine !== nothing && hasproperty(sim_rank.fine, :sim)
         max_err = max(max_err, _compare_local_vs_serial(sim_rank.fine.sim, sim_ref.fine.sim, sim_rank.fine.sim.dist.partition))
     end
     return max_err
@@ -972,6 +972,38 @@ else
             mpi_barrier(comm)
             if MPI_TEST_RANK == 0
                 rm(io_dir; force = true, recursive = true)
+            end
+        end
+
+        if nr >= 4
+            @testset "Real Multi-Process Partial-Overlap Sub-Communicator Nested MPI ($(nr) Ranks)" begin
+                s_ref = Simulation(
+                    be;
+                    dim = 2, n_comp = 2, N = (32, 24), bounds = ((0.0, 1.0), (0.0, 0.75)),
+                    compressible = true, compressible_scheme = :vectorial,
+                    tau_v = 0.56, gamma = 5 / 3, shock_sensor = false,
+                    refinement = NestedRefinementConfig(NestedBox((10:23, 6:19)); reflux = true),
+                )
+                s_mpi = Simulation(
+                    be;
+                    dim = 2, n_comp = 2, N = (32, 24), bounds = ((0.0, 1.0), (0.0, 0.75)),
+                    compressible = true, compressible_scheme = :vectorial,
+                    tau_v = 0.56, gamma = 5 / 3, shock_sensor = false,
+                    refinement = NestedRefinementConfig(NestedBox((10:23, 6:19)); reflux = true),
+                    comm = comm, procs = (nr, 1),
+                )
+                for s in (s_ref, s_mpi)
+                    init_fields!(
+                        s;
+                        rho = x -> 1.0 + 0.25 * exp(-((x[1] - 0.35)^2 + (x[2] - 0.375)^2) / 0.015),
+                        u = (0.06, -0.03),
+                        p = x -> 0.08 + 0.04 * exp(-((x[1] - 0.35)^2 + (x[2] - 0.375)^2) / 0.015),
+                    )
+                    run_simulation!(s; nsteps = 4)
+                end
+                @test num_levels(s_mpi) == 2
+                loc_err = _compare_local_vs_serial(s_mpi, s_ref, s_mpi.dist.partition)
+                @test global_reduce(loc_err, max, comm) <= 1.0e-13
             end
         end
         mpi_barrier(comm)

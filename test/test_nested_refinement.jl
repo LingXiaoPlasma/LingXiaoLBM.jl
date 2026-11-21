@@ -17,13 +17,13 @@ using LBM
         @test_throws ArgumentError Simulation(
             ; dim = 2, N = (16, 16), refinement = NestedRefinementConfig(NestedBox((5:12,))),
         )
-        # Co-located MPI nested refinement requires every rank slice along split axes to overlap NestedBox by >= margin
+        # Active MPI ranks intersecting NestedBox must overlap it by >= margin (1-cell overlap throws ArgumentError)
         err_ov = try
             run_simulated_ranks(make_simulated_comms(2)) do c
                 Simulation(
                     ;
                     dim = 2, N = (16, 16),
-                    refinement = NestedRefinementConfig(NestedBox((3:8, 5:12))),
+                    refinement = NestedRefinementConfig(NestedBox((3:9, 5:12))),
                     comm = c, procs = (2, 1),
                 )
             end
@@ -428,7 +428,7 @@ using LBM
         if s_ref.ionosphere !== nothing
             err = max(err, Float64(maximum(abs, s_rank.ionosphere.Phi .- s_ref.ionosphere.Phi)))
         end
-        if s_ref.fine !== nothing
+        if s_ref.fine !== nothing && hasproperty(s_rank.fine, :sim)
             err = max(err, _nested_max_err(s_rank.fine.sim, s_ref.fine.sim))
         end
         return err
@@ -741,5 +741,189 @@ using LBM
             compressible = true, compressible_scheme = :vectorial,
             refinement = NestedRefinementConfig(NestedBox((5:12, 5:12)); reflux = true),
         )
+    end
+
+    @testset "Stage 4d: Partial-Overlap Sub-Communicator Nested MPI" begin
+        # 1) 2D isothermal TGV on 4 ranks (4, 1): Ranks 0 & 3 inactive outer, Ranks 1 & 2 active inner
+        function run_partial_2d_iso(comm, procs)
+            L = 2.0 * pi
+            s = Simulation(
+                CPU();
+                dim = 2, n_comp = 2, N = (32, 24), bounds = ((0.0, L), (0.0, 0.75 * L)),
+                collision = HRRCollision(; tau = 0.8),
+                refinement = NestedRefinementConfig(NestedBox((10:23, 6:19))),
+                comm = comm, procs = procs,
+            )
+            init_fields!(
+                s;
+                rho = x -> 1.0 - 0.0004 * (cos(2 * x[1]) + cos(2 * x[2])) * 0.75,
+                u = x -> (-0.02 * cos(x[1]) * sin(x[2]), 0.02 * sin(x[1]) * cos(x[2])),
+            )
+            run_simulation!(s; nsteps = 6)
+            return s
+        end
+        ref_p2d = run_partial_2d_iso(nothing, nothing)
+        sims_p2d = run_simulated_ranks(c -> run_partial_2d_iso(c, (4, 1)), make_simulated_comms(4))
+        @test !hasproperty(sims_p2d[1].fine, :sim) # Rank 0 is inactive outer rank
+        @test hasproperty(sims_p2d[2].fine, :sim)  # Rank 1 is active inner rank
+        @test hasproperty(sims_p2d[3].fine, :sim)  # Rank 2 is active inner rank
+        @test !hasproperty(sims_p2d[4].fine, :sim) # Rank 3 is inactive outer rank
+        for sr in sims_p2d
+            @test num_levels(sr) == 2
+            @test _nested_max_err(sr, ref_p2d) <= 1.0e-13
+        end
+
+        # 2) Seam-aligned reflux=true throws ArgumentError collectively; reflux=false succeeds with parity
+        err_seam = try
+            run_simulated_ranks(make_simulated_comms(4)) do c
+                Simulation(
+                    CPU();
+                    dim = 2, n_comp = 2, N = (32, 24),
+                    compressible = true, compressible_scheme = :vectorial, tau_v = 0.56,
+                    refinement = NestedRefinementConfig(NestedBox((9:24, 6:19)); reflux = true),
+                    comm = c, procs = (4, 1),
+                )
+            end
+            nothing
+        catch e
+            e
+        end
+        @test err_seam isa TaskFailedException && err_seam.task.exception isa ArgumentError
+
+        function run_partial_2d_vec(box, reflux::Bool, comm, procs; nsteps::Int = 6)
+            s = Simulation(
+                CPU();
+                dim = 2, n_comp = 2, N = (32, 24), bounds = ((0.0, 1.0), (0.0, 0.75)),
+                compressible = true, compressible_scheme = :vectorial,
+                tau_v = 0.56, gamma = 5 / 3, shock_sensor = false,
+                refinement = NestedRefinementConfig(box; reflux = reflux),
+                comm = comm, procs = procs,
+            )
+            init_fields!(
+                s;
+                rho = x -> 1.0 + 0.25 * exp(-((x[1] - 0.35)^2 + (x[2] - 0.375)^2) / 0.015),
+                u = (0.06, -0.03),
+                p = x -> 0.08 + 0.04 * exp(-((x[1] - 0.35)^2 + (x[2] - 0.375)^2) / 0.015),
+            )
+            m0 = compute_total_mass(s)
+            e0 = compute_total_energy(s)
+            run_simulation!(s; nsteps = nsteps)
+            return (sim = s, dm = abs(compute_total_mass(s) - m0), de = abs(compute_total_energy(s) - e0))
+        end
+
+        # Seam-aligned with reflux=false
+        ref_seam_off = run_partial_2d_vec(NestedBox((9:24, 6:19)), false, nothing, nothing)
+        sims_seam_off = run_simulated_ranks(
+            c -> run_partial_2d_vec(NestedBox((9:24, 6:19)), false, c, (4, 1)), make_simulated_comms(4),
+        )
+        for sr in sims_seam_off
+            @test _nested_max_err(sr.sim, ref_seam_off.sim) <= 1.0e-13
+        end
+
+        # Interior-seam partial-overlap with reflux=true + .pvtr VTK + sharded JLD2 restart
+        ref_pvec = run_partial_2d_vec(NestedBox((10:23, 6:19)), true, nothing, nothing)
+        mktempdir() do tmpd
+            pvtr_base = joinpath(tmpd, "partial_vec")
+            ckpt_path = joinpath(tmpd, "partial_vec.jld2")
+            ser_files = write_vtk_fields(ref_pvec.sim, joinpath(tmpd, "ser_vec"))
+            d0_ser = load_vtk_fields(ser_files[1])
+            d1_ser = load_vtk_fields(ser_files[2])
+
+            comms4 = make_simulated_comms(4)
+            res_pvec = run_simulated_ranks(comms4) do c
+                r = run_partial_2d_vec(NestedBox((10:23, 6:19)), true, c, (4, 1))
+                write_vtk_fields(r.sim, pvtr_base)
+                save_checkpoint(r.sim, ckpt_path)
+                s_rl = load_checkpoint(ckpt_path, CPU(); comm = c)
+                @test num_levels(s_rl) == 2
+                run_simulation!(r.sim; nsteps = 2)
+                run_simulation!(s_rl; nsteps = 2)
+                @test maximum(abs, r.sim.state.fields.rho .- s_rl.state.fields.rho) == 0.0
+                if hasproperty(r.sim.fine, :sim)
+                    @test maximum(abs, r.sim.fine.sim.state.fields.u .- s_rl.fine.sim.state.fields.u) == 0.0
+                end
+                return r
+            end
+            for r in res_pvec
+                @test r.dm <= 1.0e-13
+                @test r.de <= 1.0e-13
+            end
+            d0_mpi = load_vtk_fields(pvtr_base * ".pvtr")
+            d1_mpi = load_vtk_fields(pvtr_base * "_L1.pvtr")
+            @test maximum(abs, d0_mpi.rho .- d0_ser.rho) <= 1.0e-13
+            @test maximum(abs, d1_mpi.rho .- d1_ser.rho) <= 1.0e-13
+        end
+
+        # 3) 3D3C partial-overlap nested M-I on (4, 1, 1): global force/torque/CPCP match on ALL 4 ranks
+        function run_partial_3d_mi(comm, procs)
+            r_sph = 0.25
+            r_cav = 0.55
+            p_inf = 0.004
+            dip = DipoleField((0.0, 0.0, -0.35 * r_sph^3), (0.0, 0.0, 0.0); r_min = 0.08)
+            obs = SphereObstacle(
+                (0.0, 0.0, 0.0), r_sph;
+                hydro_bc = :magnetosphere_inner, rho_wall = 1.0, p_wall = 0.008, magnetic_bc = :conducting,
+            )
+            iono = IonosphereModel(
+                ; r_iono = 0.125, r_sample = 0.42, n_theta = 12, n_phi = 24,
+                sigma_P = 5.0, sigma_H = (th, ph) -> 2.0 * cos(th),
+                couple_every = 2, u_max = 0.08, dirichlet_equator = true, tol = 1.0e-11,
+            )
+            bcs = DomainBoundaries(
+                3;
+                faces = (
+                    SupersonicInflowBoundary(1.0, (0.15, 0.0, 0.0), p_inf; dim = 3, B_in = (0.0, 0.0, -0.02)),
+                    ExtrapolationOutflowBoundary(),
+                    ExtrapolationOutflowBoundary(),
+                    ExtrapolationOutflowBoundary(),
+                    ExtrapolationOutflowBoundary(),
+                    ExtrapolationOutflowBoundary(),
+                ),
+            )
+            s = Simulation(
+                CPU();
+                dim = 3, n_comp = 3, N = (32, 12, 12),
+                bounds = ((-4.0, 4.0), (-1.5, 1.5), (-1.5, 1.5)),
+                bcs = bcs, mhd = true, tau_g = 0.55, mu_visc = 0.002,
+                compressible = true, compressible_scheme = :vectorial,
+                boris_cA = 0.25, tau_v = 0.53, gamma = 5.0 / 3.0,
+                glm = true, shock_sensor = true,
+                field_splitting = dip, obstacles = obs, ionosphere = iono,
+                refinement = NestedRefinementConfig(NestedBox((12:21, 4:9, 4:9)); reflux = true),
+                comm = comm, procs = procs,
+            )
+            init_fields!(
+                s;
+                rho = 1.0,
+                u = x -> begin
+                    r = hypot(x[1], x[2], x[3])
+                    fac = clamp((r - r_sph) / (r_cav - r_sph), 0.0, 1.0)^2
+                    return (0.15 * fac, 0.0, 0.0)
+                end,
+                p = p_inf,
+                B = (0.0, 0.0, -0.02),
+            )
+            run_simulation!(s; nsteps = 4)
+            return (
+                sim = s,
+                force = compute_obstacle_force(s),
+                torque = compute_obstacle_torque(s),
+                cpcp = compute_cross_polar_cap_potential(s),
+            )
+        end
+
+        ref_p3d = run_partial_3d_mi(nothing, nothing)
+        res_p3d = run_simulated_ranks(c -> run_partial_3d_mi(c, (4, 1, 1)), make_simulated_comms(4))
+        @test !hasproperty(res_p3d[1].sim.fine, :sim)
+        @test hasproperty(res_p3d[2].sim.fine, :sim)
+        @test hasproperty(res_p3d[3].sim.fine, :sim)
+        @test !hasproperty(res_p3d[4].sim.fine, :sim)
+        for r in res_p3d
+            @test _nested_max_err(r.sim, ref_p3d.sim) <= 1.0e-12
+            @test maximum(abs, r.force .- ref_p3d.force) <= 1.0e-12 * max(1.0, maximum(abs, ref_p3d.force))
+            @test maximum(abs, r.torque .- ref_p3d.torque) <= 1.0e-12 * max(1.0, maximum(abs, ref_p3d.torque))
+            @test abs(r.cpcp.north - ref_p3d.cpcp.north) <= 1.0e-12
+            @test abs(r.cpcp.south - ref_p3d.cpcp.south) <= 1.0e-12
+        end
     end
 end

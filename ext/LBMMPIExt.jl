@@ -6,6 +6,7 @@ using LBM.DistributedDomain: CartesianPartition, GhostExchange
 import LBM.DistributedDomain:
     comm_rank,
     comm_size,
+    comm_split,
     global_reduce,
     global_reduce!,
     mpi_barrier,
@@ -16,6 +17,11 @@ import LBM.DistributedDomain:
 comm_rank(comm::MPI.Comm) = Int(MPI.Comm_rank(comm))
 comm_size(comm::MPI.Comm) = Int(MPI.Comm_size(comm))
 mpi_barrier(comm::MPI.Comm) = (MPI.Barrier(comm); nothing)
+
+function comm_split(comm::MPI.Comm, color::Int, key::Int)
+    sub = MPI.Comm_split(comm, color < 0 ? nothing : Cint(color), Cint(key))
+    return sub == MPI.COMM_NULL ? nothing : sub
+end
 
 global_reduce(value::Real, op, comm::MPI.Comm) = MPI.Allreduce(value, op, comm)
 
