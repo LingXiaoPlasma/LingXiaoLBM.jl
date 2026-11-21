@@ -387,6 +387,22 @@ function init_fields!(
             )
         end
         _sync_nested_parent_halos!(sim)
+    elseif sim.fine isa NestedPatchGroup
+        _foreach_patch(sim.fine.patches) do patch
+            if patch isa NestedLevel
+                init_fields!(patch.sim; rho = rho, u = u, p = p, T = T, B = B, psi = psi)
+                restrict_to_coarse!(sim, patch)
+            elseif !is_comp && !HasMHD && sim.dist !== nothing
+                exchange_halos!(
+                    fields.u, sim.dist.exchange, sim.dist.partition, sim.dist.comm, sim.backend;
+                    use_ka = sim.use_ka_on_cpu, tag_base = 610,
+                )
+            end
+        end
+        _sync_nested_parent_halos!(sim)
+        _foreach_patch(sim.fine.patches) do patch
+            patch isa NestedLevel && prolongate_ghost_halo!(patch, sim, zero(FT))
+        end
     elseif sim.fine !== nothing
         init_fields!(sim.fine.sim; rho = rho, u = u, p = p, T = T, B = B, psi = psi)
         restrict_to_coarse!(sim, sim.fine)

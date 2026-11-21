@@ -283,14 +283,18 @@ using .NestedRefinement:
     NestedBox,
     NestedRefinementConfig,
     NestedLevel,
+    NestedPatchGroup,
     num_levels,
+    num_patches,
     level_sim,
     finest_level,
     is_level_active
 export NestedBox,
     NestedRefinementConfig,
     NestedLevel,
+    NestedPatchGroup,
     num_levels,
+    num_patches,
     level_sim,
     finest_level,
     is_level_active

@@ -115,10 +115,13 @@ using ..Lattices: D1Q3, D1Q3_mag, D2Q5, D2Q9, D3Q7, D3Q19, VelocitySet
 using ..NestedRefinement:
     NestedInactiveLevel,
     NestedLevel,
+    NestedPatchGroup,
     NestedRefinementConfig,
+    _foreach_patch,
     build_reflux_register,
     finest_level,
     num_levels,
+    num_patches,
     prolongate_ghost_halo!,
     reflux_apply_coarse!,
     reflux_record_coarse!,
@@ -126,7 +129,8 @@ using ..NestedRefinement:
     rescale_collision_2to1,
     rescale_forcing_2to1,
     resolve_nested_ranges,
-    restrict_to_coarse!
+    restrict_to_coarse!,
+    validate_sibling_ranges
 using ..Obstacles: AbstractObstacle, UnionObstacle
 using ..TimerUtils: @optional_timeit
 using ..TurbulenceLES: AbstractTurbulenceModel, NoTurbulenceModel

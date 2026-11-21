@@ -24,7 +24,7 @@ using ..Distributions:
     StateBundle
 using ..Grids: cell_coords, interior_ranges
 using ..Ionosphere: IonosphereCoupler
-using ..NestedRefinement: NestedInactiveLevel, NestedLevel, build_reflux_register
+using ..NestedRefinement: NestedInactiveLevel, NestedLevel, NestedPatchGroup, build_reflux_register
 using ..SimulationModule: DistributedSimContext, Simulation, _is_vectorial
 using ..Workspace: StepWorkspace
 
@@ -151,23 +151,33 @@ function _pack_sim_dict(
     )
 
     iono_host = sim.ionosphere === nothing ? nothing : _iono_to_host(sim.ionosphere)
+    function _pack_one_fine(lvl)
+        if lvl isa NestedInactiveLevel
+            return Dict{String, Any}(
+                "inactive" => true,
+                "n_sub_levels" => lvl.n_sub_levels,
+            )
+        else
+            return Dict{String, Any}(
+                "inactive" => false,
+                "sim" => _pack_sim_dict(lvl.sim),
+                "parent_ranges" => lvl.parent_ranges,
+                "tau_ratio" => lvl.tau_ratio,
+                "inv_tau_ratio" => lvl.inv_tau_ratio,
+                "cf_mask" => lvl.cf_mask,
+                "has_reflux" => lvl.reflux !== nothing,
+            )
+        end
+    end
     fine_ckpt = if sim.fine === nothing
         nothing
-    elseif sim.fine isa NestedInactiveLevel
+    elseif sim.fine isa NestedPatchGroup
         Dict{String, Any}(
-            "inactive" => true,
-            "n_sub_levels" => sim.fine.n_sub_levels,
+            "patch_group" => true,
+            "patches" => [_pack_one_fine(p) for p in sim.fine.patches],
         )
     else
-        Dict{String, Any}(
-            "inactive" => false,
-            "sim" => _pack_sim_dict(sim.fine.sim),
-            "parent_ranges" => sim.fine.parent_ranges,
-            "tau_ratio" => sim.fine.tau_ratio,
-            "inv_tau_ratio" => sim.fine.inv_tau_ratio,
-            "cf_mask" => sim.fine.cf_mask,
-            "has_reflux" => sim.fine.reflux !== nothing,
-        )
+        _pack_one_fine(sim.fine)
     end
 
     return Dict{String, Any}(
@@ -461,13 +471,12 @@ function _unpack_sim_dict(
     end
     iono_host = get(data, "iono_host", nothing)
     iono = iono_host === nothing ? nothing : _iono_to_backend(iono_host, obs, backend)
-    fine_ckpt = get(data, "fine_ckpt", nothing)
-    fine_lvl = if fine_ckpt !== nothing
-        is_inactive = get(fine_ckpt, "inactive", false)::Bool
+    function _unpack_one_fine(fc)
+        is_inactive = get(fc, "inactive", false)::Bool
         child_comm = if comm !== nothing
             n_act = global_reduce(is_inactive ? 0 : 1, +, comm)
             if n_act < comm_size(comm)
-                sub_rk = is_inactive ? 0 : (fine_ckpt["sim"]["partition"]::CartesianPartition).rank
+                sub_rk = is_inactive ? 0 : (fc["sim"]["partition"]::CartesianPartition).rank
                 comm_split(comm, is_inactive ? -1 : 1, sub_rk)
             else
                 comm
@@ -476,25 +485,31 @@ function _unpack_sim_dict(
             nothing
         end
         if is_inactive
-            NestedInactiveLevel{D}(fine_ckpt["n_sub_levels"]::Int)
-        else
-            f_sim = _unpack_sim_dict(fine_ckpt["sim"], backend; comm = child_comm, use_ka_on_cpu = use_ka_on_cpu)
-            p_ranges_f = fine_ckpt["parent_ranges"]::NTuple{D, UnitRange{Int}}
-            cf_mask = get(fine_ckpt, "cf_mask", ntuple(_ -> true, Val(6)))::NTuple{6, Bool}
-            has_reflux = get(fine_ckpt, "has_reflux", false)::Bool
-            reflux_reg = has_reflux ?
-                build_reflux_register(p_ranges_f, lat, lat_m, C + 2, C, HasMHD, backend, FT) : nothing
-            NestedLevel{D, typeof(f_sim), FT}(
-                f_sim,
-                p_ranges_f,
-                fine_ckpt["tau_ratio"]::FT,
-                fine_ckpt["inv_tau_ratio"]::FT,
-                cf_mask,
-                reflux_reg,
-            )
+            return NestedInactiveLevel{D}(fc["n_sub_levels"]::Int)
         end
-    else
+        f_sim = _unpack_sim_dict(fc["sim"], backend; comm = child_comm, use_ka_on_cpu = use_ka_on_cpu)
+        p_ranges_f = fc["parent_ranges"]::NTuple{D, UnitRange{Int}}
+        cf_mask = get(fc, "cf_mask", ntuple(_ -> true, Val(6)))::NTuple{6, Bool}
+        has_reflux = get(fc, "has_reflux", false)::Bool
+        reflux_reg = has_reflux ?
+            build_reflux_register(p_ranges_f, lat, lat_m, C + 2, C, HasMHD, backend, FT) : nothing
+        return NestedLevel{D, typeof(f_sim), FT}(
+            f_sim,
+            p_ranges_f,
+            fc["tau_ratio"]::FT,
+            fc["inv_tau_ratio"]::FT,
+            cf_mask,
+            reflux_reg,
+        )
+    end
+    fine_ckpt = get(data, "fine_ckpt", nothing)
+    fine_lvl = if fine_ckpt === nothing
         nothing
+    elseif get(fine_ckpt, "patch_group", false)::Bool
+        p_tup = Tuple(_unpack_one_fine(fc) for fc in fine_ckpt["patches"])
+        NestedPatchGroup{D, typeof(p_tup)}(p_tup)
+    else
+        _unpack_one_fine(fine_ckpt)
     end
 
     return Simulation{
@@ -802,6 +817,13 @@ function write_vtk_fields(
     cur = sim.fine
     lvl = 1
     while cur !== nothing && !(cur isa NestedInactiveLevel)
+        if cur isa NestedPatchGroup
+            for (p_idx, patch) in enumerate(cur.patches)
+                patch isa NestedInactiveLevel && continue
+                append!(out, _write_vtk_single_level(patch.sim, "$(clean_path)_L$(lvl)_P$(p_idx)"))
+            end
+            break
+        end
         append!(out, _write_vtk_single_level(cur.sim, "$(clean_path)_L$(lvl)"))
         cur = cur.sim.fine
         lvl += 1

@@ -988,4 +988,160 @@ using LBM
         end
         @test (@allocated step!(s_alloc)) == 0
     end
+
+    @testset "Multi-Patch (Sibling) NestedBox Refinement (CPU/KA, Reflux, 3-Level, MPI & I/O)" begin
+        # 1) Validation guards
+        # Overlapping / too-close sibling patches (< 2 coarse cells gap)
+        @test_throws ArgumentError Simulation(
+            CPU();
+            dim = 2, n_comp = 2, N = (24, 16),
+            refinement = NestedRefinementConfig((NestedBox((4:10, 4:12)), NestedBox((11:18, 4:12)))),
+        )
+        @test_throws ArgumentError Simulation(
+            CPU();
+            dim = 2, n_comp = 2, N = (24, 16),
+            refinement = NestedRefinementConfig((NestedBox((4:10, 4:12)), NestedBox((12:18, 4:12)))),
+        )
+        # Child levels beneath a multi-patch sibling tuple are rejected
+        @test_throws ArgumentError NestedRefinementConfig(
+            (NestedBox((4:10, 4:12)), NestedBox((14:20, 4:12))),
+            NestedBox((5:9, 5:11)),
+        )
+
+        # 2) 2D2C :vectorial MHD with 2 disjoint sibling patches: exact reflux conservation, CPU/KA parity, 0 B alloc
+        ref_sib = NestedRefinementConfig(
+            (NestedBox((4:10, 5:12)), NestedBox((15:21, 5:12))); reflux = true,
+        )
+        rho_fn = x -> 1.0 + 0.12 * sin(2 * pi * x[1]) * cos(2 * pi * x[2])
+        u_fn = x -> (0.04 * sin(2 * pi * x[2]), -0.03 * cos(2 * pi * x[1]))
+        B_fn = x -> (0.02 * sin(2 * pi * x[2]), 0.02 * cos(2 * pi * x[1]))
+
+        s_cpu = Simulation(
+            CPU();
+            dim = 2, n_comp = 2, N = (24, 16), bounds = ((0.0, 1.5), (0.0, 1.0)),
+            mhd = true, tau_g = 0.7, compressible = true, compressible_scheme = :vectorial,
+            tau_v = 0.65, gamma = 5 / 3, refinement = ref_sib,
+        )
+        s_ka = Simulation(
+            CPU();
+            dim = 2, n_comp = 2, N = (24, 16), bounds = ((0.0, 1.5), (0.0, 1.0)),
+            mhd = true, tau_g = 0.7, compressible = true, compressible_scheme = :vectorial,
+            tau_v = 0.65, gamma = 5 / 3, use_ka_on_cpu = true, refinement = ref_sib,
+        )
+        @test num_levels(s_cpu) == 2
+        @test num_patches(s_cpu, 0) == 1
+        @test num_patches(s_cpu, 1) == 2
+        @test is_level_active(s_cpu, 1; patch = 1)
+        @test is_level_active(s_cpu, 1; patch = 2)
+
+        init_fields!(s_cpu; rho = rho_fn, u = u_fn, p = 0.25, B = B_fn)
+        init_fields!(s_ka; rho = rho_fn, u = u_fn, p = 0.25, B = B_fn)
+
+        ir = interior_ranges(s_cpu.grid)
+        m0 = sum(s_cpu.state.fields.rho[ir...])
+        px0 = sum(s_cpu.state.fields.rho[ir...] .* s_cpu.state.fields.u[ir..., 1])
+        py0 = sum(s_cpu.state.fields.rho[ir...] .* s_cpu.state.fields.u[ir..., 2])
+        e0 = sum(s_cpu.state.fields.E_tot[ir...])
+        bx0 = sum(s_cpu.state.fields.B[ir..., 1])
+        by0 = sum(s_cpu.state.fields.B[ir..., 2])
+
+        run_simulation!(s_cpu; nsteps = 8)
+        run_simulation!(s_ka; nsteps = 8)
+
+        m1 = sum(s_cpu.state.fields.rho[ir...])
+        px1 = sum(s_cpu.state.fields.rho[ir...] .* s_cpu.state.fields.u[ir..., 1])
+        py1 = sum(s_cpu.state.fields.rho[ir...] .* s_cpu.state.fields.u[ir..., 2])
+        e1 = sum(s_cpu.state.fields.E_tot[ir...])
+        bx1 = sum(s_cpu.state.fields.B[ir..., 1])
+        by1 = sum(s_cpu.state.fields.B[ir..., 2])
+        @test abs(m1 - m0) / m0 <= 1.0e-13
+        @test abs(px1 - px0) <= 1.0e-13
+        @test abs(py1 - py0) <= 1.0e-13
+        @test abs(e1 - e0) / e0 <= 1.0e-13
+        @test abs(bx1 - bx0) <= 1.0e-13
+        @test abs(by1 - by0) <= 1.0e-13
+
+        @test maximum(abs, s_cpu.state.fields.rho[ir...] .- s_ka.state.fields.rho[ir...]) <= 1.0e-13
+        @test maximum(abs, s_cpu.state.fields.B[ir..., :] .- s_ka.state.fields.B[ir..., :]) <= 1.0e-13
+        for p_idx in 1:2
+            fc = level_sim(s_cpu, 1; patch = p_idx)
+            fk = level_sim(s_ka, 1; patch = p_idx)
+            irf = interior_ranges(fc.grid)
+            @test fc.step == 16
+            @test maximum(abs, fc.state.fields.rho[irf...] .- fk.state.fields.rho[irf...]) <= 1.0e-13
+            @test maximum(abs, fc.state.fields.B[irf..., :] .- fk.state.fields.B[irf..., :]) <= 1.0e-13
+        end
+
+        step!(s_cpu)
+        @test (@allocated step!(s_cpu)) == 0
+
+        # 3) 3-level telescopic parent -> 2 sibling finest patches
+        ref_3s = NestedRefinementConfig(
+            NestedBox((4:21, 4:13)),
+            (NestedBox((4:12, 5:14)), NestedBox((20:28, 5:14)));
+            reflux = true,
+        )
+        s3 = Simulation(
+            CPU();
+            dim = 2, n_comp = 2, N = (24, 16), bounds = ((0.0, 1.5), (0.0, 1.0)),
+            compressible = true, compressible_scheme = :vectorial, tau_v = 0.65, gamma = 5 / 3,
+            refinement = ref_3s,
+        )
+        @test num_levels(s3) == 3
+        @test num_patches(s3, 1) == 1
+        @test num_patches(s3, 2) == 2
+        init_fields!(s3; rho = rho_fn, u = u_fn, p = 0.25)
+        run_simulation!(s3; nsteps = 3)
+        @test level_sim(s3, 1).step == 6
+        @test level_sim(s3, 2; patch = 1).step == 12
+        @test level_sim(s3, 2; patch = 2).step == 12
+        @test abs(level_sim(s3, 2; patch = 1).t - s3.t) <= 1.0e-14
+        @test abs(level_sim(s3, 2; patch = 2).t - s3.t) <= 1.0e-14
+
+        # 4) Partial-overlap MPI (2, 1): Rank 0 owns Patch 1 only, Rank 1 owns Patch 2 only + JLD2 + VTK
+        s_ser = Simulation(
+            CPU();
+            dim = 2, n_comp = 2, N = (24, 16), bounds = ((0.0, 1.5), (0.0, 1.0)),
+            mhd = true, tau_g = 0.7, compressible = true, compressible_scheme = :vectorial,
+            tau_v = 0.65, gamma = 5 / 3, refinement = ref_sib,
+        )
+        init_fields!(s_ser; rho = rho_fn, u = u_fn, p = 0.25, B = B_fn)
+        run_simulation!(s_ser; nsteps = 6)
+
+        comms2 = make_simulated_comms(2)
+        mktempdir() do tmpdir
+            ckpt = joinpath(tmpdir, "multipatch_mpi.jld2")
+            vtk_base = joinpath(tmpdir, "multipatch_vtk")
+            res = run_simulated_ranks(comms2) do c
+                sm = Simulation(
+                    CPU();
+                    dim = 2, n_comp = 2, N = (24, 16), bounds = ((0.0, 1.5), (0.0, 1.0)),
+                    mhd = true, tau_g = 0.7, compressible = true, compressible_scheme = :vectorial,
+                    tau_v = 0.65, gamma = 5 / 3, comm = c, procs = (2, 1), refinement = ref_sib,
+                )
+                act1 = is_level_active(sm, 1; patch = 1)
+                act2 = is_level_active(sm, 1; patch = 2)
+                init_fields!(sm; rho = rho_fn, u = u_fn, p = 0.25, B = B_fn)
+                run_simulation!(sm; nsteps = 3)
+                save_checkpoint(sm, ckpt)
+                sm_rl = load_checkpoint(ckpt, CPU(); comm = c)
+                run_simulation!(sm; nsteps = 3)
+                run_simulation!(sm_rl; nsteps = 3)
+                vtk_files = write_vtk_fields(sm, vtk_base)
+                ir_loc = interior_ranges(sm.grid)
+                gr = sm.dist.partition.global_ranges
+                ir_ser = interior_ranges(s_ser.grid)
+                d_ser = maximum(abs, sm.state.fields.rho[ir_loc...] .- s_ser.state.fields.rho[ir_ser[1][gr[1]], ir_ser[2][gr[2]]])
+                d_rl = maximum(abs, sm.state.fields.rho[ir_loc...] .- sm_rl.state.fields.rho[ir_loc...])
+                (c.rank, act1, act2, d_ser, d_rl, length(vtk_files))
+            end
+            for (rk, act1, act2, d_ser, d_rl, n_vtk) in res
+                @test act1 == (rk == 0)
+                @test act2 == (rk == 1)
+                @test d_ser <= 1.0e-13
+                @test d_rl == 0.0
+                @test n_vtk >= 2
+            end
+        end
+    end
 end

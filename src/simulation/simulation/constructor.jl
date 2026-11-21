@@ -615,127 +615,132 @@ function Simulation(
     timer = enable_timer ? TimerOutput() : nothing
 
     fine_level = if has_fine
-        box1 = refinement.boxes[1]
         margin_req = max(2, grid.halo)
-        is_active_fine = true
-        child_comm = comm
-        if part !== nothing
-            global_parent_grid = UniformGrid(
-                part.global_N; halo = grid.halo, origin = part.global_origin, dx = grid.dx, FT = FT
-            )
-            global_p_ranges = resolve_nested_ranges(box1, global_parent_grid; margin = margin_req)
-            ov_lens = ntuple(Val(D)) do d
-                lo_g = max(first(global_p_ranges[d]), first(part.global_ranges[d]))
-                hi_g = min(last(global_p_ranges[d]), last(part.global_ranges[d]))
-                hi_g - lo_g + 1
-            end
-            is_active_fine = all(>(0), ov_lens)
-            n_active = comm !== nothing ? global_reduce(is_active_fine ? 1 : 0, +, comm) : (is_active_fine ? 1 : 0)
-            n_active >= 1 || throw(
-                ArgumentError("NestedBox (global coarse cells $global_p_ranges) does not intersect any MPI rank."),
-            )
-            local_min_ov = is_active_fine ? minimum(ov_lens) : typemax(Int)
-            min_ov = comm !== nothing ? global_reduce(local_min_ov, min, comm) : local_min_ov
-            min_ov >= margin_req || throw(
-                ArgumentError(
-                    "NestedBox (global coarse cells $global_p_ranges) overlaps an active MPI rank slice by $min_ov cells (< required $margin_req). " *
-                        "Every MPI rank that intersects a NestedBox must overlap it by at least $margin_req coarse cells along every axis.",
-                ),
-            )
-            bad_reflux_seam_local = false
-            if is_active_fine && is_vec && refinement.reflux && n_active < part.n_ranks
-                for d in 1:D
+        level_boxes = refinement.levels[1]
+        n_sub_rem = length(refinement.levels)
+        sub_ref_single = n_sub_rem > 1 ?
+            NestedRefinementConfig{D}(refinement.levels[2:end], refinement.reflux) : nothing
+
+        function _build_one_patch(box1, sub_ref_p, obs_p, iono_p)
+            is_active_fine = true
+            child_comm = comm
+            if part !== nothing
+                global_parent_grid = UniformGrid(
+                    part.global_N; halo = grid.halo, origin = part.global_origin, dx = grid.dx, FT = FT
+                )
+                global_p_ranges = resolve_nested_ranges(box1, global_parent_grid; margin = margin_req)
+                ov_lens = ntuple(Val(D)) do d
                     lo_g = max(first(global_p_ranges[d]), first(part.global_ranges[d]))
                     hi_g = min(last(global_p_ranges[d]), last(part.global_ranges[d]))
-                    if (lo_g == first(global_p_ranges[d]) && lo_g == first(part.global_ranges[d])) ||
-                            (hi_g == last(global_p_ranges[d]) && hi_g == last(part.global_ranges[d]))
-                        bad_reflux_seam_local = true
-                        break
+                    hi_g - lo_g + 1
+                end
+                is_active_fine = all(>(0), ov_lens)
+                n_active = comm !== nothing ? global_reduce(is_active_fine ? 1 : 0, +, comm) : (is_active_fine ? 1 : 0)
+                n_active >= 1 || throw(
+                    ArgumentError("NestedBox (global coarse cells $global_p_ranges) does not intersect any MPI rank."),
+                )
+                local_min_ov = is_active_fine ? minimum(ov_lens) : typemax(Int)
+                min_ov = comm !== nothing ? global_reduce(local_min_ov, min, comm) : local_min_ov
+                min_ov >= margin_req || throw(
+                    ArgumentError(
+                        "NestedBox (global coarse cells $global_p_ranges) overlaps an active MPI rank slice by $min_ov cells (< required $margin_req). " *
+                            "Every MPI rank that intersects a NestedBox must overlap it by at least $margin_req coarse cells along every axis.",
+                    ),
+                )
+                bad_reflux_seam_local = false
+                if is_active_fine && is_vec && refinement.reflux && n_active < part.n_ranks
+                    for d in 1:D
+                        lo_g = max(first(global_p_ranges[d]), first(part.global_ranges[d]))
+                        hi_g = min(last(global_p_ranges[d]), last(part.global_ranges[d]))
+                        if (lo_g == first(global_p_ranges[d]) && lo_g == first(part.global_ranges[d])) ||
+                                (hi_g == last(global_p_ranges[d]) && hi_g == last(part.global_ranges[d]))
+                            bad_reflux_seam_local = true
+                            break
+                        end
                     end
                 end
-            end
-            bad_reflux_seam = comm !== nothing ? (global_reduce(bad_reflux_seam_local ? 1 : 0, +, comm) > 0) : bad_reflux_seam_local
-            bad_reflux_seam && throw(
-                ArgumentError(
-                    "Partial-overlap MPI nested refinement with reflux=true requires coarse-fine faces of NestedBox " *
-                        "$global_p_ranges to lie at least 1 coarse cell inside active ranks (not flush on an inactive-rank MPI seam); " *
-                        "shift the NestedBox by 1 coarse cell or pass reflux=false.",
-                ),
-            )
+                bad_reflux_seam = comm !== nothing ? (global_reduce(bad_reflux_seam_local ? 1 : 0, +, comm) > 0) : bad_reflux_seam_local
+                bad_reflux_seam && throw(
+                    ArgumentError(
+                        "Partial-overlap MPI nested refinement with reflux=true requires coarse-fine faces of NestedBox " *
+                            "$global_p_ranges to lie at least 1 coarse cell inside active ranks (not flush on an inactive-rank MPI seam); " *
+                            "shift the NestedBox by 1 coarse cell or pass reflux=false.",
+                    ),
+                )
 
-            if n_active < part.n_ranks
-                c_lo = ntuple(
-                    d -> global_reduce(is_active_fine ? part.coords[d] : typemax(Int), min, comm), Val(D),
-                )
-                c_hi = ntuple(
-                    d -> global_reduce(is_active_fine ? part.coords[d] : -1, max, comm), Val(D),
-                )
-                sub_procs = ntuple(d -> c_hi[d] - c_lo[d] + 1, Val(D))
-                sub_rank = if is_active_fine
-                    sc = ntuple(d -> part.coords[d] - c_lo[d], Val(D))
-                    sc[1] + (D >= 2 ? sub_procs[1] * sc[2] : 0) + (D == 3 ? sub_procs[1] * sub_procs[2] * sc[3] : 0)
+                if n_active < part.n_ranks
+                    c_lo = ntuple(
+                        d -> global_reduce(is_active_fine ? part.coords[d] : typemax(Int), min, comm), Val(D),
+                    )
+                    c_hi = ntuple(
+                        d -> global_reduce(is_active_fine ? part.coords[d] : -1, max, comm), Val(D),
+                    )
+                    sub_procs = ntuple(d -> c_hi[d] - c_lo[d] + 1, Val(D))
+                    sub_rank = if is_active_fine
+                        sc = ntuple(d -> part.coords[d] - c_lo[d], Val(D))
+                        sc[1] + (D >= 2 ? sub_procs[1] * sc[2] : 0) + (D == 3 ? sub_procs[1] * sub_procs[2] * sc[3] : 0)
+                    else
+                        0
+                    end
+                    child_comm = comm_split(comm, is_active_fine ? 1 : -1, sub_rank)
                 else
-                    0
+                    sub_procs = part.procs
+                    sub_rank = part.rank
                 end
-                child_comm = comm_split(comm, is_active_fine ? 1 : -1, sub_rank)
-            else
-                sub_procs = part.procs
-                sub_rank = part.rank
-            end
 
-            if is_active_fine
-                p_ranges = ntuple(Val(D)) do d
-                    lo_g = max(first(global_p_ranges[d]), first(part.global_ranges[d]))
-                    hi_g = min(last(global_p_ranges[d]), last(part.global_ranges[d]))
-                    (lo_g - part.index_offset[d]):(hi_g - part.index_offset[d])
-                end
-                fine_global_ranges = ntuple(Val(D)) do d
-                    lo_g = max(first(global_p_ranges[d]), first(part.global_ranges[d]))
-                    hi_g = min(last(global_p_ranges[d]), last(part.global_ranges[d]))
-                    g0 = first(global_p_ranges[d])
-                    (2 * (lo_g - g0) + 1):(2 * (hi_g - g0 + 1))
-                end
-                N_fine = ntuple(d -> 2 * length(global_p_ranges[d]), Val(D))
-                bounds_fine = ntuple(Val(D)) do d
-                    ox = part.global_origin[d]
-                    dx_c = grid.dx
-                    (ox + FT(first(global_p_ranges[d]) - 1) * dx_c, ox + FT(last(global_p_ranges[d])) * dx_c)
-                end
-                part_fine = CartesianPartition(
-                    sub_rank,
-                    sub_procs,
-                    N_fine;
-                    halo = grid.halo,
-                    bounds = bounds_fine,
-                    periodic = ntuple(_ -> false, Val(D)),
-                    local_ranges = fine_global_ranges,
-                    FT = FT,
-                )
-                cf_mask = ntuple(Val(6)) do f
-                    d = (f + 1) ÷ 2
-                    d <= D && part_fine.neighbors[f] == -1
+                if is_active_fine
+                    p_ranges = ntuple(Val(D)) do d
+                        lo_g = max(first(global_p_ranges[d]), first(part.global_ranges[d]))
+                        hi_g = min(last(global_p_ranges[d]), last(part.global_ranges[d]))
+                        (lo_g - part.index_offset[d]):(hi_g - part.index_offset[d])
+                    end
+                    fine_global_ranges = ntuple(Val(D)) do d
+                        lo_g = max(first(global_p_ranges[d]), first(part.global_ranges[d]))
+                        hi_g = min(last(global_p_ranges[d]), last(part.global_ranges[d]))
+                        g0 = first(global_p_ranges[d])
+                        (2 * (lo_g - g0) + 1):(2 * (hi_g - g0 + 1))
+                    end
+                    N_fine = ntuple(d -> 2 * length(global_p_ranges[d]), Val(D))
+                    bounds_fine = ntuple(Val(D)) do d
+                        ox = part.global_origin[d]
+                        dx_c = grid.dx
+                        (ox + FT(first(global_p_ranges[d]) - 1) * dx_c, ox + FT(last(global_p_ranges[d])) * dx_c)
+                    end
+                    part_fine = CartesianPartition(
+                        sub_rank,
+                        sub_procs,
+                        N_fine;
+                        halo = grid.halo,
+                        bounds = bounds_fine,
+                        periodic = ntuple(_ -> false, Val(D)),
+                        local_ranges = fine_global_ranges,
+                        FT = FT,
+                    )
+                    cf_mask = ntuple(Val(6)) do f
+                        d = (f + 1) ÷ 2
+                        d <= D && part_fine.neighbors[f] == -1
+                    end
+                else
+                    p_ranges = ntuple(_ -> 1:0, Val(D))
+                    N_fine = ntuple(_ -> 0, Val(D))
+                    bounds_fine = ntuple(_ -> (zero(FT), zero(FT)), Val(D))
+                    part_fine = nothing
+                    cf_mask = ntuple(_ -> false, Val(6))
                 end
             else
-                p_ranges = ntuple(_ -> 1:0, Val(D))
-                N_fine = ntuple(_ -> 0, Val(D))
-                bounds_fine = ntuple(_ -> (zero(FT), zero(FT)), Val(D))
+                p_ranges = resolve_nested_ranges(box1, grid; margin = margin_req)
+                N_fine = ntuple(d -> 2 * length(p_ranges[d]), Val(D))
+                bounds_fine = ntuple(Val(D)) do d
+                    ox = grid.origin[d]
+                    dx_c = grid.dx
+                    (ox + FT(first(p_ranges[d]) - 1) * dx_c, ox + FT(last(p_ranges[d])) * dx_c)
+                end
                 part_fine = nothing
-                cf_mask = ntuple(_ -> false, Val(6))
+                cf_mask = ntuple(_ -> true, Val(6))
             end
-        else
-            p_ranges = resolve_nested_ranges(box1, grid; margin = margin_req)
-            N_fine = ntuple(d -> 2 * length(p_ranges[d]), Val(D))
-            bounds_fine = ntuple(Val(D)) do d
-                ox = grid.origin[d]
-                dx_c = grid.dx
-                (ox + FT(first(p_ranges[d]) - 1) * dx_c, ox + FT(last(p_ranges[d])) * dx_c)
+            if !is_active_fine
+                return NestedInactiveLevel{D}(n_sub_rem)
             end
-            part_fine = nothing
-            cf_mask = ntuple(_ -> true, Val(6))
-        end
-        if !is_active_fine
-            NestedInactiveLevel{D}(length(refinement.boxes))
-        else
             coll_fine = rescale_collision_2to1(coll)
             tau_f_fine = collision_tau(coll_fine)
             tau_g_fine = mhd ? (FT(0.5) + FT(2) * (tau_g_val - FT(0.5))) : nothing
@@ -759,8 +764,6 @@ function Simulation(
                     tau_g_fine === nothing ? units.tau_g : tau_g_fine,
                 )
             bcs_fine = DomainBoundaries(D; faces = ntuple(_ -> InternalRankBoundary(), 2 * D))
-            sub_ref = length(refinement.boxes) > 1 ?
-                NestedRefinementConfig(refinement.boxes[2:end]; reflux = refinement.reflux) : nothing
             fine_sim = Simulation(
                 backend;
                 dim = D,
@@ -775,10 +778,10 @@ function Simulation(
                 forcing_scheme = forcing_scheme,
                 les = les,
                 bcs = bcs_fine,
-                obstacles = obstacles,
+                obstacles = obs_p,
                 obstacle_mode = obstacle_mode,
-                ionosphere = ionosphere,
-                refinement = sub_ref,
+                ionosphere = iono_p,
+                refinement = sub_ref_p,
                 mhd = mhd,
                 field_splitting = field_splitting,
                 tau_g = tau_g_fine,
@@ -824,7 +827,27 @@ function Simulation(
             t_rat = is_vec ? one(FT) : (tau_f_fine / (FT(2) * tau_f_val))
             reflux_reg = (is_vec && refinement.reflux) ?
                 build_reflux_register(p_ranges, lat, lat_m, C + 2, C, mhd, backend, FT) : nothing
-            NestedLevel{D, typeof(fine_sim), FT}(fine_sim, p_ranges, t_rat, one(FT) / t_rat, cf_mask, reflux_reg)
+            return NestedLevel{D, typeof(fine_sim), FT}(fine_sim, p_ranges, t_rat, one(FT) / t_rat, cf_mask, reflux_reg)
+        end
+
+        if length(level_boxes) == 1
+            _build_one_patch(level_boxes[1], sub_ref_single, obstacles, ionosphere)
+        else
+            ref_grid_g = part === nothing ? grid : UniformGrid(
+                    part.global_N; halo = grid.halo, origin = part.global_origin, dx = grid.dx, FT = FT
+                )
+            all_g_ranges = [resolve_nested_ranges(bx, ref_grid_g; margin = margin_req) for bx in level_boxes]
+            validate_sibling_ranges(all_g_ranges; min_gap = 2)
+            if _has_obstacles(obstacles) || ionosphere !== nothing
+                throw(
+                    ArgumentError(
+                        "Obstacles and IonosphereModel are not yet supported on multi-patch sibling levels; " *
+                            "use a single finest NestedBox around the obstacle.",
+                    ),
+                )
+            end
+            patches_tup = Tuple(_build_one_patch(bx, nothing, nothing, nothing) for bx in level_boxes)
+            NestedPatchGroup{D, typeof(patches_tup)}(patches_tup)
         end
     else
         nothing

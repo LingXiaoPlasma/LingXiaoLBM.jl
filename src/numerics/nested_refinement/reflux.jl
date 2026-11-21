@@ -448,44 +448,90 @@ nested multi-level simulation).
 function num_levels(sim)
     sim.fine === nothing && return 1
     sim.fine isa NestedInactiveLevel && return 1 + sim.fine.n_sub_levels
+    sim.fine isa NestedPatchGroup && return 2
     return 1 + num_levels(sim.fine.sim)
 end
 
 """
-    level_sim(sim, level::Int)
+    num_patches(sim, level::Int = 1) -> Int
+
+Return the number of sibling patches at 0-based refinement level `level` (`1` for level 0
+or single-patch telescopic levels, `M >= 2` for a multi-patch sibling level).
+"""
+function num_patches(sim, level::Int = 1)
+    level >= 0 || throw(ArgumentError("Refinement level must be >= 0, got $level"))
+    level < num_levels(sim) || throw(ArgumentError("Requested level $level exceeds num_levels(sim) - 1"))
+    level == 0 && return 1
+    if sim.fine isa NestedPatchGroup
+        level == 1 && return length(sim.fine.patches)
+        throw(ArgumentError("Requested level $level exceeds num_levels(sim) - 1"))
+    end
+    sim.fine isa NestedInactiveLevel && return 1
+    return num_patches(sim.fine.sim, level - 1)
+end
+
+"""
+    level_sim(sim, level::Int; patch::Int = 1)
 
 Return the `Simulation` at 0-based refinement level `level` (`0` is the root coarse level,
-`num_levels(sim) - 1` is the finest level).
+`num_levels(sim) - 1` is the finest level). For multi-patch sibling levels, select patch
+`1 <= patch <= num_patches(sim, level)`.
 """
-function level_sim(sim, level::Int)
+function level_sim(sim, level::Int; patch::Int = 1)
     level >= 0 || throw(ArgumentError("Refinement level must be >= 0, got $level"))
     level == 0 && return sim
     sim.fine === nothing && throw(ArgumentError("Requested level $level exceeds num_levels(sim) - 1"))
     sim.fine isa NestedInactiveLevel && throw(ArgumentError("Current MPI rank does not own refinement level $level"))
-    return level_sim(sim.fine.sim, level - 1)
+    if sim.fine isa NestedPatchGroup
+        level == 1 || throw(ArgumentError("Requested level $level exceeds num_levels(sim) - 1"))
+        1 <= patch <= length(sim.fine.patches) || throw(
+            ArgumentError("Patch index $patch out of range 1:$(length(sim.fine.patches))"),
+        )
+        p = sim.fine.patches[patch]
+        p isa NestedInactiveLevel && throw(ArgumentError("Current MPI rank does not own patch $patch at refinement level $level"))
+        return p.sim
+    end
+    return level_sim(sim.fine.sim, level - 1; patch = patch)
 end
 
 """
-    finest_level(sim)
+    finest_level(sim; patch::Int = 1)
 
 Return the finest-level `Simulation` owned by this rank in `sim` (returns `sim` itself for a
-uniform grid or an inactive outer MPI rank).
+uniform grid or an inactive outer MPI rank). For multi-patch finest levels, selects `patch`
+(default `1`).
 """
-function finest_level(sim)
-    return (sim.fine === nothing || sim.fine isa NestedInactiveLevel) ? sim : finest_level(sim.fine.sim)
+function finest_level(sim; patch::Int = 1)
+    if sim.fine === nothing || sim.fine isa NestedInactiveLevel
+        return sim
+    elseif sim.fine isa NestedPatchGroup
+        1 <= patch <= length(sim.fine.patches) || throw(
+            ArgumentError("Patch index $patch out of range 1:$(length(sim.fine.patches))"),
+        )
+        p = sim.fine.patches[patch]
+        return p isa NestedInactiveLevel ? sim : p.sim
+    else
+        return finest_level(sim.fine.sim; patch = patch)
+    end
 end
 
 """
-    is_level_active(sim, level::Int) -> Bool
+    is_level_active(sim, level::Int; patch::Int = 1) -> Bool
 
-Return `true` if the current rank owns 0-based refinement level `level` (always `true` for
-`level == 0`, and `false` on outer MPI ranks holding a `NestedInactiveLevel` placeholder for
-partial-overlap nested patches). Throws `ArgumentError` if `level < 0` or `level >= num_levels(sim)`.
+Return `true` if the current rank owns 0-based refinement level `level` (and sibling `patch`
+when the level is a `NestedPatchGroup`). Throws `ArgumentError` if `level` or `patch` is
+out of range.
 """
-function is_level_active(sim, level::Int)
+function is_level_active(sim, level::Int; patch::Int = 1)
     level >= 0 || throw(ArgumentError("Refinement level must be >= 0, got $level"))
     level < num_levels(sim) || throw(ArgumentError("Requested level $level exceeds num_levels(sim) - 1"))
     level == 0 && return true
     sim.fine isa NestedInactiveLevel && return false
-    return is_level_active(sim.fine.sim, level - 1)
+    if sim.fine isa NestedPatchGroup
+        1 <= patch <= length(sim.fine.patches) || throw(
+            ArgumentError("Patch index $patch out of range 1:$(length(sim.fine.patches))"),
+        )
+        return !(sim.fine.patches[patch] isa NestedInactiveLevel)
+    end
+    return is_level_active(sim.fine.sim, level - 1; patch = patch)
 end

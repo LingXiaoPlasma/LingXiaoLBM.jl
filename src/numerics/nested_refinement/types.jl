@@ -37,32 +37,107 @@ NestedBox(r::UnitRange{Int}) = NestedBox((r,))
 NestedBox(b::Tuple{Real, Real}) = NestedBox((b,))
 
 """
-    NestedRefinementConfig(boxes...; reflux=true)
+    NestedRefinementConfig(levels...; reflux=true)
 
-Ordered hierarchy of strictly nested `2:1` [`NestedBox`](@ref) regions (`boxes[1]` refines
-root level 0, `boxes[2]` refines level 1, etc.) for static telescopic multi-level LBM
-refinement via `Simulation(; ..., refinement = NestedRefinementConfig(...))`.
+Ordered hierarchy of `2:1` [`NestedBox`](@ref) refinement levels for static telescopic and
+multi-patch LBM refinement via `Simulation(; ..., refinement = NestedRefinementConfig(...))`.
+
+Each level entry is either a single `NestedBox{D}` or (at the finest level) a `Tuple` of
+disjoint sibling `NestedBox{D}` patches separated by at least 2 coarse cells along at least
+one axis (e.g., `NestedRefinementConfig((box_a, box_b))` or
+`NestedRefinementConfig(outer_box, (inner_a, inner_b))`).
 
 When `reflux = true` (default) and `compressible_scheme = :vectorial`, enables conservative
 Berger–Colella coarse–fine flux refluxing across all `2:1` interfaces for mass, momentum,
 total energy, and magnetic flux conservation.
 """
 struct NestedRefinementConfig{D}
-    boxes::Vector{NestedBox{D}}
+    levels::Vector{Vector{NestedBox{D}}}
     reflux::Bool
-    function NestedRefinementConfig{D}(boxes::Vector{NestedBox{D}}, reflux::Bool = true) where {D}
-        isempty(boxes) && throw(ArgumentError("NestedRefinementConfig requires at least one NestedBox"))
-        return new{D}(boxes, reflux)
+    function NestedRefinementConfig{D}(
+            levels::Vector{Vector{NestedBox{D}}}, reflux::Bool = true
+        ) where {D}
+        isempty(levels) && throw(ArgumentError("NestedRefinementConfig requires at least one NestedBox"))
+        for (k, lv) in enumerate(levels)
+            isempty(lv) && throw(ArgumentError("Refinement level $k must contain at least one NestedBox"))
+            if length(lv) > 1 && k < length(levels)
+                throw(
+                    ArgumentError(
+                        "Multi-patch sibling tuples are supported at the finest refinement level only " *
+                            "(level $k has $(length(lv)) patches with child levels beneath it).",
+                    ),
+                )
+            end
+        end
+        return new{D}(levels, reflux)
     end
+end
+
+function _coerce_level_entry(::Type{Val{D}}, b::NestedBox{D}) where {D}
+    return NestedBox{D}[b]
+end
+
+function _coerce_level_entry(::Type{Val{D}}, tup::Tuple{NestedBox{D}, Vararg{NestedBox{D}}}) where {D}
+    return NestedBox{D}[b for b in tup]
+end
+
+function _coerce_level_entry(::Type{Val{D}}, ::Tuple{}) where {D}
+    throw(ArgumentError("Sibling patch tuple must contain at least one NestedBox{$D}"))
+end
+
+function _coerce_level_entry(::Type{Val{D}}, x) where {D}
+    throw(ArgumentError("Expected NestedBox{$D} or Tuple of NestedBox{$D}, got $(typeof(x))"))
 end
 
 function NestedRefinementConfig(boxes::AbstractVector{<:NestedBox{D}}; reflux::Bool = true) where {D}
     isempty(boxes) && throw(ArgumentError("NestedRefinementConfig requires at least one NestedBox"))
-    return NestedRefinementConfig{D}(NestedBox{D}[b for b in boxes], reflux)
+    return NestedRefinementConfig{D}([NestedBox{D}[b] for b in boxes], reflux)
 end
 
-function NestedRefinementConfig(box1::NestedBox{D}, rest::NestedBox{D}...; reflux::Bool = true) where {D}
-    return NestedRefinementConfig{D}(NestedBox{D}[box1, rest...], reflux)
+function NestedRefinementConfig(box1::NestedBox{D}, rest...; reflux::Bool = true) where {D}
+    lvls = Vector{NestedBox{D}}[NestedBox{D}[box1]]
+    for entry in rest
+        push!(lvls, _coerce_level_entry(Val{D}, entry))
+    end
+    return NestedRefinementConfig{D}(lvls, reflux)
+end
+
+function NestedRefinementConfig(
+        tup1::Tuple{NestedBox{D}, Vararg{NestedBox{D}}}, rest...; reflux::Bool = true
+    ) where {D}
+    lvls = Vector{NestedBox{D}}[NestedBox{D}[b for b in tup1]]
+    for entry in rest
+        push!(lvls, _coerce_level_entry(Val{D}, entry))
+    end
+    return NestedRefinementConfig{D}(lvls, reflux)
+end
+
+function NestedRefinementConfig(::Tuple{}; reflux::Bool = true)
+    throw(ArgumentError("NestedRefinementConfig requires at least one NestedBox"))
+end
+
+function validate_sibling_ranges(
+        ranges_list::Vector{NTuple{D, UnitRange{Int}}}; min_gap::Int = 2
+    ) where {D}
+    n = length(ranges_list)
+    for i in 1:(n - 1), j in (i + 1):n
+        ri = ranges_list[i]
+        rj = ranges_list[j]
+        separated = false
+        for d in 1:D
+            if first(rj[d]) - last(ri[d]) - 1 >= min_gap || first(ri[d]) - last(rj[d]) - 1 >= min_gap
+                separated = true
+                break
+            end
+        end
+        separated || throw(
+            ArgumentError(
+                "Sibling NestedBox patches $i ($ri) and $j ($rj) must be disjoint with at least " *
+                    "$min_gap coarse cells separation along at least one axis.",
+            ),
+        )
+    end
+    return nothing
 end
 
 """
@@ -201,6 +276,25 @@ allocating zero fine-level memory.
 """
 struct NestedInactiveLevel{D}
     n_sub_levels::Int
+end
+
+"""
+    NestedPatchGroup{D, PatchesT <: Tuple}
+
+Runtime container stored in `sim.fine` when a refinement level holds `M >= 2` disjoint
+sibling `2:1` patches (`NestedLevel` or `NestedInactiveLevel` per patch). Storing sibling
+patches as a concrete `Tuple` preserves type stability and `0 B` CPU steady-state
+allocations during Berger–Oliger sub-cycling.
+"""
+struct NestedPatchGroup{D, PatchesT <: Tuple}
+    patches::PatchesT
+end
+
+@inline _foreach_patch(f, ::Tuple{}) = nothing
+@inline function _foreach_patch(f, t::Tuple)
+    f(first(t))
+    _foreach_patch(f, Base.tail(t))
+    return nothing
 end
 
 """

@@ -41,6 +41,46 @@ function step!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, C, FT, HasM
         end
         _sync_nested_parent_halos!(sim)
         return sim
+    elseif sim.fine isa NestedPatchGroup
+        patches = sim.fine.patches
+        @optional_timeit sim.timer "nested_prolong" _foreach_patch(patches) do p
+            p isa NestedLevel && prolongate_ghost_halo!(p, sim, zero(FT))
+        end
+        @optional_timeit sim.timer "nested_reflux" _foreach_patch(patches) do p
+            if p isa NestedLevel
+                reflux_record_coarse!(sim, p)
+                reflux_record_fine!(p)
+            end
+        end
+        _step_single_level!(sim)
+        _foreach_patch(patches) do p
+            p isa NestedLevel && step!(p.sim)
+        end
+        _sync_nested_parent_halos!(sim)
+        @optional_timeit sim.timer "nested_prolong" _foreach_patch(patches) do p
+            p isa NestedLevel && prolongate_ghost_halo!(p, sim, FT(0.5))
+        end
+        @optional_timeit sim.timer "nested_reflux" _foreach_patch(patches) do p
+            p isa NestedLevel && reflux_record_fine!(p)
+        end
+        _foreach_patch(patches) do p
+            p isa NestedLevel && step!(p.sim)
+        end
+        @optional_timeit sim.timer "nested_restrict" _foreach_patch(patches) do p
+            if p isa NestedLevel
+                restrict_to_coarse!(sim, p)
+            elseif sim.comp_params === nothing && !HasMHD && sim.dist !== nothing
+                exchange_halos!(
+                    sim.state.fields.u, sim.dist.exchange, sim.dist.partition, sim.dist.comm, sim.backend;
+                    use_ka = sim.use_ka_on_cpu, tag_base = 610,
+                )
+            end
+        end
+        @optional_timeit sim.timer "nested_reflux" _foreach_patch(patches) do p
+            p isa NestedLevel && reflux_apply_coarse!(sim, p)
+        end
+        _sync_nested_parent_halos!(sim)
+        return sim
     end
     @optional_timeit sim.timer "nested_prolong" prolongate_ghost_halo!(sim.fine, sim, zero(FT))
     @optional_timeit sim.timer "nested_reflux" begin
@@ -479,6 +519,10 @@ function TimerOutputs.reset_timer!(sim::Simulation)
     sim.timer === nothing || TimerOutputs.reset_timer!(sim.timer)
     if sim.fine isa NestedLevel
         TimerOutputs.reset_timer!(sim.fine.sim)
+    elseif sim.fine isa NestedPatchGroup
+        _foreach_patch(sim.fine.patches) do p
+            p isa NestedLevel && TimerOutputs.reset_timer!(p.sim)
+        end
     end
     return nothing
 end
