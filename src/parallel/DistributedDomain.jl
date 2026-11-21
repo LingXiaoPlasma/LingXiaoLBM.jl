@@ -550,6 +550,7 @@ struct GhostExchange{D, FT <: AbstractFloat, DevVec <: AbstractVector{FT}}
     dev_send_hi::NTuple{D, DevVec}
     dev_recv_lo::NTuple{D, DevVec}
     dev_recv_hi::NTuple{D, DevVec}
+    mpi_reqs::Base.RefValue{Any}
 end
 
 """
@@ -582,6 +583,7 @@ function create_ghost_exchange(
             h, mc, slab_cells,
             send_lo, send_hi, recv_lo, recv_hi,
             send_lo, send_hi, recv_lo, recv_hi,
+            Ref{Any}(nothing),
         )
     else
         d_slo = ntuple(d -> KernelAbstractions.zeros(backend, FT, slab_cells[d] * mc), Val(D))
@@ -592,6 +594,7 @@ function create_ghost_exchange(
             h, mc, slab_cells,
             send_lo, send_hi, recv_lo, recv_hi,
             d_slo, d_shi, d_rlo, d_rhi,
+            Ref{Any}(nothing),
         )
     end
 end

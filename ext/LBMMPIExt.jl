@@ -39,6 +39,16 @@ function global_reduce!(buf::Array{FT}, op, comm::MPI.Comm) where {FT <: Real}
     return buf
 end
 
+@inline function _get_mreqs(ex::GhostExchange)::MPI.MultiRequest
+    r = ex.mpi_reqs[]
+    if r isa MPI.MultiRequest
+        return r
+    end
+    mr = MPI.MultiRequest(4)
+    ex.mpi_reqs[] = mr
+    return mr
+end
+
 function mpi_exchange_axis_begin!(
         ex::GhostExchange{D, FT},
         d::Int,
@@ -47,7 +57,7 @@ function mpi_exchange_axis_begin!(
         comm::MPI.Comm;
         tag_base::Int = 400,
     ) where {D, FT}
-    requests = MPI.Request[]
+    mreqs = _get_mreqs(ex)
     lo_peer = partition.neighbors[2 * d - 1]
     hi_peer = partition.neighbors[2 * d]
     f_lo = 2 * d - 1
@@ -58,16 +68,21 @@ function mpi_exchange_axis_begin!(
     if lo_peer >= 0
         rbuf = MPI.Buffer(ex.recv_lo[d], n_c, dt)
         sbuf = MPI.Buffer(ex.send_lo[d], n_c, dt)
-        push!(requests, MPI.Irecv!(rbuf, lo_peer, tag_base + f_hi, comm))
-        push!(requests, MPI.Isend(sbuf, lo_peer, tag_base + f_lo, comm))
+        MPI.Irecv!(rbuf, lo_peer, tag_base + f_hi, comm, mreqs[1])
+        MPI.Isend(sbuf, lo_peer, tag_base + f_lo, comm, mreqs[2])
     end
     if hi_peer >= 0
         rbuf = MPI.Buffer(ex.recv_hi[d], n_c, dt)
         sbuf = MPI.Buffer(ex.send_hi[d], n_c, dt)
-        push!(requests, MPI.Irecv!(rbuf, hi_peer, tag_base + f_lo, comm))
-        push!(requests, MPI.Isend(sbuf, hi_peer, tag_base + f_hi, comm))
+        MPI.Irecv!(rbuf, hi_peer, tag_base + f_lo, comm, mreqs[3])
+        MPI.Isend(sbuf, hi_peer, tag_base + f_hi, comm, mreqs[4])
     end
-    return requests
+    return mreqs
+end
+
+function mpi_waitall!(mreqs::MPI.MultiRequest)
+    MPI.Waitall(mreqs)
+    return nothing
 end
 
 function mpi_waitall!(requests::Vector{MPI.Request})
@@ -76,7 +91,7 @@ function mpi_waitall!(requests::Vector{MPI.Request})
 end
 
 function mpi_exchange_axis_end!(
-        ::GhostExchange, ::Int, ::Int, ::MPI.Comm, requests::Vector{MPI.Request}
+        ::GhostExchange, ::Int, ::Int, ::MPI.Comm, requests::Union{MPI.MultiRequest, Vector{MPI.Request}}
     )
     mpi_waitall!(requests)
     return nothing

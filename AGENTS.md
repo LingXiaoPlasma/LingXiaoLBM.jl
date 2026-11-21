@@ -30,15 +30,15 @@ Every table row in `docs/src/support_matrix.md` §§1–4 strictly requires **`(
 
 - **`(a)` Core `step!` path**:
   - `core/*` (`TimerUtils`, `BackendServices`, `Units`, `Lattices`, `Grids`, `Distributions`, `Workspace`),
-  - `kernels/*` (`Equilibrium`, `Collisions`, `Moments`, `KernelsHydroCPU`, `KernelsHydroKA`, `KernelsMHDCPU`, `KernelsMHDKA`, `KernelsCompressible`),
-  - `numerics/*` (`Forcing`, `TurbulenceLES`, `CompressibleConfig`, `LatticeGLM`, `CubicDefect`, `ShockSensor`),
-  - `physics/*` (`FieldSplitting`, `Boundaries`, `Obstacles`, `Bouzidi`),
-  - `parallel/DistributedDomain.jl` (`CartesianPartition`, Plimpton `GhostExchange`, and the deterministic `SimulatedMPIComm` lockstep test harness sharing the exact `pack_halo_axis!` / `unpack_halo_axis!` path with `ext/LBMMPIExt.jl`) + `ext/LBMCUDAExt.jl`,
+  - `kernels/*` (`Equilibrium`, `Collisions`, `Moments`, `KernelsHydroCPU`, `KernelsHydroKA`, `KernelsMHDCPU`, `KernelsMHDKA`, `KernelsCompressible`, `KernelsVectorial`),
+  - `numerics/*` (`Forcing`, `TurbulenceLES`, `CompressibleConfig`, `LatticeGLM`, `CubicDefect`, `ShockSensor`, `NestedRefinement`),
+  - `physics/*` (`FieldSplitting`, `Boundaries` + `boundaries/*`, `Obstacles`, `Bouzidi`, `Ionosphere`),
+  - `parallel/DistributedDomain.jl` (`CartesianPartition`, Plimpton `GhostExchange` with reusable `MPI.MultiRequest` slots, and the deterministic `SimulatedMPIComm` lockstep test harness sharing the exact `pack_halo_axis!` / `unpack_halo_axis!` path with `ext/LBMMPIExt.jl`) + `ext/LBMCUDAExt.jl`,
   - `simulation/*` (`Simulation`, `Diagnostics`, `IO`, `Callbacks`, `PrecompileWorkload`).
-  - *Known wiring caveats*:
-    - `LatticeGLM` (`glm = true`) is wired into `init_fields!` and `_step_compressible!` (`compressible = true, mhd = true`) only; setting `glm = true` with `compressible = false, mhd = true` allocates `C + 1` magnetic slots in `StateBundle`, while `init_fields!` and `KernelsMHDCPU` / `KernelsMHDKA` evolve only the `C` magnetic components without `ψ`.
-    - `EDMForcing` (`forcing_scheme = EDMForcing()`) is wired into isothermal `Collisions` / `step!`; the compressible path (`KernelsCompressible`) always applies `GuoForcing`-style body-force coupling regardless of `forcing_scheme`.
-    - `D1Q5` (`halo = 2`) is verified on `step!` CPU/KA parity (`test/test_cpu_kernels.jl`) and `D3Q15` is verified for 4th-order algebraic isotropy (`test/test_lattices.jl`); compressible shock-capturing benchmarks and `CubicDefect` target the 1-hop Hermite sets (`D1Q3`, `D2Q9`, `D3Q19` / `D3Q27`).
+  - *Known wiring notes*:
+    - `LatticeGLM` (`glm = true`) is wired into `init_fields!` and `step!` across isothermal MHD (`KernelsMHDCPU`/`KernelsMHDKA`), compressible `:hermite` (`KernelsCompressible`), and compressible `:vectorial` (`KernelsVectorial`).
+    - `EDMForcing` (`forcing_scheme = EDMForcing()`) is isothermal-only; passing it with `compressible = true` throws `ArgumentError`.
+    - `D1Q5` (`halo = 2`) is verified on `step!` CPU/KA parity (`test/test_cpu_kernels.jl`) and `D3Q15` is verified for 4th-order algebraic isotropy (`test/test_lattices.jl`); compressible shock-capturing benchmarks and `CubicDefect` target the 1-hop Hermite sets (`D1Q3`, `D2Q9`, `D3Q19` / `D3Q27`), while `:vectorial` and Berger–Colella `reflux = true` target axial sets (`D1Q3`/`D1Q3_mag`, `D2Q5`, `D3Q7`).
 - **`(b)` Experimental / standalone (do not export from top-level `LBM`)**: None currently in `src/`. Any future experimental module (such as non-uniform / AMR grids under `AbstractLBMGrid` or multi-speed extended stencils) must stay unexported until wired end-to-end into `Simulation` / `step!`.
 - **`(c)` Toy, facade, or superseded modules**: None present. Keep native CPU (`Polyester`) and portable (`KernelAbstractions`) kernels paired under the single `Simulation` / `step!` driver rather than introducing parallel state containers or separate stepping APIs.
 
