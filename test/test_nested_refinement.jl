@@ -918,6 +918,10 @@ using LBM
         @test hasproperty(res_p3d[2].sim.fine, :sim)
         @test hasproperty(res_p3d[3].sim.fine, :sim)
         @test !hasproperty(res_p3d[4].sim.fine, :sim)
+        @test [is_level_active(r.sim, 0) for r in res_p3d] == [true, true, true, true]
+        @test [is_level_active(r.sim, 1) for r in res_p3d] == [false, true, true, false]
+        @test_throws ArgumentError is_level_active(res_p3d[1].sim, -1)
+        @test_throws ArgumentError is_level_active(res_p3d[1].sim, 2)
         for r in res_p3d
             @test _nested_max_err(r.sim, ref_p3d.sim) <= 1.0e-12
             @test maximum(abs, r.force .- ref_p3d.force) <= 1.0e-12 * max(1.0, maximum(abs, ref_p3d.force))
@@ -925,5 +929,63 @@ using LBM
             @test abs(r.cpcp.north - ref_p3d.cpcp.north) <= 1.0e-12
             @test abs(r.cpcp.south - ref_p3d.cpcp.south) <= 1.0e-12
         end
+    end
+
+    @testset "Nested Interface Polish, Timers & 3D Halo-Slab CPU/KA Parity" begin
+        function build_3d_nested(use_ka::Bool; enable_timer::Bool = false)
+            s = Simulation(
+                CPU();
+                dim = 3, n_comp = 3, N = (12, 12, 12),
+                bounds = ((0.0, 1.0), (0.0, 1.0), (0.0, 1.0)),
+                mhd = true, tau_g = 0.6,
+                compressible = true, compressible_scheme = :vectorial,
+                tau_v = 0.6, gamma = 5.0 / 3.0, glm = true, boris_cA = 0.3,
+                refinement = NestedRefinementConfig(NestedBox((4:9, 4:9, 4:9)); reflux = true),
+                use_ka_on_cpu = use_ka,
+                enable_timer = enable_timer,
+            )
+            init_fields!(
+                s;
+                rho = x -> 1.0 + 0.08 * sin(2 * pi * x[1]) * cos(2 * pi * x[2]),
+                u = x -> (0.04 * cos(2 * pi * x[2]), -0.03 * sin(2 * pi * x[3]), 0.02 * sin(2 * pi * x[1])),
+                p = x -> 0.04 + 0.005 * cos(2 * pi * x[3]),
+                B = x -> (0.02 * sin(2 * pi * x[2]), 0.015 * cos(2 * pi * x[3]), -0.01 * sin(2 * pi * x[1])),
+            )
+            return s
+        end
+
+        s_cpu = build_3d_nested(false; enable_timer = true)
+        s_ka = build_3d_nested(true; enable_timer = false)
+        @test is_level_active(s_cpu, 0)
+        @test is_level_active(s_cpu, 1)
+        @test occursin("levels=2", sprint(show, s_cpu))
+        @test occursin("levels=2", sprint(show, MIME("text/plain"), s_cpu))
+
+        run_simulation!(s_cpu; nsteps = 3)
+        run_simulation!(s_ka; nsteps = 3)
+        for lvl in 0:1
+            sc = level_sim(s_cpu, lvl)
+            sk = level_sim(s_ka, lvl)
+            ir = interior_ranges(sc.grid)
+            @test maximum(abs, sc.state.fields.rho[ir...] .- sk.state.fields.rho[ir...]) <= 1.0e-13
+            @test maximum(abs, sc.state.fields.u[ir..., :] .- sk.state.fields.u[ir..., :]) <= 1.0e-13
+            @test maximum(abs, sc.state.fields.p[ir...] .- sk.state.fields.p[ir...]) <= 1.0e-13
+            @test maximum(abs, sc.state.fields.B[ir..., :] .- sk.state.fields.B[ir..., :]) <= 1.0e-13
+        end
+        @test haskey(s_cpu.timer.inner_timers, "nested_prolong")
+        @test haskey(s_cpu.timer.inner_timers, "nested_restrict")
+        @test haskey(s_cpu.timer.inner_timers, "nested_reflux")
+        @test !isempty(s_cpu.fine.sim.timer.inner_timers)
+
+        reset_timer!(s_cpu)
+        @test isempty(s_cpu.timer.inner_timers)
+        @test isempty(s_cpu.fine.sim.timer.inner_timers)
+
+        # 0 B steady-state allocation on 3D nested CPU (without timer)
+        s_alloc = build_3d_nested(false; enable_timer = false)
+        for _ in 1:2
+            step!(s_alloc)
+        end
+        @test (@allocated step!(s_alloc)) == 0
     end
 end

@@ -14,6 +14,7 @@ using ..Equilibrium: boris_project, equilibrium_hydro
 using ..Forcing: ConstantBodyForce, NoForcing, eval_body_force, guo_raw_term, has_forcing
 using ..Grids: UniformGrid
 using ..Lattices: VelocitySet
+using ..TimerUtils: @_cpu_batch
 
 export NestedBox,
     NestedRefinementConfig,
@@ -25,7 +26,8 @@ export NestedBox,
     restrict_to_coarse!,
     num_levels,
     level_sim,
-    finest_level
+    finest_level,
+    is_level_active
 
 """
     NestedBox(ranges::NTuple{D, UnitRange{Int}})
@@ -718,6 +720,338 @@ end
     end
 end
 
+@inline function _cf_slab_ranges(
+        d::Int, is_lo::Bool, h_f::Int, N_f::NTuple{D, Int}, cf_mask::NTuple{6, Bool}
+    ) where {D}
+    return ntuple(Val(D)) do ax
+        @inbounds if ax == d
+            is_lo ? (1:h_f) : ((h_f + N_f[ax] + 1):(2 * h_f + N_f[ax]))
+        elseif ax < d
+            lo = cf_mask[2 * ax - 1] ? (h_f + 1) : h_f
+            hi = cf_mask[2 * ax] ? (h_f + N_f[ax]) : (h_f + N_f[ax] + 1)
+            lo:hi
+        else
+            lo = cf_mask[2 * ax - 1] ? 1 : h_f
+            hi = cf_mask[2 * ax] ? (2 * h_f + N_f[ax]) : (h_f + N_f[ax] + 1)
+            lo:hi
+        end
+    end
+end
+
+function _prolongate_pop_slab_cpu!(
+        dst, f_old, c_new, alpha_t::FT, r::NTuple{1, UnitRange{Int}},
+        h_f::Int, h_c::Int, starts::NTuple{1, Int}, n_last::Int,
+    ) where {FT}
+    rx = r[1]
+    @inbounds for i in rx
+        _prolongate_pop_cell!(dst, f_old, c_new, alpha_t, (i,), h_f, h_c, starts, n_last)
+    end
+    return nothing
+end
+
+function _prolongate_pop_slab_cpu!(
+        dst, f_old, c_new, alpha_t::FT, r::NTuple{2, UnitRange{Int}},
+        h_f::Int, h_c::Int, starts::NTuple{2, Int}, n_last::Int,
+    ) where {FT}
+    rx_lo, rx_hi = first(r[1]), last(r[1])
+    ry_lo, ry_hi = first(r[2]), last(r[2])
+    @_cpu_batch for j in ry_lo:ry_hi
+        @inbounds for i in rx_lo:rx_hi
+            _prolongate_pop_cell!(dst, f_old, c_new, alpha_t, (i, j), h_f, h_c, starts, n_last)
+        end
+    end
+    return nothing
+end
+
+function _prolongate_pop_slab_cpu!(
+        dst, f_old, c_new, alpha_t::FT, r::NTuple{3, UnitRange{Int}},
+        h_f::Int, h_c::Int, starts::NTuple{3, Int}, n_last::Int,
+    ) where {FT}
+    rx_lo, rx_hi = first(r[1]), last(r[1])
+    ry_lo, ry_hi = first(r[2]), last(r[2])
+    rz_lo, rz_hi = first(r[3]), last(r[3])
+    @_cpu_batch for k in rz_lo:rz_hi
+        @inbounds for j in ry_lo:ry_hi, i in rx_lo:rx_hi
+            _prolongate_pop_cell!(dst, f_old, c_new, alpha_t, (i, j, k), h_f, h_c, starts, n_last)
+        end
+    end
+    return nothing
+end
+
+function _prolongate_pop_iso_slab_cpu!(
+        dst, f_old, c_rho, c_u, alpha_t::FT, lat::VelocitySet{1, Q, FT},
+        tau_f::FT, F_f::SVector{1, FT}, use_force::Bool,
+        r::NTuple{1, UnitRange{Int}}, h_f::Int, h_c::Int, starts::NTuple{1, Int},
+    ) where {Q, FT}
+    rx = r[1]
+    @inbounds for i in rx
+        _reconstruct_iso_prolong_cell!(
+            dst, f_old, alpha_t, c_rho, c_u, lat, tau_f, F_f, use_force, (i,), h_f, h_c, starts,
+        )
+    end
+    return nothing
+end
+
+function _prolongate_pop_iso_slab_cpu!(
+        dst, f_old, c_rho, c_u, alpha_t::FT, lat::VelocitySet{2, Q, FT},
+        tau_f::FT, F_f::SVector{2, FT}, use_force::Bool,
+        r::NTuple{2, UnitRange{Int}}, h_f::Int, h_c::Int, starts::NTuple{2, Int},
+    ) where {Q, FT}
+    rx_lo, rx_hi = first(r[1]), last(r[1])
+    ry_lo, ry_hi = first(r[2]), last(r[2])
+    @_cpu_batch for j in ry_lo:ry_hi
+        @inbounds for i in rx_lo:rx_hi
+            _reconstruct_iso_prolong_cell!(
+                dst, f_old, alpha_t, c_rho, c_u, lat, tau_f, F_f, use_force, (i, j), h_f, h_c, starts,
+            )
+        end
+    end
+    return nothing
+end
+
+function _prolongate_pop_iso_slab_cpu!(
+        dst, f_old, c_rho, c_u, alpha_t::FT, lat::VelocitySet{3, Q, FT},
+        tau_f::FT, F_f::SVector{3, FT}, use_force::Bool,
+        r::NTuple{3, UnitRange{Int}}, h_f::Int, h_c::Int, starts::NTuple{3, Int},
+    ) where {Q, FT}
+    rx_lo, rx_hi = first(r[1]), last(r[1])
+    ry_lo, ry_hi = first(r[2]), last(r[2])
+    rz_lo, rz_hi = first(r[3]), last(r[3])
+    @_cpu_batch for k in rz_lo:rz_hi
+        @inbounds for j in ry_lo:ry_hi, i in rx_lo:rx_hi
+            _reconstruct_iso_prolong_cell!(
+                dst, f_old, alpha_t, c_rho, c_u, lat, tau_f, F_f, use_force, (i, j, k), h_f, h_c, starts,
+            )
+        end
+    end
+    return nothing
+end
+
+function _prolongate_mag_slab_cpu!(
+        dst, f_old, c_new, alpha_t::FT, r::NTuple{1, UnitRange{Int}},
+        h_f::Int, h_c::Int, starts::NTuple{1, Int}, n1::Int, n2::Int,
+    ) where {FT}
+    rx = r[1]
+    @inbounds for i in rx
+        _prolongate_mag_cell!(dst, f_old, c_new, alpha_t, (i,), h_f, h_c, starts, n1, n2)
+    end
+    return nothing
+end
+
+function _prolongate_mag_slab_cpu!(
+        dst, f_old, c_new, alpha_t::FT, r::NTuple{2, UnitRange{Int}},
+        h_f::Int, h_c::Int, starts::NTuple{2, Int}, n1::Int, n2::Int,
+    ) where {FT}
+    rx_lo, rx_hi = first(r[1]), last(r[1])
+    ry_lo, ry_hi = first(r[2]), last(r[2])
+    @_cpu_batch for j in ry_lo:ry_hi
+        @inbounds for i in rx_lo:rx_hi
+            _prolongate_mag_cell!(dst, f_old, c_new, alpha_t, (i, j), h_f, h_c, starts, n1, n2)
+        end
+    end
+    return nothing
+end
+
+function _prolongate_mag_slab_cpu!(
+        dst, f_old, c_new, alpha_t::FT, r::NTuple{3, UnitRange{Int}},
+        h_f::Int, h_c::Int, starts::NTuple{3, Int}, n1::Int, n2::Int,
+    ) where {FT}
+    rx_lo, rx_hi = first(r[1]), last(r[1])
+    ry_lo, ry_hi = first(r[2]), last(r[2])
+    rz_lo, rz_hi = first(r[3]), last(r[3])
+    @_cpu_batch for k in rz_lo:rz_hi
+        @inbounds for j in ry_lo:ry_hi, i in rx_lo:rx_hi
+            _prolongate_mag_cell!(dst, f_old, c_new, alpha_t, (i, j, k), h_f, h_c, starts, n1, n2)
+        end
+    end
+    return nothing
+end
+
+@inline function _prolongate_macro_cell_1d!(
+        f_rho, f_u, f_p, f_T, f_E, f_B, f_psi,
+        c_rho, c_u, c_p, c_T, c_E, c_B, c_psi,
+        alpha_t::FT, i::Int, h_f::Int, h_c::Int, starts::NTuple{1, Int},
+        C::Int, has_p::Bool, has_T::Bool, has_E::Bool, has_B::Bool, has_psi::Bool,
+    ) where {FT}
+    i0, wx = _fine_to_coarse_coord(i - h_f, starts[1], h_c, FT)
+    oma = one(FT) - alpha_t
+    is_zero = alpha_t == zero(FT)
+    @inbounds begin
+        vr = _interp_1d(c_rho, i0, wx)
+        f_rho[i] = is_zero ? vr : (oma * f_rho[i] + alpha_t * vr)
+        for a in 1:C
+            vu = _interp_1d(c_u, i0, wx, a)
+            f_u[i, a] = is_zero ? vu : (oma * f_u[i, a] + alpha_t * vu)
+        end
+        if has_p
+            vp = _interp_1d(c_p, i0, wx)
+            f_p[i] = is_zero ? vp : (oma * f_p[i] + alpha_t * vp)
+        end
+        if has_T
+            vT = _interp_1d(c_T, i0, wx)
+            f_T[i] = is_zero ? vT : (oma * f_T[i] + alpha_t * vT)
+        end
+        if has_E
+            vE = _interp_1d(c_E, i0, wx)
+            f_E[i] = is_zero ? vE : (oma * f_E[i] + alpha_t * vE)
+        end
+        if has_B
+            for a in 1:C
+                vB = _interp_1d(c_B, i0, wx, a)
+                f_B[i, a] = is_zero ? vB : (oma * f_B[i, a] + alpha_t * vB)
+            end
+        end
+        if has_psi
+            vpsi = _interp_1d(c_psi, i0, wx)
+            f_psi[i] = is_zero ? vpsi : (oma * f_psi[i] + alpha_t * vpsi)
+        end
+    end
+    return nothing
+end
+
+@inline function _prolongate_macro_cell_2d!(
+        f_rho, f_u, f_p, f_T, f_E, f_B, f_psi,
+        c_rho, c_u, c_p, c_T, c_E, c_B, c_psi,
+        alpha_t::FT, i::Int, j::Int, h_f::Int, h_c::Int, starts::NTuple{2, Int},
+        C::Int, has_p::Bool, has_T::Bool, has_E::Bool, has_B::Bool, has_psi::Bool,
+    ) where {FT}
+    i0, wx = _fine_to_coarse_coord(i - h_f, starts[1], h_c, FT)
+    j0, wy = _fine_to_coarse_coord(j - h_f, starts[2], h_c, FT)
+    oma = one(FT) - alpha_t
+    is_zero = alpha_t == zero(FT)
+    @inbounds begin
+        vr = _interp_2d(c_rho, i0, wx, j0, wy)
+        f_rho[i, j] = is_zero ? vr : (oma * f_rho[i, j] + alpha_t * vr)
+        for a in 1:C
+            vu = _interp_2d(c_u, i0, wx, j0, wy, a)
+            f_u[i, j, a] = is_zero ? vu : (oma * f_u[i, j, a] + alpha_t * vu)
+        end
+        if has_p
+            vp = _interp_2d(c_p, i0, wx, j0, wy)
+            f_p[i, j] = is_zero ? vp : (oma * f_p[i, j] + alpha_t * vp)
+        end
+        if has_T
+            vT = _interp_2d(c_T, i0, wx, j0, wy)
+            f_T[i, j] = is_zero ? vT : (oma * f_T[i, j] + alpha_t * vT)
+        end
+        if has_E
+            vE = _interp_2d(c_E, i0, wx, j0, wy)
+            f_E[i, j] = is_zero ? vE : (oma * f_E[i, j] + alpha_t * vE)
+        end
+        if has_B
+            for a in 1:C
+                vB = _interp_2d(c_B, i0, wx, j0, wy, a)
+                f_B[i, j, a] = is_zero ? vB : (oma * f_B[i, j, a] + alpha_t * vB)
+            end
+        end
+        if has_psi
+            vpsi = _interp_2d(c_psi, i0, wx, j0, wy)
+            f_psi[i, j] = is_zero ? vpsi : (oma * f_psi[i, j] + alpha_t * vpsi)
+        end
+    end
+    return nothing
+end
+
+@inline function _prolongate_macro_cell_3d!(
+        f_rho, f_u, f_p, f_T, f_E, f_B, f_psi,
+        c_rho, c_u, c_p, c_T, c_E, c_B, c_psi,
+        alpha_t::FT, i::Int, j::Int, k::Int, h_f::Int, h_c::Int, starts::NTuple{3, Int},
+        C::Int, has_p::Bool, has_T::Bool, has_E::Bool, has_B::Bool, has_psi::Bool,
+    ) where {FT}
+    i0, wx = _fine_to_coarse_coord(i - h_f, starts[1], h_c, FT)
+    j0, wy = _fine_to_coarse_coord(j - h_f, starts[2], h_c, FT)
+    k0, wz = _fine_to_coarse_coord(k - h_f, starts[3], h_c, FT)
+    oma = one(FT) - alpha_t
+    is_zero = alpha_t == zero(FT)
+    @inbounds begin
+        vr = _interp_3d(c_rho, i0, wx, j0, wy, k0, wz)
+        f_rho[i, j, k] = is_zero ? vr : (oma * f_rho[i, j, k] + alpha_t * vr)
+        for a in 1:C
+            vu = _interp_3d(c_u, i0, wx, j0, wy, k0, wz, a)
+            f_u[i, j, k, a] = is_zero ? vu : (oma * f_u[i, j, k, a] + alpha_t * vu)
+        end
+        if has_p
+            vp = _interp_3d(c_p, i0, wx, j0, wy, k0, wz)
+            f_p[i, j, k] = is_zero ? vp : (oma * f_p[i, j, k] + alpha_t * vp)
+        end
+        if has_T
+            vT = _interp_3d(c_T, i0, wx, j0, wy, k0, wz)
+            f_T[i, j, k] = is_zero ? vT : (oma * f_T[i, j, k] + alpha_t * vT)
+        end
+        if has_E
+            vE = _interp_3d(c_E, i0, wx, j0, wy, k0, wz)
+            f_E[i, j, k] = is_zero ? vE : (oma * f_E[i, j, k] + alpha_t * vE)
+        end
+        if has_B
+            for a in 1:C
+                vB = _interp_3d(c_B, i0, wx, j0, wy, k0, wz, a)
+                f_B[i, j, k, a] = is_zero ? vB : (oma * f_B[i, j, k, a] + alpha_t * vB)
+            end
+        end
+        if has_psi
+            vpsi = _interp_3d(c_psi, i0, wx, j0, wy, k0, wz)
+            f_psi[i, j, k] = is_zero ? vpsi : (oma * f_psi[i, j, k] + alpha_t * vpsi)
+        end
+    end
+    return nothing
+end
+
+function _prolongate_macro_slab_cpu!(
+        ff, cf, alpha_t::FT, r::NTuple{1, UnitRange{Int}}, h_f::Int, h_c::Int, starts::NTuple{1, Int},
+        C::Int, has_p::Bool, has_T::Bool, has_E::Bool, has_B::Bool, has_psi::Bool,
+    ) where {FT}
+    rx = r[1]
+    @inbounds for i in rx
+        _prolongate_macro_cell_1d!(
+            ff.rho, ff.u, ff.p, ff.T, ff.E_tot, ff.B, ff.psi,
+            cf.rho, cf.u, cf.p, cf.T, cf.E_tot, cf.B, cf.psi,
+            alpha_t, i, h_f, h_c, starts, C, has_p, has_T, has_E, has_B, has_psi,
+        )
+    end
+    return nothing
+end
+
+function _prolongate_macro_slab_cpu!(
+        ff, cf, alpha_t::FT, r::NTuple{2, UnitRange{Int}}, h_f::Int, h_c::Int, starts::NTuple{2, Int},
+        C::Int, has_p::Bool, has_T::Bool, has_E::Bool, has_B::Bool, has_psi::Bool,
+    ) where {FT}
+    rx_lo, rx_hi = first(r[1]), last(r[1])
+    ry_lo, ry_hi = first(r[2]), last(r[2])
+    f_rho = ff.rho; f_u = ff.u; f_p = ff.p; f_T = ff.T; f_E = ff.E_tot; f_B = ff.B; f_psi = ff.psi
+    c_rho = cf.rho; c_u = cf.u; c_p = cf.p; c_T = cf.T; c_E = cf.E_tot; c_B = cf.B; c_psi = cf.psi
+    @_cpu_batch for j in ry_lo:ry_hi
+        @inbounds for i in rx_lo:rx_hi
+            _prolongate_macro_cell_2d!(
+                f_rho, f_u, f_p, f_T, f_E, f_B, f_psi,
+                c_rho, c_u, c_p, c_T, c_E, c_B, c_psi,
+                alpha_t, i, j, h_f, h_c, starts, C, has_p, has_T, has_E, has_B, has_psi,
+            )
+        end
+    end
+    return nothing
+end
+
+function _prolongate_macro_slab_cpu!(
+        ff, cf, alpha_t::FT, r::NTuple{3, UnitRange{Int}}, h_f::Int, h_c::Int, starts::NTuple{3, Int},
+        C::Int, has_p::Bool, has_T::Bool, has_E::Bool, has_B::Bool, has_psi::Bool,
+    ) where {FT}
+    rx_lo, rx_hi = first(r[1]), last(r[1])
+    ry_lo, ry_hi = first(r[2]), last(r[2])
+    rz_lo, rz_hi = first(r[3]), last(r[3])
+    f_rho = ff.rho; f_u = ff.u; f_p = ff.p; f_T = ff.T; f_E = ff.E_tot; f_B = ff.B; f_psi = ff.psi
+    c_rho = cf.rho; c_u = cf.u; c_p = cf.p; c_T = cf.T; c_E = cf.E_tot; c_B = cf.B; c_psi = cf.psi
+    @_cpu_batch for k in rz_lo:rz_hi
+        @inbounds for j in ry_lo:ry_hi, i in rx_lo:rx_hi
+            _prolongate_macro_cell_3d!(
+                f_rho, f_u, f_p, f_T, f_E, f_B, f_psi,
+                c_rho, c_u, c_p, c_T, c_E, c_B, c_psi,
+                alpha_t, i, j, k, h_f, h_c, starts, C, has_p, has_T, has_E, has_B, has_psi,
+            )
+        end
+    end
+    return nothing
+end
+
 function _launch_prolongate_pop!(
         dst, f_old, c_new, alpha_t::FT, grid_f::UniformGrid{D, FT}, h_c::Int, starts::NTuple{D, Int},
         n_last::Int, cf_mask::NTuple{6, Bool}, backend, use_ka::Bool,
@@ -725,11 +1059,10 @@ function _launch_prolongate_pop!(
     h_f = grid_f.halo
     N_f = grid_f.N
     if !use_ka && backend isa CPU && dst isa Array
-        for ci in CartesianIndices(grid_f.N_tot)
-            idx = Tuple(ci)
-            if _is_cf_ghost_cell(idx, h_f, N_f, cf_mask)
-                _prolongate_pop_cell!(dst, f_old, c_new, alpha_t, idx, h_f, h_c, starts, n_last)
-            end
+        for f_id in 1:(2 * D)
+            @inbounds cf_mask[f_id] || continue
+            r = _cf_slab_ranges((f_id + 1) ÷ 2, isodd(f_id), h_f, N_f, cf_mask)
+            _prolongate_pop_slab_cpu!(dst, f_old, c_new, alpha_t, r, h_f, h_c, starts, n_last)
         end
     else
         _prolongate_pop_kernel!(backend)(
@@ -749,13 +1082,12 @@ function _launch_prolongate_pop_iso!(
     h_f = grid_f.halo
     N_f = grid_f.N
     if !use_ka && backend isa CPU && dst isa Array
-        for ci in CartesianIndices(grid_f.N_tot)
-            idx = Tuple(ci)
-            if _is_cf_ghost_cell(idx, h_f, N_f, cf_mask)
-                _reconstruct_iso_prolong_cell!(
-                    dst, f_old, alpha_t, c_rho, c_u, lat, tau_f, F_f, use_force, idx, h_f, h_c, starts,
-                )
-            end
+        for f_id in 1:(2 * D)
+            @inbounds cf_mask[f_id] || continue
+            r = _cf_slab_ranges((f_id + 1) ÷ 2, isodd(f_id), h_f, N_f, cf_mask)
+            _prolongate_pop_iso_slab_cpu!(
+                dst, f_old, c_rho, c_u, alpha_t, lat, tau_f, F_f, use_force, r, h_f, h_c, starts,
+            )
         end
     else
         _prolongate_pop_iso_kernel!(backend)(
@@ -774,11 +1106,10 @@ function _launch_prolongate_mag!(
     h_f = grid_f.halo
     N_f = grid_f.N
     if !use_ka && backend isa CPU && dst isa Array
-        for ci in CartesianIndices(grid_f.N_tot)
-            idx = Tuple(ci)
-            if _is_cf_ghost_cell(idx, h_f, N_f, cf_mask)
-                _prolongate_mag_cell!(dst, f_old, c_new, alpha_t, idx, h_f, h_c, starts, n1, n2)
-            end
+        for f_id in 1:(2 * D)
+            @inbounds cf_mask[f_id] || continue
+            r = _cf_slab_ranges((f_id + 1) ÷ 2, isodd(f_id), h_f, N_f, cf_mask)
+            _prolongate_mag_slab_cpu!(dst, f_old, c_new, alpha_t, r, h_f, h_c, starts, n1, n2)
         end
     else
         _prolongate_mag_kernel!(backend)(
@@ -796,19 +1127,10 @@ function _launch_prolongate_scalar!(
     length(dst) == 0 && return nothing
     h_f = grid_f.halo
     N_f = grid_f.N
-    if !use_ka && backend isa CPU && dst isa Array
-        for ci in CartesianIndices(grid_f.N_tot)
-            idx = Tuple(ci)
-            if _is_cf_ghost_cell(idx, h_f, N_f, cf_mask)
-                _prolongate_scalar_cell!(dst, c_arr, alpha_t, idx, h_f, h_c, starts)
-            end
-        end
-    else
-        _prolongate_scalar_kernel!(backend)(
-            dst, c_arr, alpha_t, h_f, N_f, h_c, starts, cf_mask; ndrange = grid_f.N_tot,
-        )
-        synchronize(backend)
-    end
+    _prolongate_scalar_kernel!(backend)(
+        dst, c_arr, alpha_t, h_f, N_f, h_c, starts, cf_mask; ndrange = grid_f.N_tot,
+    )
+    synchronize(backend)
     return nothing
 end
 
@@ -819,19 +1141,10 @@ function _launch_prolongate_vec!(
     length(dst) == 0 && return nothing
     h_f = grid_f.halo
     N_f = grid_f.N
-    if !use_ka && backend isa CPU && dst isa Array
-        for ci in CartesianIndices(grid_f.N_tot)
-            idx = Tuple(ci)
-            if _is_cf_ghost_cell(idx, h_f, N_f, cf_mask)
-                _prolongate_vec_cell!(dst, c_arr, alpha_t, idx, h_f, h_c, starts, n_c)
-            end
-        end
-    else
-        _prolongate_vec_kernel!(backend)(
-            dst, c_arr, alpha_t, h_f, N_f, h_c, starts, n_c, cf_mask; ndrange = grid_f.N_tot,
-        )
-        synchronize(backend)
-    end
+    _prolongate_vec_kernel!(backend)(
+        dst, c_arr, alpha_t, h_f, N_f, h_c, starts, n_c, cf_mask; ndrange = grid_f.N_tot,
+    )
+    synchronize(backend)
     return nothing
 end
 
@@ -926,13 +1239,30 @@ function prolongate_ghost_halo!(
     end
 
     C = size(ff.u, D + 1)
-    _launch_prolongate_scalar!(ff.rho, cf.rho, alpha_t, grid_f, h_c, starts, cf_mask, be, use_ka)
-    _launch_prolongate_vec!(ff.u, cf.u, alpha_t, grid_f, h_c, starts, C, cf_mask, be, use_ka)
-    _launch_prolongate_scalar!(ff.p, cf.p, alpha_t, grid_f, h_c, starts, cf_mask, be, use_ka)
-    _launch_prolongate_scalar!(ff.T, cf.T, alpha_t, grid_f, h_c, starts, cf_mask, be, use_ka)
-    _launch_prolongate_scalar!(ff.E_tot, cf.E_tot, alpha_t, grid_f, h_c, starts, cf_mask, be, use_ka)
-    _launch_prolongate_vec!(ff.B, cf.B, alpha_t, grid_f, h_c, starts, C, cf_mask, be, use_ka)
-    _launch_prolongate_scalar!(ff.psi, cf.psi, alpha_t, grid_f, h_c, starts, cf_mask, be, use_ka)
+    if !use_ka && be isa CPU && ff.rho isa Array
+        h_f = grid_f.halo
+        N_f = grid_f.N
+        has_p = length(ff.p) > 0
+        has_T = length(ff.T) > 0
+        has_E = length(ff.E_tot) > 0
+        has_B = length(ff.B) > 0
+        has_psi = length(ff.psi) > 0
+        for f_id in 1:(2 * D)
+            @inbounds cf_mask[f_id] || continue
+            r = _cf_slab_ranges((f_id + 1) ÷ 2, isodd(f_id), h_f, N_f, cf_mask)
+            _prolongate_macro_slab_cpu!(
+                ff, cf, alpha_t, r, h_f, h_c, starts, C, has_p, has_T, has_E, has_B, has_psi,
+            )
+        end
+    else
+        _launch_prolongate_scalar!(ff.rho, cf.rho, alpha_t, grid_f, h_c, starts, cf_mask, be, use_ka)
+        _launch_prolongate_vec!(ff.u, cf.u, alpha_t, grid_f, h_c, starts, C, cf_mask, be, use_ka)
+        _launch_prolongate_scalar!(ff.p, cf.p, alpha_t, grid_f, h_c, starts, cf_mask, be, use_ka)
+        _launch_prolongate_scalar!(ff.T, cf.T, alpha_t, grid_f, h_c, starts, cf_mask, be, use_ka)
+        _launch_prolongate_scalar!(ff.E_tot, cf.E_tot, alpha_t, grid_f, h_c, starts, cf_mask, be, use_ka)
+        _launch_prolongate_vec!(ff.B, cf.B, alpha_t, grid_f, h_c, starts, C, cf_mask, be, use_ka)
+        _launch_prolongate_scalar!(ff.psi, cf.psi, alpha_t, grid_f, h_c, starts, cf_mask, be, use_ka)
+    end
     return nothing
 end
 
@@ -1085,24 +1415,137 @@ end
     end
 end
 
+function _restrict_pop_cpu!(c_arr, f_arr, h_c::Int, h_f::Int, starts::NTuple{1, Int}, spans::NTuple{1, Int}, n_last::Int)
+    nx = spans[1]
+    s1 = h_c + starts[1] - 1
+    @inbounds for ix in 1:nx
+        cx = s1 + ix
+        fx = h_f + 2 * (ix - 1) + 1
+        for k in 1:n_last
+            c_arr[cx, k] = _avg_block(f_arr, (fx,), k)
+        end
+    end
+    return nothing
+end
+
+function _restrict_pop_cpu!(c_arr, f_arr, h_c::Int, h_f::Int, starts::NTuple{2, Int}, spans::NTuple{2, Int}, n_last::Int)
+    nx, ny = spans
+    s1 = h_c + starts[1] - 1
+    s2 = h_c + starts[2] - 1
+    @_cpu_batch for iy in 1:ny
+        cy = s2 + iy
+        fy = h_f + 2 * (iy - 1) + 1
+        @inbounds for ix in 1:nx
+            cx = s1 + ix
+            fx = h_f + 2 * (ix - 1) + 1
+            for k in 1:n_last
+                c_arr[cx, cy, k] = _avg_2d_block(f_arr, fx, fy, k)
+            end
+        end
+    end
+    return nothing
+end
+
+function _restrict_pop_cpu!(c_arr, f_arr, h_c::Int, h_f::Int, starts::NTuple{3, Int}, spans::NTuple{3, Int}, n_last::Int)
+    nx, ny, nz = spans
+    s1 = h_c + starts[1] - 1
+    s2 = h_c + starts[2] - 1
+    s3 = h_c + starts[3] - 1
+    @_cpu_batch for iz in 1:nz
+        cz = s3 + iz
+        fz = h_f + 2 * (iz - 1) + 1
+        @inbounds for iy in 1:ny
+            cy = s2 + iy
+            fy = h_f + 2 * (iy - 1) + 1
+            for ix in 1:nx
+                cx = s1 + ix
+                fx = h_f + 2 * (ix - 1) + 1
+                for k in 1:n_last
+                    c_arr[cx, cy, cz, k] = _avg_3d_block(f_arr, fx, fy, fz, k)
+                end
+            end
+        end
+    end
+    return nothing
+end
+
 function _launch_restrict_pop!(
         c_arr, f_arr, h_c::Int, h_f::Int, starts::NTuple{D, Int}, spans::NTuple{D, Int},
         n_last::Int, backend, use_ka::Bool,
     ) where {D}
     if !use_ka && backend isa CPU && c_arr isa Array
-        for ci in CartesianIndices(spans)
-            rel = Tuple(ci)
-            c_idx = ntuple(d -> h_c + starts[d] - 1 + rel[d], Val(D))
-            f_idx = ntuple(d -> h_f + 2 * (rel[d] - 1) + 1, Val(D))
-            @inbounds for k in 1:n_last
-                c_arr[c_idx..., k] = _avg_block(f_arr, f_idx, k)
-            end
-        end
+        _restrict_pop_cpu!(c_arr, f_arr, h_c, h_f, starts, spans, n_last)
     else
         _restrict_pop_kernel!(backend)(
             c_arr, f_arr, h_c, h_f, starts, n_last; ndrange = spans,
         )
         synchronize(backend)
+    end
+    return nothing
+end
+
+function _restrict_pop_iso_cpu!(
+        c_arr, c_rho, c_u, lat::VelocitySet{1, Q, FT}, tau_c::FT, F_c::SVector{1, FT}, use_force::Bool,
+        h_c::Int, starts::NTuple{1, Int}, spans::NTuple{1, Int},
+    ) where {Q, FT}
+    nx = spans[1]
+    s1 = h_c + starts[1] - 1
+    @inbounds for ix in 1:nx
+        cx = s1 + ix
+        rho = c_rho[cx]
+        u_vec = SVector{1, FT}(c_u[cx, 1])
+        S_c = _strain_rate_at_cell(c_u, (cx,), FT)
+        for q in 1:Q
+            c_arr[cx, q] = _eval_post_iso_q(lat, q, rho, u_vec, S_c, tau_c, F_c, use_force)
+        end
+    end
+    return nothing
+end
+
+function _restrict_pop_iso_cpu!(
+        c_arr, c_rho, c_u, lat::VelocitySet{2, Q, FT}, tau_c::FT, F_c::SVector{2, FT}, use_force::Bool,
+        h_c::Int, starts::NTuple{2, Int}, spans::NTuple{2, Int},
+    ) where {Q, FT}
+    nx, ny = spans
+    s1 = h_c + starts[1] - 1
+    s2 = h_c + starts[2] - 1
+    @_cpu_batch for iy in 1:ny
+        cy = s2 + iy
+        @inbounds for ix in 1:nx
+            cx = s1 + ix
+            rho = c_rho[cx, cy]
+            u_vec = SVector{2, FT}(c_u[cx, cy, 1], c_u[cx, cy, 2])
+            S_c = _strain_rate_at_cell(c_u, (cx, cy), FT)
+            for q in 1:Q
+                c_arr[cx, cy, q] = _eval_post_iso_q(lat, q, rho, u_vec, S_c, tau_c, F_c, use_force)
+            end
+        end
+    end
+    return nothing
+end
+
+function _restrict_pop_iso_cpu!(
+        c_arr, c_rho, c_u, lat::VelocitySet{3, Q, FT}, tau_c::FT, F_c::SVector{3, FT}, use_force::Bool,
+        h_c::Int, starts::NTuple{3, Int}, spans::NTuple{3, Int},
+    ) where {Q, FT}
+    nx, ny, nz = spans
+    s1 = h_c + starts[1] - 1
+    s2 = h_c + starts[2] - 1
+    s3 = h_c + starts[3] - 1
+    @_cpu_batch for iz in 1:nz
+        cz = s3 + iz
+        @inbounds for iy in 1:ny
+            cy = s2 + iy
+            for ix in 1:nx
+                cx = s1 + ix
+                rho = c_rho[cx, cy, cz]
+                u_vec = SVector{3, FT}(c_u[cx, cy, cz, 1], c_u[cx, cy, cz, 2], c_u[cx, cy, cz, 3])
+                S_c = _strain_rate_at_cell(c_u, (cx, cy, cz), FT)
+                for q in 1:Q
+                    c_arr[cx, cy, cz, q] = _eval_post_iso_q(lat, q, rho, u_vec, S_c, tau_c, F_c, use_force)
+                end
+            end
+        end
     end
     return nothing
 end
@@ -1113,28 +1556,7 @@ function _launch_restrict_pop_iso!(
         h_c::Int, starts::NTuple{D, Int}, spans::NTuple{D, Int}, backend, use_ka::Bool,
     ) where {D, Q, FT}
     if !use_ka && backend isa CPU && c_arr isa Array
-        for ci in CartesianIndices(spans)
-            rel = Tuple(ci)
-            c_idx = ntuple(d -> h_c + starts[d] - 1 + rel[d], Val(D))
-            @inbounds begin
-                rho = c_rho[c_idx...]
-                u_vec = if D == 1
-                    SVector{1, FT}(c_u[c_idx[1], 1])
-                elseif D == 2
-                    SVector{2, FT}(c_u[c_idx[1], c_idx[2], 1], c_u[c_idx[1], c_idx[2], 2])
-                else
-                    SVector{3, FT}(
-                        c_u[c_idx[1], c_idx[2], c_idx[3], 1],
-                        c_u[c_idx[1], c_idx[2], c_idx[3], 2],
-                        c_u[c_idx[1], c_idx[2], c_idx[3], 3],
-                    )
-                end
-                S_c = _strain_rate_at_cell(c_u, c_idx, FT)
-                for q in 1:Q
-                    c_arr[c_idx..., q] = _eval_post_iso_q(lat, q, rho, u_vec, S_c, tau_c, F_c, use_force)
-                end
-            end
-        end
+        _restrict_pop_iso_cpu!(c_arr, c_rho, c_u, lat, tau_c, F_c, use_force, h_c, starts, spans)
     else
         _restrict_pop_iso_kernel!(backend)(
             c_arr, c_rho, c_u, lat, tau_c, F_c, use_force, h_c, starts; ndrange = spans,
@@ -1144,24 +1566,196 @@ function _launch_restrict_pop_iso!(
     return nothing
 end
 
+function _restrict_mag_cpu!(c_arr, f_arr, h_c::Int, h_f::Int, starts::NTuple{1, Int}, spans::NTuple{1, Int}, n1::Int, n2::Int)
+    nx = spans[1]
+    s1 = h_c + starts[1] - 1
+    @inbounds for ix in 1:nx
+        cx = s1 + ix
+        fx = h_f + 2 * (ix - 1) + 1
+        for a in 1:n2, k in 1:n1
+            c_arr[cx, k, a] = _avg_block(f_arr, (fx,), k, a)
+        end
+    end
+    return nothing
+end
+
+function _restrict_mag_cpu!(c_arr, f_arr, h_c::Int, h_f::Int, starts::NTuple{2, Int}, spans::NTuple{2, Int}, n1::Int, n2::Int)
+    nx, ny = spans
+    s1 = h_c + starts[1] - 1
+    s2 = h_c + starts[2] - 1
+    @_cpu_batch for iy in 1:ny
+        cy = s2 + iy
+        fy = h_f + 2 * (iy - 1) + 1
+        @inbounds for ix in 1:nx
+            cx = s1 + ix
+            fx = h_f + 2 * (ix - 1) + 1
+            for a in 1:n2, k in 1:n1
+                c_arr[cx, cy, k, a] = _avg_2d_block(f_arr, fx, fy, k, a)
+            end
+        end
+    end
+    return nothing
+end
+
+function _restrict_mag_cpu!(c_arr, f_arr, h_c::Int, h_f::Int, starts::NTuple{3, Int}, spans::NTuple{3, Int}, n1::Int, n2::Int)
+    nx, ny, nz = spans
+    s1 = h_c + starts[1] - 1
+    s2 = h_c + starts[2] - 1
+    s3 = h_c + starts[3] - 1
+    @_cpu_batch for iz in 1:nz
+        cz = s3 + iz
+        fz = h_f + 2 * (iz - 1) + 1
+        @inbounds for iy in 1:ny
+            cy = s2 + iy
+            fy = h_f + 2 * (iy - 1) + 1
+            for ix in 1:nx
+                cx = s1 + ix
+                fx = h_f + 2 * (ix - 1) + 1
+                for a in 1:n2, k in 1:n1
+                    c_arr[cx, cy, cz, k, a] = _avg_3d_block(f_arr, fx, fy, fz, k, a)
+                end
+            end
+        end
+    end
+    return nothing
+end
+
 function _launch_restrict_mag!(
         c_arr, f_arr, h_c::Int, h_f::Int, starts::NTuple{D, Int}, spans::NTuple{D, Int},
         n1::Int, n2::Int, backend, use_ka::Bool,
     ) where {D}
     if !use_ka && backend isa CPU && c_arr isa Array
-        for ci in CartesianIndices(spans)
-            rel = Tuple(ci)
-            c_idx = ntuple(d -> h_c + starts[d] - 1 + rel[d], Val(D))
-            f_idx = ntuple(d -> h_f + 2 * (rel[d] - 1) + 1, Val(D))
-            @inbounds for a in 1:n2, k in 1:n1
-                c_arr[c_idx..., k, a] = _avg_block(f_arr, f_idx, k, a)
-            end
-        end
+        _restrict_mag_cpu!(c_arr, f_arr, h_c, h_f, starts, spans, n1, n2)
     else
         _restrict_mag_kernel!(backend)(
             c_arr, f_arr, h_c, h_f, starts, n1, n2; ndrange = spans,
         )
         synchronize(backend)
+    end
+    return nothing
+end
+
+@inline function _restrict_fields_cell!(
+        c_rho, c_u, c_p, c_T, c_E, c_B, c_B0, c_psi,
+        f_rho, f_u, f_p, f_T, f_E, f_B, f_psi,
+        c_idx::NTuple{D, Int}, f_idx::NTuple{D, Int},
+        C::Int, is_comp::Bool, has_mhd::Bool, split_b0::Bool, has_psi::Bool,
+        gamma::FT, inv_R::FT, inv_mu0::FT, p_floor::FT,
+    ) where {D, FT}
+    @inbounds begin
+        rho_c = _avg_block(f_rho, f_idx)
+        c_rho[c_idx...] = rho_c
+        inv_rho_c = rho_c > FT(1.0e-30) ? (one(FT) / rho_c) : zero(FT)
+        u2 = zero(FT)
+        for a in 1:C
+            ua = _mass_weighted_u(f_rho, f_u, f_idx, a, inv_rho_c)
+            c_u[c_idx..., a] = ua
+            u2 += ua * ua
+        end
+        B2 = zero(FT)
+        if has_mhd
+            for a in 1:C
+                ba = _avg_block(f_B, f_idx, a)
+                c_B[c_idx..., a] = ba
+                bt = split_b0 ? (ba + c_B0[c_idx..., a]) : ba
+                B2 += bt * bt
+            end
+        end
+        if has_psi
+            c_psi[c_idx...] = _avg_block(f_psi, f_idx)
+        end
+        if is_comp
+            E_c = _avg_block(f_E, f_idx)
+            c_E[c_idx...] = E_c
+            p_val = max((gamma - one(FT)) * (E_c - FT(0.5) * rho_c * u2 - FT(0.5) * inv_mu0 * B2), p_floor)
+            c_p[c_idx...] = p_val
+            c_T[c_idx...] = p_val * inv_rho_c * inv_R
+        elseif length(c_p) > 0
+            c_p[c_idx...] = _avg_block(f_p, f_idx)
+        end
+    end
+    return nothing
+end
+
+function _restrict_fields_cpu!(
+        cf, ff, h_c::Int, h_f::Int, starts::NTuple{1, Int}, spans::NTuple{1, Int},
+        C::Int, is_comp::Bool, has_mhd::Bool, split_b0::Bool, has_psi::Bool,
+        gamma::FT, inv_R::FT, inv_mu0::FT, p_floor::FT,
+    ) where {FT}
+    nx = spans[1]
+    s1 = h_c + starts[1] - 1
+    c_rho = cf.rho; c_u = cf.u; c_p = cf.p; c_T = cf.T; c_E = cf.E_tot; c_B = cf.B; c_B0 = cf.B0; c_psi = cf.psi
+    f_rho = ff.rho; f_u = ff.u; f_p = ff.p; f_T = ff.T; f_E = ff.E_tot; f_B = ff.B; f_psi = ff.psi
+    for ix in 1:nx
+        _restrict_fields_cell!(
+            c_rho, c_u, c_p, c_T, c_E, c_B, c_B0, c_psi,
+            f_rho, f_u, f_p, f_T, f_E, f_B, f_psi,
+            (s1 + ix,), (h_f + 2 * (ix - 1) + 1,),
+            C, is_comp, has_mhd, split_b0, has_psi, gamma, inv_R, inv_mu0, p_floor,
+        )
+    end
+    return nothing
+end
+
+function _restrict_fields_cpu!(
+        cf, ff, h_c::Int, h_f::Int, starts::NTuple{2, Int}, spans::NTuple{2, Int},
+        C::Int, is_comp::Bool, has_mhd::Bool, split_b0::Bool, has_psi::Bool,
+        gamma::FT, inv_R::FT, inv_mu0::FT, p_floor::FT,
+    ) where {FT}
+    nx, ny = spans
+    s1 = h_c + starts[1] - 1
+    s2 = h_c + starts[2] - 1
+    flags = (is_comp, has_mhd, split_b0, has_psi)
+    params = (gamma, inv_R, inv_mu0, p_floor)
+    meta = (nx, s1, s2, h_f, C)
+    c_rho = cf.rho; c_u = cf.u; c_p = cf.p; c_T = cf.T; c_E = cf.E_tot; c_B = cf.B; c_B0 = cf.B0; c_psi = cf.psi
+    f_rho = ff.rho; f_u = ff.u; f_p = ff.p; f_T = ff.T; f_E = ff.E_tot; f_B = ff.B; f_psi = ff.psi
+    @_cpu_batch for iy in 1:ny
+        cy = meta[3] + iy
+        fy = meta[4] + 2 * (iy - 1) + 1
+        for ix in 1:meta[1]
+            _restrict_fields_cell!(
+                c_rho, c_u, c_p, c_T, c_E, c_B, c_B0, c_psi,
+                f_rho, f_u, f_p, f_T, f_E, f_B, f_psi,
+                (meta[2] + ix, cy), (meta[4] + 2 * (ix - 1) + 1, fy),
+                meta[5], flags[1], flags[2], flags[3], flags[4],
+                params[1], params[2], params[3], params[4],
+            )
+        end
+    end
+    return nothing
+end
+
+function _restrict_fields_cpu!(
+        cf, ff, h_c::Int, h_f::Int, starts::NTuple{3, Int}, spans::NTuple{3, Int},
+        C::Int, is_comp::Bool, has_mhd::Bool, split_b0::Bool, has_psi::Bool,
+        gamma::FT, inv_R::FT, inv_mu0::FT, p_floor::FT,
+    ) where {FT}
+    nx, ny, nz = spans
+    s1 = h_c + starts[1] - 1
+    s2 = h_c + starts[2] - 1
+    s3 = h_c + starts[3] - 1
+    flags = (is_comp, has_mhd, split_b0, has_psi)
+    params = (gamma, inv_R, inv_mu0, p_floor)
+    meta = (nx, ny, s1, s2, s3, h_f, C)
+    c_rho = cf.rho; c_u = cf.u; c_p = cf.p; c_T = cf.T; c_E = cf.E_tot; c_B = cf.B; c_B0 = cf.B0; c_psi = cf.psi
+    f_rho = ff.rho; f_u = ff.u; f_p = ff.p; f_T = ff.T; f_E = ff.E_tot; f_B = ff.B; f_psi = ff.psi
+    @_cpu_batch for iz in 1:nz
+        cz = meta[5] + iz
+        fz = meta[6] + 2 * (iz - 1) + 1
+        for iy in 1:meta[2]
+            cy = meta[4] + iy
+            fy = meta[6] + 2 * (iy - 1) + 1
+            for ix in 1:meta[1]
+                _restrict_fields_cell!(
+                    c_rho, c_u, c_p, c_T, c_E, c_B, c_B0, c_psi,
+                    f_rho, f_u, f_p, f_T, f_E, f_B, f_psi,
+                    (meta[3] + ix, cy, cz), (meta[6] + 2 * (ix - 1) + 1, fy, fz),
+                    meta[7], flags[1], flags[2], flags[3], flags[4],
+                    params[1], params[2], params[3], params[4],
+                )
+            end
+        end
     end
     return nothing
 end
@@ -1204,43 +1798,10 @@ function restrict_to_coarse!(
     inv_mu0 = coarse_sim.inv_mu0
 
     if !use_ka && be isa CPU && cf.rho isa Array
-        for ci in CartesianIndices(spans)
-            rel = Tuple(ci)
-            c_idx = ntuple(d -> h_c + starts[d] - 1 + rel[d], Val(D))
-            f_idx = ntuple(d -> h_f + 2 * (rel[d] - 1) + 1, Val(D))
-            @inbounds begin
-                rho_c = _avg_block(ff.rho, f_idx)
-                cf.rho[c_idx...] = rho_c
-                inv_rho_c = rho_c > FT(1.0e-30) ? (one(FT) / rho_c) : zero(FT)
-                u2 = zero(FT)
-                for a in 1:C
-                    ua = _mass_weighted_u(ff.rho, ff.u, f_idx, a, inv_rho_c)
-                    cf.u[c_idx..., a] = ua
-                    u2 += ua * ua
-                end
-                B2 = zero(FT)
-                if has_mhd
-                    for a in 1:C
-                        ba = _avg_block(ff.B, f_idx, a)
-                        cf.B[c_idx..., a] = ba
-                        bt = split_b0 ? (ba + cf.B0[c_idx..., a]) : ba
-                        B2 += bt * bt
-                    end
-                end
-                if has_psi
-                    cf.psi[c_idx...] = _avg_block(ff.psi, f_idx)
-                end
-                if is_comp
-                    E_c = _avg_block(ff.E_tot, f_idx)
-                    cf.E_tot[c_idx...] = E_c
-                    p_val = max((gamma - one(FT)) * (E_c - FT(0.5) * rho_c * u2 - FT(0.5) * inv_mu0 * B2), p_floor)
-                    cf.p[c_idx...] = p_val
-                    cf.T[c_idx...] = p_val * inv_rho_c * inv_R
-                elseif length(cf.p) > 0
-                    cf.p[c_idx...] = _avg_block(ff.p, f_idx)
-                end
-            end
-        end
+        _restrict_fields_cpu!(
+            cf, ff, h_c, h_f, starts, spans,
+            C, is_comp, has_mhd, split_b0, has_psi, gamma, inv_R, inv_mu0, p_floor,
+        )
     else
         _restrict_fields_kernel!(be)(
             cf.rho, cf.u, cf.p, cf.T, cf.E_tot, cf.B, cf.B0, cf.psi,
@@ -1783,6 +2344,21 @@ uniform grid or an inactive outer MPI rank).
 """
 function finest_level(sim)
     return (sim.fine === nothing || sim.fine isa NestedInactiveLevel) ? sim : finest_level(sim.fine.sim)
+end
+
+"""
+    is_level_active(sim, level::Int) -> Bool
+
+Return `true` if the current rank owns 0-based refinement level `level` (always `true` for
+`level == 0`, and `false` on outer MPI ranks holding a `NestedInactiveLevel` placeholder for
+partial-overlap nested patches). Throws `ArgumentError` if `level < 0` or `level >= num_levels(sim)`.
+"""
+function is_level_active(sim, level::Int)
+    level >= 0 || throw(ArgumentError("Refinement level must be >= 0, got $level"))
+    level < num_levels(sim) || throw(ArgumentError("Requested level $level exceeds num_levels(sim) - 1"))
+    level == 0 && return true
+    sim.fine isa NestedInactiveLevel && return false
+    return is_level_active(sim.fine.sim, level - 1)
 end
 
 end # module NestedRefinement

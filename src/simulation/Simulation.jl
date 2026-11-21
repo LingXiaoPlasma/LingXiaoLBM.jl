@@ -118,6 +118,7 @@ using ..NestedRefinement:
     NestedRefinementConfig,
     build_reflux_register,
     finest_level,
+    num_levels,
     prolongate_ghost_halo!,
     reflux_apply_coarse!,
     reflux_record_coarse!,
@@ -1992,7 +1993,6 @@ function step!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, C, FT, HasM
     if sim.fine === nothing
         return _step_single_level!(sim)
     elseif sim.fine isa NestedInactiveLevel
-        _sync_nested_parent_halos!(sim)
         _step_single_level!(sim)
         _sync_nested_parent_halos!(sim)
         if sim.comp_params === nothing && !HasMHD && sim.dist !== nothing
@@ -2004,18 +2004,19 @@ function step!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, C, FT, HasM
         _sync_nested_parent_halos!(sim)
         return sim
     end
-    _sync_nested_parent_halos!(sim)
-    prolongate_ghost_halo!(sim.fine, sim, zero(FT))
-    reflux_record_coarse!(sim, sim.fine)
-    reflux_record_fine!(sim.fine)
+    @optional_timeit sim.timer "nested_prolong" prolongate_ghost_halo!(sim.fine, sim, zero(FT))
+    @optional_timeit sim.timer "nested_reflux" begin
+        reflux_record_coarse!(sim, sim.fine)
+        reflux_record_fine!(sim.fine)
+    end
     _step_single_level!(sim)
     step!(sim.fine.sim)
     _sync_nested_parent_halos!(sim)
-    prolongate_ghost_halo!(sim.fine, sim, FT(0.5))
-    reflux_record_fine!(sim.fine)
+    @optional_timeit sim.timer "nested_prolong" prolongate_ghost_halo!(sim.fine, sim, FT(0.5))
+    @optional_timeit sim.timer "nested_reflux" reflux_record_fine!(sim.fine)
     step!(sim.fine.sim)
-    restrict_to_coarse!(sim, sim.fine)
-    reflux_apply_coarse!(sim, sim.fine)
+    @optional_timeit sim.timer "nested_restrict" restrict_to_coarse!(sim, sim.fine)
+    @optional_timeit sim.timer "nested_reflux" reflux_apply_coarse!(sim, sim.fine)
     _sync_nested_parent_halos!(sim)
     return sim
 end
@@ -2343,9 +2344,13 @@ end
 function Base.show(io::IO, sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, C, FT, HasMHD, SplitB0}
     n_obs = sim.obstacles === nothing ? 0 : length(sim.obstacles.obstacles)
     comp_flag = sim.comp_params !== nothing
+    n_lvl = num_levels(sim)
+    has_iono = finest_level(sim).ionosphere !== nothing
+    lvl_str = n_lvl > 1 ? ", levels=$n_lvl" : ""
+    iono_str = has_iono ? ", iono=true" : ""
     print(
         io,
-        "Simulation($(D)D$(C)C, $FT, N=$(sim.grid.N), comp=$comp_flag, mhd=$HasMHD, splitB0=$SplitB0, obs=$n_obs, step=$(sim.step), t=$(sim.t))",
+        "Simulation($(D)D$(C)C, $FT, N=$(sim.grid.N), comp=$comp_flag, mhd=$HasMHD, splitB0=$SplitB0, obs=$n_obs$(lvl_str)$(iono_str), step=$(sim.step), t=$(sim.t))",
     )
     return nothing
 end
@@ -2353,9 +2358,13 @@ end
 function Base.show(io::IO, ::MIME"text/plain", sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, C, FT, HasMHD, SplitB0}
     n_obs = sim.obstacles === nothing ? 0 : length(sim.obstacles.obstacles)
     comp_flag = sim.comp_params !== nothing
+    n_lvl = num_levels(sim)
+    has_iono = finest_level(sim).ionosphere !== nothing
+    lvl_str = n_lvl > 1 ? ", levels=$n_lvl" : ""
+    iono_str = has_iono ? ", ionosphere=true" : ""
     print(
         io,
-        "Simulation{$(D)D$(C)C, $FT}(N=$(sim.grid.N), compressible=$comp_flag, mhd=$HasMHD, split_b0=$SplitB0, obstacles=$n_obs, step=$(sim.step), t=$(sim.t))",
+        "Simulation{$(D)D$(C)C, $FT}(N=$(sim.grid.N), compressible=$comp_flag, mhd=$HasMHD, split_b0=$SplitB0, obstacles=$n_obs$(lvl_str)$(iono_str), step=$(sim.step), t=$(sim.t))",
     )
     return nothing
 end
@@ -2364,10 +2373,14 @@ end
     reset_timer!(sim::Simulation)
     reset_timer!(to::TimerOutput)
 
-Reset timing counters on `sim.timer` (no-op if `sim.timer === nothing`) or on `TimerOutput`.
+Reset timing counters on `sim.timer` (recursively across active nested levels; no-op if
+`sim.timer === nothing`) or on `TimerOutput`.
 """
 function TimerOutputs.reset_timer!(sim::Simulation)
     sim.timer === nothing || TimerOutputs.reset_timer!(sim.timer)
+    if sim.fine isa NestedLevel
+        TimerOutputs.reset_timer!(sim.fine.sim)
+    end
     return nothing
 end
 

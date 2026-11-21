@@ -285,13 +285,15 @@ using .NestedRefinement:
     NestedLevel,
     num_levels,
     level_sim,
-    finest_level
+    finest_level,
+    is_level_active
 export NestedBox,
     NestedRefinementConfig,
     NestedLevel,
     num_levels,
     level_sim,
-    finest_level
+    finest_level,
+    is_level_active
 
 include("physics/FieldSplitting.jl")
 using .FieldSplitting:
