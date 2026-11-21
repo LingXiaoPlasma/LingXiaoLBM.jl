@@ -286,4 +286,63 @@ end
         @test maximum(abs, @view(s_cpu.state.fields.B[ir16..., :]) .- @view(s_ka.state.fields.B[ir16..., :])) < 1.0e-12
         @test maximum(abs, @view(s_cpu.state.fields.psi[ir16...]) .- @view(s_ka.state.fields.psi[ir16...])) < 1.0e-12
     end
+
+    @testset "Isothermal MHD Dedner GLM Divergence Cleaning, Parity & Config Guards" begin
+        # Guard: EDMForcing is isothermal-only (both :hermite and :vectorial reject it)
+        @test_throws ArgumentError Simulation(
+            CPU(); dim = 1, N = (16,), compressible = true, forcing_scheme = EDMForcing(),
+        )
+
+        # Non-uniform 2D2C isothermal MHD with an explicit ∇⋅B ≠ 0 perturbation
+        u_iso = x -> (0.04 * sin(2 * pi * x[2]), -0.04 * sin(2 * pi * x[1]))
+        B_div = x -> (
+            0.03 * sin(2 * pi * x[1]) + 0.02 * sin(2 * pi * x[2]),
+            0.03 * sin(2 * pi * x[2]) + 0.02 * sin(4 * pi * x[1]),
+        )
+
+        for coll in (BGKCollision(; tau = 0.6), HRRCollision(; tau = 0.6, sigma = 0.95))
+            rel_noglm = NaN
+            rel_glm = NaN
+            for use_glm in (false, true)
+                s = Simulation(
+                    CPU();
+                    dim = 2, n_comp = 2, N = (32, 32), bounds = ((0.0, 1.0), (0.0, 1.0)),
+                    collision = coll, mhd = true, tau_g = 0.6, glm = use_glm,
+                )
+                init_fields!(s; rho = 1.0, u = u_iso, B = B_div)
+                run_simulation!(s; nsteps = 120)
+                LBM.Boundaries.apply_magnetic_field_bcs!(s.state.fields.B, s.grid, s.bcs, Val(2), CPU())
+                _, _, rel = divergence_B_l2(s.state.fields.B, s.grid)
+                if use_glm
+                    rel_glm = rel
+                    @test maximum(abs, s.state.fields.psi) > 1.0e-5
+                    # Steady-state CPU 0 B heap allocation check
+                    step!(s)
+                    @test (@allocated step!(s)) == 0
+                else
+                    rel_noglm = rel
+                end
+            end
+            @test rel_glm < 0.25 * rel_noglm
+
+            # Machine-precision CPU (Polyester) vs KA parity on isothermal MHD + GLM
+            s_cpu = Simulation(
+                CPU();
+                dim = 2, n_comp = 2, N = (16, 16), bounds = ((0.0, 1.0), (0.0, 1.0)),
+                collision = coll, mhd = true, tau_g = 0.6, glm = true, use_ka_on_cpu = false,
+            )
+            s_ka = Simulation(
+                CPU();
+                dim = 2, n_comp = 2, N = (16, 16), bounds = ((0.0, 1.0), (0.0, 1.0)),
+                collision = coll, mhd = true, tau_g = 0.6, glm = true, use_ka_on_cpu = true,
+            )
+            init_fields!(s_cpu; rho = 1.0, u = u_iso, B = B_div)
+            init_fields!(s_ka; rho = 1.0, u = u_iso, B = B_div)
+            run_simulation!(s_cpu; nsteps = 15)
+            run_simulation!(s_ka; nsteps = 15)
+            ir = interior_ranges(s_cpu.grid)
+            @test maximum(abs, @view(s_cpu.state.fields.B[ir..., :]) .- @view(s_ka.state.fields.B[ir..., :])) < 1.0e-13
+            @test maximum(abs, @view(s_cpu.state.fields.psi[ir...]) .- @view(s_ka.state.fields.psi[ir...])) < 1.0e-13
+        end
+    end
 end

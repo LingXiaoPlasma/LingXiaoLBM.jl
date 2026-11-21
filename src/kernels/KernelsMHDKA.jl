@@ -47,14 +47,19 @@ export step_mhd_ka!,
         vmhd::Val{HasMHD},
         vsplit::Val{SplitB0},
         @Const(solid_mask),
-    ) where {D, Q, Qt, Qm, FT, C, HasMHD, SplitB0}
+        psi_arr,
+        tau_psi::FT,
+        glm_ch2::FT,
+        d_psi_half::FT,
+        vglm::Val{HasGLM},
+    ) where {D, Q, Qt, Qm, FT, C, HasMHD, SplitB0, HasGLM}
     I_int = @index(Global, Cartesian)
     I = _offset_ci(I_int, halo)
     _cell_pull_collide_mhd!(
         f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src,
         rho_arr, u_arr, p_arr, B_arr, B0_arr, I,
         lat, lat_t, lat_m, coll, tau_g, inv_mu0, forcing, scheme, les,
-        vc, vmhd, vsplit, solid_mask,
+        vc, vmhd, vsplit, solid_mask, zero(FT), psi_arr, tau_psi, glm_ch2, d_psi_half, vglm,
     )
 end
 
@@ -79,13 +84,16 @@ end
         vc::Val{C},
         vmhd::Val{HasMHD},
         @Const(solid_mask),
-    ) where {D, Q, Qt, Qm, FT, C, HasMHD}
+        psi_arr,
+        d_psi_half::FT,
+        vglm::Val{HasGLM},
+    ) where {D, Q, Qt, Qm, FT, C, HasMHD, HasGLM}
     I_int = @index(Global, Cartesian)
     I = _offset_ci(I_int, halo)
     _cell_hrr_pull_moments_mhd!(
         f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src,
         rho_arr, u_arr, p_arr, B_arr, I,
-        lat, lat_t, lat_m, forcing, vc, vmhd, solid_mask,
+        lat, lat_t, lat_m, forcing, vc, vmhd, solid_mask, psi_arr, d_psi_half, vglm,
     )
 end
 
@@ -115,13 +123,18 @@ end
         vsplit::Val{SplitB0},
         @Const(solid_mask),
         hall_di::FT,
-    ) where {D, Q, Qt, Qm, FT, C, HasMHD, SplitB0}
+        psi_arr,
+        tau_psi::FT,
+        glm_ch2::FT,
+        d_psi_half::FT,
+        vglm::Val{HasGLM},
+    ) where {D, Q, Qt, Qm, FT, C, HasMHD, SplitB0, HasGLM}
     I_int = @index(Global, Cartesian)
     I = _offset_ci(I_int, halo)
     _cell_hrr_collide_mhd!(
         f_dst, phi1_dst, phi2_dst, g_dst, rho_arr, u_arr, p_arr, B_arr, B0_arr, grad_u, I,
         lat, lat_t, lat_m, coll, tau_g, inv_mu0, forcing, scheme, les,
-        vc, vmhd, vsplit, solid_mask, hall_di,
+        vc, vmhd, vsplit, solid_mask, hall_di, psi_arr, tau_psi, glm_ch2, d_psi_half, vglm,
     )
 end
 
@@ -154,13 +167,19 @@ function step_mhd_ka!(
         vmhd::Val{HasMHD},
         vsplit::Val{SplitB0},
         solid_mask = nothing,
-    ) where {D, Q, Qt, Qm, FT, C, HasMHD, SplitB0}
+        psi_arr = nothing,
+        tau_psi::FT = one(FT),
+        glm_ch2::FT = lat_m.cs2,
+        d_psi_half::FT = one(FT),
+        vglm::Val{HasGLM} = Val(false),
+    ) where {D, Q, Qt, Qm, FT, C, HasMHD, SplitB0, HasGLM}
     k = _mhd_pull_collide_kernel!(backend)
     k(
         f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src,
         rho_arr, u_arr, p_arr, B_arr, B0_arr, grid.halo,
         lat, lat_t, lat_m, coll, tau_g, inv_mu0, forcing, scheme, les,
-        vc, vmhd, vsplit, solid_mask; ndrange = grid.N,
+        vc, vmhd, vsplit, solid_mask, psi_arr, tau_psi, glm_ch2, d_psi_half, vglm;
+        ndrange = grid.N,
     )
     synchronize(backend)
     return nothing
@@ -188,12 +207,16 @@ function hrr_pull_moments_mhd_ka!(
         vc::Val{C},
         vmhd::Val{HasMHD},
         solid_mask = nothing,
-    ) where {D, Q, Qt, Qm, FT, C, HasMHD}
+        psi_arr = nothing,
+        d_psi_half::FT = one(FT),
+        vglm::Val{HasGLM} = Val(false),
+    ) where {D, Q, Qt, Qm, FT, C, HasMHD, HasGLM}
     k = _hrr_pull_moments_mhd_kernel!(backend)
     k(
         f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src,
         rho_arr, u_arr, p_arr, B_arr, grid.halo,
-        lat, lat_t, lat_m, forcing, vc, vmhd, solid_mask; ndrange = grid.N,
+        lat, lat_t, lat_m, forcing, vc, vmhd, solid_mask, psi_arr, d_psi_half, vglm;
+        ndrange = grid.N,
     )
     synchronize(backend)
     return nothing
@@ -226,12 +249,18 @@ function hrr_collide_mhd_ka!(
         vsplit::Val{SplitB0},
         solid_mask = nothing,
         hall_di::FT = zero(FT),
-    ) where {D, Q, Qt, Qm, FT, C, HasMHD, SplitB0}
+        psi_arr = nothing,
+        tau_psi::FT = one(FT),
+        glm_ch2::FT = lat_m.cs2,
+        d_psi_half::FT = one(FT),
+        vglm::Val{HasGLM} = Val(false),
+    ) where {D, Q, Qt, Qm, FT, C, HasMHD, SplitB0, HasGLM}
     k = _hrr_collide_mhd_kernel!(backend)
     k(
         f_dst, phi1_dst, phi2_dst, g_dst, rho_arr, u_arr, p_arr, B_arr, B0_arr, grad_u,
         grid.halo, lat, lat_t, lat_m, coll, tau_g, inv_mu0, forcing, scheme, les,
-        vc, vmhd, vsplit, solid_mask, hall_di; ndrange = grid.N,
+        vc, vmhd, vsplit, solid_mask, hall_di, psi_arr, tau_psi, glm_ch2, d_psi_half, vglm;
+        ndrange = grid.N,
     )
     synchronize(backend)
     return nothing

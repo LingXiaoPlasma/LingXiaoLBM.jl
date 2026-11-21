@@ -204,6 +204,9 @@ mutable struct Simulation{
     tau_g::FT
     inv_mu0::FT
     hall_di::FT
+    tau_psi::FT
+    glm_ch2::FT
+    glm_damping::FT
     comp_params::CompParams
     units::UnitsT
     backend::Backend
@@ -356,12 +359,14 @@ function Simulation(
     tau_v_val = FT(tau_v)
     tau_v_val > FT(0.5) || throw(ArgumentError("tau_v must be > 0.5, got $tau_v_val"))
     tau_v_val <= FT(tau_max) || throw(ArgumentError("tau_v ($tau_v_val) must be <= tau_max ($tau_max)"))
+    if compressible
+        forcing_scheme isa GuoForcing || throw(
+            ArgumentError("compressible=true supports GuoForcing() only, got $(typeof(forcing_scheme))"),
+        )
+    end
     if is_vec
         les isa NoTurbulenceModel || throw(
             ArgumentError("compressible_scheme=:vectorial does not support subgrid LES ($(typeof(les))); use NoTurbulenceModel()"),
-        )
-        forcing_scheme isa GuoForcing || throw(
-            ArgumentError("compressible_scheme=:vectorial supports GuoForcing() only, got $(typeof(forcing_scheme))"),
         )
     end
     boris_inv_cA2_val = if boris_cA !== nothing
@@ -636,6 +641,15 @@ function Simulation(
         nothing
     end
 
+    if tau_psi !== nothing
+        FT(tau_psi) > FT(0.5) || throw(ArgumentError("tau_psi must be > 0.5, got $tau_psi"))
+    end
+    ch_default = (D <= 2 ? FT(0.45) : FT(0.38)) * sqrt(lat_m.cs2)
+    ch_val = glm_ch === nothing ? ch_default : FT(glm_ch)
+    glm_ch2_val = ch_val * ch_val
+    glm_damping_val = use_glm ? exp(-FT(glm_alpha) * ch_val) : one(FT)
+    tau_psi_iso_val = tau_psi === nothing ? tau_g_val : FT(tau_psi)
+
     cparams = if compressible
         gamma_val = FT(gamma)
         gamma_val > one(FT) || throw(ArgumentError("gamma must be > 1, got $gamma_val"))
@@ -646,13 +660,7 @@ function Simulation(
         mu_0_val = mu_visc === nothing ? (R_val * (tau_f_val - FT(0.5))) : FT(mu_visc)
         tau_h_val = FT(0.5) + (tau_f_val - FT(0.5)) / pr_val
         sigma_val = coll isa HRRCollision ? FT(coll.sigma) : FT(0.98)
-        if tau_psi !== nothing
-            FT(tau_psi) > FT(0.5) || throw(ArgumentError("tau_psi must be > 0.5, got $tau_psi"))
-        end
-        ch_default = (D <= 2 ? FT(0.45) : FT(0.38)) * sqrt(lat_m.cs2)
-        ch_val = glm_ch === nothing ? ch_default : FT(glm_ch)
         tau_psi_val = tau_psi === nothing ? zero(FT) : FT(tau_psi)
-        d_psi = use_glm ? exp(-FT(glm_alpha) * ch_val) : one(FT)
         c_hyper_val = if c_hyper !== nothing
             v = FT(c_hyper)
             v >= zero(FT) || throw(ArgumentError("c_hyper must be >= 0, got $v"))
@@ -690,8 +698,8 @@ function Simulation(
             hall_di = hall_di_val,
             rho_floor = FT(rho_floor),
             p_floor = FT(p_floor),
-            glm_ch2 = ch_val * ch_val,
-            glm_damping = d_psi,
+            glm_ch2 = glm_ch2_val,
+            glm_damping = glm_damping_val,
             chi_th = FT(chi_th),
             chi_sat = FT(chi_sat),
             c_art_bulk = FT(c_art_bulk),
@@ -1007,6 +1015,9 @@ function Simulation(
         tau_g_val,
         inv_mu0_val,
         hall_di_val,
+        tau_psi_iso_val,
+        glm_ch2_val,
+        glm_damping_val,
         cparams,
         units_resolved,
         backend,
@@ -1061,6 +1072,7 @@ end
         !isempty(rho) && exchange_halos!(rho, ex, part, comm, backend; use_ka = use_ka, tag_base = 520)
         !isempty(p) && exchange_halos!(p, ex, part, comm, backend; use_ka = use_ka, tag_base = 530)
         HasMHD && !isempty(B) && exchange_halos!(B, ex, part, comm, backend; use_ka = use_ka, tag_base = 560)
+        HasMHD && !isempty(psi) && exchange_halos!(psi, ex, part, comm, backend; use_ka = use_ka, tag_base = 570)
     end
     return nothing
 end
@@ -1246,7 +1258,7 @@ function init_fields!(
     T_host = is_comp ? (is_host ? fields.T : zeros(FT, size(fields.T)...)) : zeros(FT, ntuple(_ -> 0, D)...)
     E_host = is_comp ? (is_host ? fields.E_tot : zeros(FT, size(fields.E_tot)...)) : zeros(FT, ntuple(_ -> 0, D)...)
     B_host = HasMHD ? (is_host ? fields.B : zeros(FT, size(fields.B)...)) : zeros(FT, ntuple(_ -> 0, D)..., C)
-    has_glm = HasMHD && is_comp && !isempty(fields.psi)
+    has_glm = HasMHD && !isempty(fields.psi)
     psi_host = has_glm ? (is_host ? fields.psi : zeros(FT, size(fields.psi)...)) : zeros(FT, ntuple(_ -> 0, D)...)
 
     phi1_src = (C - D >= 1 && sim.state.phi !== nothing) ? active_src(sim.state.phi[1], sim.parity) : nothing
@@ -1406,9 +1418,10 @@ function init_fields!(
             if has_glm
                 psi_val = is_sol ? zero(FT) : (psi isa Function ? FT(psi(x)) : FT(psi))
                 _write_scalar!(psi_host, I, psi_val)
+                u0_mag = is_comp ? cparams.U0_ft : zero(SVector{D, FT})
                 g_eq_vecs = ntuple(
                     k -> equilibrium_magnetic_glm(
-                        lat_m, k, u_tilde, B_val, B_tot, psi_val, cparams.glm_ch2, cparams.U0_ft, Val(C + 1),
+                        lat_m, k, u_tilde, B_val, B_tot, psi_val, sim.glm_ch2, u0_mag, Val(C + 1),
                     ),
                     Val(Qm),
                 )
@@ -1509,7 +1522,7 @@ function init_fields!(
         apply_magnetic_bcs!(
             g_src, grid, lat_m, sim.bcs, Val(C), sim.backend;
             use_ka = sim.use_ka_on_cpu,
-            ch2 = is_comp ? cparams.glm_ch2 : lat_m.cs2,
+            ch2 = sim.glm_ch2,
             u_shift = is_comp ? cparams.U0_ft : zero(SVector{C, FT}),
             B0_arr = (HasMHD && SplitB0) ? fields.B0 : nothing,
         )
@@ -2183,7 +2196,8 @@ function _step_single_level!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
             end
             if HasMHD && g_src !== nothing
                 apply_magnetic_bcs!(
-                    g_src, grid, lat_m, sim.bcs, vc, sim.backend; use_ka = sim.use_ka_on_cpu
+                    g_src, grid, lat_m, sim.bcs, vc, sim.backend;
+                    use_ka = sim.use_ka_on_cpu, ch2 = sim.glm_ch2,
                 )
             end
             if obs !== nothing
@@ -2206,20 +2220,40 @@ function _step_single_level!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
         end
 
         has_hall = HasMHD && sim.hall_di > zero(FT)
+        has_glm = HasMHD && !isempty(fields.psi)
+        d_psi_half = has_glm ? sqrt(sim.glm_damping) : one(FT)
         if sim.collision isa HRRCollision || has_hall
             @optional_timeit sim.timer "hrr_pull_moments_mhd" begin
                 if use_cpu_fast
-                    hrr_pull_moments_mhd_cpu!(
-                        f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src,
-                        fields.rho, fields.u, fields.p, fields.B,
-                        grid, lat, lat_t, lat_m, sim.forcing, vc, vmhd, solid_mask,
-                    )
+                    if has_glm
+                        hrr_pull_moments_mhd_cpu!(
+                            f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src,
+                            fields.rho, fields.u, fields.p, fields.B,
+                            grid, lat, lat_t, lat_m, sim.forcing, vc, vmhd, solid_mask,
+                            fields.psi, d_psi_half, Val(true),
+                        )
+                    else
+                        hrr_pull_moments_mhd_cpu!(
+                            f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src,
+                            fields.rho, fields.u, fields.p, fields.B,
+                            grid, lat, lat_t, lat_m, sim.forcing, vc, vmhd, solid_mask,
+                        )
+                    end
                 else
-                    hrr_pull_moments_mhd_ka!(
-                        sim.backend, f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src,
-                        fields.rho, fields.u, fields.p, fields.B,
-                        grid, lat, lat_t, lat_m, sim.forcing, vc, vmhd, solid_mask,
-                    )
+                    if has_glm
+                        hrr_pull_moments_mhd_ka!(
+                            sim.backend, f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src,
+                            fields.rho, fields.u, fields.p, fields.B,
+                            grid, lat, lat_t, lat_m, sim.forcing, vc, vmhd, solid_mask,
+                            fields.psi, d_psi_half, Val(true),
+                        )
+                    else
+                        hrr_pull_moments_mhd_ka!(
+                            sim.backend, f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src,
+                            fields.rho, fields.u, fields.p, fields.B,
+                            grid, lat, lat_t, lat_m, sim.forcing, vc, vmhd, solid_mask,
+                        )
+                    end
                 end
             end
             @optional_timeit sim.timer "hrr_grad_u" begin
@@ -2262,37 +2296,77 @@ function _step_single_level!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
             end
             @optional_timeit sim.timer "hrr_collide_mhd" begin
                 if use_cpu_fast
-                    hrr_collide_mhd_cpu!(
-                        f_dst, phi1_dst, phi2_dst, g_dst,
-                        fields.rho, fields.u, fields.p, fields.B, fields.B0, sim.work.grad_u,
-                        grid, lat, lat_t, lat_m, sim.collision, tau_g, inv_mu0,
-                        sim.forcing, sim.forcing_scheme, sim.les, vc, vmhd, vsplit, solid_mask, sim.hall_di,
-                    )
+                    if has_glm
+                        hrr_collide_mhd_cpu!(
+                            f_dst, phi1_dst, phi2_dst, g_dst,
+                            fields.rho, fields.u, fields.p, fields.B, fields.B0, sim.work.grad_u,
+                            grid, lat, lat_t, lat_m, sim.collision, tau_g, inv_mu0,
+                            sim.forcing, sim.forcing_scheme, sim.les, vc, vmhd, vsplit, solid_mask, sim.hall_di,
+                            fields.psi, sim.tau_psi, sim.glm_ch2, d_psi_half, Val(true),
+                        )
+                    else
+                        hrr_collide_mhd_cpu!(
+                            f_dst, phi1_dst, phi2_dst, g_dst,
+                            fields.rho, fields.u, fields.p, fields.B, fields.B0, sim.work.grad_u,
+                            grid, lat, lat_t, lat_m, sim.collision, tau_g, inv_mu0,
+                            sim.forcing, sim.forcing_scheme, sim.les, vc, vmhd, vsplit, solid_mask, sim.hall_di,
+                        )
+                    end
                 else
-                    hrr_collide_mhd_ka!(
-                        sim.backend, f_dst, phi1_dst, phi2_dst, g_dst,
-                        fields.rho, fields.u, fields.p, fields.B, fields.B0, sim.work.grad_u,
-                        grid, lat, lat_t, lat_m, sim.collision, tau_g, inv_mu0,
-                        sim.forcing, sim.forcing_scheme, sim.les, vc, vmhd, vsplit, solid_mask, sim.hall_di,
-                    )
+                    if has_glm
+                        hrr_collide_mhd_ka!(
+                            sim.backend, f_dst, phi1_dst, phi2_dst, g_dst,
+                            fields.rho, fields.u, fields.p, fields.B, fields.B0, sim.work.grad_u,
+                            grid, lat, lat_t, lat_m, sim.collision, tau_g, inv_mu0,
+                            sim.forcing, sim.forcing_scheme, sim.les, vc, vmhd, vsplit, solid_mask, sim.hall_di,
+                            fields.psi, sim.tau_psi, sim.glm_ch2, d_psi_half, Val(true),
+                        )
+                    else
+                        hrr_collide_mhd_ka!(
+                            sim.backend, f_dst, phi1_dst, phi2_dst, g_dst,
+                            fields.rho, fields.u, fields.p, fields.B, fields.B0, sim.work.grad_u,
+                            grid, lat, lat_t, lat_m, sim.collision, tau_g, inv_mu0,
+                            sim.forcing, sim.forcing_scheme, sim.les, vc, vmhd, vsplit, solid_mask, sim.hall_di,
+                        )
+                    end
                 end
             end
         else
             @optional_timeit sim.timer "pull_collide_mhd" begin
                 if use_cpu_fast
-                    step_mhd_cpu!(
-                        f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src,
-                        fields.rho, fields.u, fields.p, fields.B, fields.B0,
-                        grid, lat, lat_t, lat_m, sim.collision, tau_g, inv_mu0,
-                        sim.forcing, sim.forcing_scheme, sim.les, vc, vmhd, vsplit, solid_mask,
-                    )
+                    if has_glm
+                        step_mhd_cpu!(
+                            f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src,
+                            fields.rho, fields.u, fields.p, fields.B, fields.B0,
+                            grid, lat, lat_t, lat_m, sim.collision, tau_g, inv_mu0,
+                            sim.forcing, sim.forcing_scheme, sim.les, vc, vmhd, vsplit, solid_mask,
+                            fields.psi, sim.tau_psi, sim.glm_ch2, d_psi_half, Val(true),
+                        )
+                    else
+                        step_mhd_cpu!(
+                            f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src,
+                            fields.rho, fields.u, fields.p, fields.B, fields.B0,
+                            grid, lat, lat_t, lat_m, sim.collision, tau_g, inv_mu0,
+                            sim.forcing, sim.forcing_scheme, sim.les, vc, vmhd, vsplit, solid_mask,
+                        )
+                    end
                 else
-                    step_mhd_ka!(
-                        sim.backend, f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src,
-                        fields.rho, fields.u, fields.p, fields.B, fields.B0,
-                        grid, lat, lat_t, lat_m, sim.collision, tau_g, inv_mu0,
-                        sim.forcing, sim.forcing_scheme, sim.les, vc, vmhd, vsplit, solid_mask,
-                    )
+                    if has_glm
+                        step_mhd_ka!(
+                            sim.backend, f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src,
+                            fields.rho, fields.u, fields.p, fields.B, fields.B0,
+                            grid, lat, lat_t, lat_m, sim.collision, tau_g, inv_mu0,
+                            sim.forcing, sim.forcing_scheme, sim.les, vc, vmhd, vsplit, solid_mask,
+                            fields.psi, sim.tau_psi, sim.glm_ch2, d_psi_half, Val(true),
+                        )
+                    else
+                        step_mhd_ka!(
+                            sim.backend, f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src,
+                            fields.rho, fields.u, fields.p, fields.B, fields.B0,
+                            grid, lat, lat_t, lat_m, sim.collision, tau_g, inv_mu0,
+                            sim.forcing, sim.forcing_scheme, sim.les, vc, vmhd, vsplit, solid_mask,
+                        )
+                    end
                 end
             end
         end
