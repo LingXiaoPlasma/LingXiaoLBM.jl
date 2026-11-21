@@ -54,8 +54,9 @@ total energy, and magnetic flux conservation.
 struct NestedRefinementConfig{D}
     levels::Vector{Vector{NestedBox{D}}}
     reflux::Bool
+    repartition::Bool
     function NestedRefinementConfig{D}(
-            levels::Vector{Vector{NestedBox{D}}}, reflux::Bool = true
+            levels::Vector{Vector{NestedBox{D}}}, reflux::Bool = true, repartition::Bool = false
         ) where {D}
         isempty(levels) && throw(ArgumentError("NestedRefinementConfig requires at least one NestedBox"))
         for (k, lv) in enumerate(levels)
@@ -69,7 +70,7 @@ struct NestedRefinementConfig{D}
                 )
             end
         end
-        return new{D}(levels, reflux)
+        return new{D}(levels, reflux, repartition)
     end
 end
 
@@ -89,30 +90,35 @@ function _coerce_level_entry(::Type{Val{D}}, x) where {D}
     throw(ArgumentError("Expected NestedBox{$D} or Tuple of NestedBox{$D}, got $(typeof(x))"))
 end
 
-function NestedRefinementConfig(boxes::AbstractVector{<:NestedBox{D}}; reflux::Bool = true) where {D}
+function NestedRefinementConfig(
+        boxes::AbstractVector{<:NestedBox{D}}; reflux::Bool = true, repartition::Bool = false
+    ) where {D}
     isempty(boxes) && throw(ArgumentError("NestedRefinementConfig requires at least one NestedBox"))
-    return NestedRefinementConfig{D}([NestedBox{D}[b] for b in boxes], reflux)
+    return NestedRefinementConfig{D}([NestedBox{D}[b] for b in boxes], reflux, repartition)
 end
 
-function NestedRefinementConfig(box1::NestedBox{D}, rest...; reflux::Bool = true) where {D}
+function NestedRefinementConfig(
+        box1::NestedBox{D}, rest...; reflux::Bool = true, repartition::Bool = false
+    ) where {D}
     lvls = Vector{NestedBox{D}}[NestedBox{D}[box1]]
     for entry in rest
         push!(lvls, _coerce_level_entry(Val{D}, entry))
     end
-    return NestedRefinementConfig{D}(lvls, reflux)
+    return NestedRefinementConfig{D}(lvls, reflux, repartition)
 end
 
 function NestedRefinementConfig(
-        tup1::Tuple{NestedBox{D}, Vararg{NestedBox{D}}}, rest...; reflux::Bool = true
+        tup1::Tuple{NestedBox{D}, Vararg{NestedBox{D}}}, rest...;
+        reflux::Bool = true, repartition::Bool = false,
     ) where {D}
     lvls = Vector{NestedBox{D}}[NestedBox{D}[b for b in tup1]]
     for entry in rest
         push!(lvls, _coerce_level_entry(Val{D}, entry))
     end
-    return NestedRefinementConfig{D}(lvls, reflux)
+    return NestedRefinementConfig{D}(lvls, reflux, repartition)
 end
 
-function NestedRefinementConfig(::Tuple{}; reflux::Bool = true)
+function NestedRefinementConfig(::Tuple{}; reflux::Bool = true, repartition::Bool = false)
     throw(ArgumentError("NestedRefinementConfig requires at least one NestedBox"))
 end
 
@@ -250,21 +256,25 @@ Runtime child-level container stored in `sim.fine`, holding the `2:1` refined ch
 non-equilibrium rescaling ratios `(tau_ratio, inv_tau_ratio)`, coarse–fine face mask
 `cf_mask`, and optional conservative flux `reflux` register.
 """
-struct NestedLevel{D, SimT, FT <: AbstractFloat, RefluxT}
+struct NestedLevel{D, SimT, FT <: AbstractFloat, RefluxT, RepT}
     sim::SimT
     parent_ranges::NTuple{D, UnitRange{Int}}
     tau_ratio::FT
     inv_tau_ratio::FT
     cf_mask::NTuple{6, Bool}
     reflux::RefluxT
+    repartition::RepT
 end
 
 function NestedLevel{D, SimT, FT}(
         sim::SimT, parent_ranges::NTuple{D, UnitRange{Int}}, tau_ratio::FT, inv_tau_ratio::FT,
         cf_mask::NTuple{6, Bool} = ntuple(_ -> true, 6),
         reflux = nothing,
+        repartition = nothing,
     ) where {D, SimT, FT <: AbstractFloat}
-    return NestedLevel{D, SimT, FT, typeof(reflux)}(sim, parent_ranges, tau_ratio, inv_tau_ratio, cf_mask, reflux)
+    return NestedLevel{D, SimT, FT, typeof(reflux), typeof(repartition)}(
+        sim, parent_ranges, tau_ratio, inv_tau_ratio, cf_mask, reflux, repartition,
+    )
 end
 
 """

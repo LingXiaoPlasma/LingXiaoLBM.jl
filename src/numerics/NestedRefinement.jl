@@ -4,7 +4,7 @@ using Atomix: Atomix
 using KernelAbstractions: @Const, @index, @kernel, CPU, KernelAbstractions, synchronize
 using StaticArrays: SMatrix, SVector
 using ..Collisions: BGKCollision, HRRCollision, MRTCollision, TRTCollision, collision_tau
-using ..DistributedDomain: exchange_halos!
+using ..DistributedDomain: exchange_halos!, mpi_p2p_exchange!
 using ..Distributions:
     MacroscopicFields,
     PopulationBuffer,
@@ -36,5 +36,6 @@ include("nested_refinement/types.jl")
 include("nested_refinement/prolongation.jl")
 include("nested_refinement/restriction.jl")
 include("nested_refinement/reflux.jl")
+include("nested_refinement/repartition.jl")
 
 end # module NestedRefinement

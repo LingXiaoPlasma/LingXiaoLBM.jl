@@ -404,10 +404,25 @@ function init_fields!(
             patch isa NestedLevel && prolongate_ghost_halo!(patch, sim, zero(FT))
         end
     elseif sim.fine !== nothing
-        init_fields!(sim.fine.sim; rho = rho, u = u, p = p, T = T, B = B, psi = psi)
-        restrict_to_coarse!(sim, sim.fine)
-        _sync_nested_parent_halos!(sim)
-        prolongate_ghost_halo!(sim.fine, sim, zero(FT))
+        if sim.fine.repartition !== nothing
+            rep = sim.fine.repartition
+            init_fields!(sim.fine.sim; rho = rho, u = u, p = p, T = T, B = B, psi = psi)
+            repartition_gather_coarse!(rep, sim; include_b0 = true)
+            restrict_to_coarse!(rep.stage, sim.fine)
+            if !is_comp && !HasMHD
+                repartition_sync_stage_u!(rep, sim)
+                restrict_to_coarse!(rep.stage, sim.fine)
+            end
+            repartition_scatter_coarse!(rep, sim; include_reflux = false)
+            _sync_nested_parent_halos!(sim)
+            repartition_gather_coarse!(rep, sim)
+            prolongate_ghost_halo!(sim.fine, rep.stage, zero(FT))
+        else
+            init_fields!(sim.fine.sim; rho = rho, u = u, p = p, T = T, B = B, psi = psi)
+            restrict_to_coarse!(sim, sim.fine)
+            _sync_nested_parent_halos!(sim)
+            prolongate_ghost_halo!(sim.fine, sim, zero(FT))
+        end
     end
     return sim
 end

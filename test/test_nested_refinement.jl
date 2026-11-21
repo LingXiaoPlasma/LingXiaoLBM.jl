@@ -1144,4 +1144,66 @@ using LBM
             end
         end
     end
+
+    @testset "Repartitioned All-Ranks Fine-Level MPI Load Balancing (repartition=true)" begin
+        rho_fn = x -> 1.0 + 0.15 * exp(-((x[1] - 0.5)^2 + (x[2] - 0.375)^2) / 0.02)
+        u_fn = x -> (0.04 * sin(2 * pi * x[2] / 0.75), -0.03 * cos(2 * pi * x[1]))
+        B_fn = x -> (0.02 * sin(2 * pi * x[2] / 0.75), 0.02 * sin(2 * pi * x[1]))
+        box_c = NestedBox((11:22, 6:19))
+
+        # 1) 4-rank (4, 1) with central box (normally leaves ranks 0 & 3 idle):
+        #    repartition=true distributes fine box across all 4 ranks with exact serial parity & reflux conservation
+        for is_vec in (false, true)
+            ref_ser = NestedRefinementConfig(box_c; reflux = is_vec, repartition = false)
+            ref_rep = NestedRefinementConfig(box_c; reflux = is_vec, repartition = true)
+            kw = is_vec ?
+                (mhd = true, tau_g = 0.7, compressible = true, compressible_scheme = :vectorial, tau_v = 0.65, gamma = 5 / 3) :
+                (collision = BGKCollision(; tau = 0.7), mhd = false, compressible = false)
+
+            s_ser = Simulation(
+                CPU();
+                dim = 2, n_comp = 2, N = (32, 24), bounds = ((0.0, 1.0), (0.0, 0.75)),
+                refinement = ref_ser, kw...,
+            )
+            init_fields!(s_ser; rho = rho_fn, u = u_fn, p = 0.25, B = B_fn)
+            run_simulation!(s_ser; nsteps = 6)
+
+            comms4 = make_simulated_comms(4)
+            mktempdir() do tmpdir
+                ckpt = joinpath(tmpdir, "rep_mpi_$(is_vec).jld2")
+                res = run_simulated_ranks(comms4) do c
+                    sm = Simulation(
+                        CPU();
+                        dim = 2, n_comp = 2, N = (32, 24), bounds = ((0.0, 1.0), (0.0, 0.75)),
+                        comm = c, procs = (4, 1), refinement = ref_rep, kw...,
+                    )
+                    act = is_level_active(sm, 1)
+                    f_cells = prod(level_sim(sm, 1).grid.N)
+                    init_fields!(sm; rho = rho_fn, u = u_fn, p = 0.25, B = B_fn)
+                    ir_loc = interior_ranges(sm.grid)
+                    m0 = global_reduce(sum(sm.state.fields.rho[ir_loc...]), +, c)
+                    run_simulation!(sm; nsteps = 3)
+                    save_checkpoint(sm, ckpt)
+                    sm_rl = load_checkpoint(ckpt, CPU(); comm = c)
+                    run_simulation!(sm; nsteps = 3)
+                    run_simulation!(sm_rl; nsteps = 3)
+                    m1 = global_reduce(sum(sm.state.fields.rho[ir_loc...]), +, c)
+                    gr = sm.dist.partition.global_ranges
+                    ir_ser = interior_ranges(s_ser.grid)
+                    d_ser = maximum(abs, sm.state.fields.rho[ir_loc...] .- s_ser.state.fields.rho[ir_ser[1][gr[1]], ir_ser[2][gr[2]]])
+                    d_rl = maximum(abs, sm.state.fields.rho[ir_loc...] .- sm_rl.state.fields.rho[ir_loc...])
+                    (act, f_cells, abs(m1 - m0) / m0, d_ser, d_rl)
+                end
+                for (act, f_cells, dm, d_ser, d_rl) in res
+                    @test act == true
+                    @test f_cells > 0
+                    @test d_ser <= 1.0e-13
+                    @test d_rl == 0.0
+                    if is_vec
+                        @test dm <= 1.0e-13
+                    end
+                end
+            end
+        end
+    end
 end

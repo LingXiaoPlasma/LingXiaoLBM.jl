@@ -1001,6 +1001,37 @@ else
             end
         end
 
+        @testset "Real Multi-Process Repartitioned All-Ranks Nested MPI ($(nr) Ranks)" begin
+            s_ref = Simulation(
+                be;
+                dim = 2, n_comp = 2, N = (24, 16), bounds = ((0.0, 1.5), (0.0, 1.0)),
+                mhd = true, tau_g = 0.7, compressible = true, compressible_scheme = :vectorial,
+                tau_v = 0.62, gamma = 5 / 3, shock_sensor = false,
+                refinement = NestedRefinementConfig(NestedBox((7:18, 5:12)); reflux = true, repartition = false),
+            )
+            s_rep = Simulation(
+                be;
+                dim = 2, n_comp = 2, N = (24, 16), bounds = ((0.0, 1.5), (0.0, 1.0)),
+                mhd = true, tau_g = 0.7, compressible = true, compressible_scheme = :vectorial,
+                tau_v = 0.62, gamma = 5 / 3, shock_sensor = false,
+                refinement = NestedRefinementConfig(NestedBox((7:18, 5:12)); reflux = true, repartition = true),
+                comm = comm, procs = (nr, 1),
+            )
+            @test is_level_active(s_rep, 1)
+            for s in (s_ref, s_rep)
+                init_fields!(
+                    s;
+                    rho = x -> 1.0 + 0.15 * exp(-((x[1] - 0.5)^2 + (x[2] - 0.375)^2) / 0.02),
+                    u = (0.05, -0.02),
+                    p = 0.2,
+                    B = x -> (0.01, 0.02 * sin(2 * pi * x[1])),
+                )
+                run_simulation!(s; nsteps = 4)
+            end
+            loc_err = _compare_local_vs_serial(s_rep, s_ref, s_rep.dist.partition)
+            @test global_reduce(loc_err, max, comm) <= 1.0e-13
+        end
+
         if nr >= 4
             @testset "Real Multi-Process Partial-Overlap Sub-Communicator Nested MPI ($(nr) Ranks)" begin
                 s_ref = Simulation(

@@ -22,10 +22,17 @@ using ..Distributions:
     MacroscopicFields,
     MagneticPopulationBuffer,
     PopulationBuffer,
-    StateBundle
-using ..Grids: cell_coords, interior_ranges
+    StateBundle,
+    allocate_state_bundle
+using ..Grids: UniformGrid, cell_coords, interior_ranges
 using ..Ionosphere: IonosphereCoupler
-using ..NestedRefinement: NestedInactiveLevel, NestedLevel, NestedPatchGroup, build_reflux_register
+using ..NestedRefinement:
+    CoarseStageSim,
+    NestedInactiveLevel,
+    NestedLevel,
+    NestedPatchGroup,
+    build_reflux_register,
+    build_repartition_plan
 using ..SimulationModule: DistributedSimContext, Simulation, _is_vectorial
 using ..Workspace: StepWorkspace
 
@@ -168,6 +175,9 @@ function _pack_sim_dict(
                 "inv_tau_ratio" => lvl.inv_tau_ratio,
                 "cf_mask" => lvl.cf_mask,
                 "has_reflux" => lvl.reflux !== nothing,
+                "has_repartition" => lvl.repartition !== nothing,
+                "rep_global_p_ranges" => lvl.repartition === nothing ? nothing : lvl.repartition.global_p_ranges,
+                "rep_c_own_global" => lvl.repartition === nothing ? nothing : lvl.repartition.c_own_global,
             )
         end
     end
@@ -497,6 +507,43 @@ function _unpack_sim_dict(
         has_reflux = get(fc, "has_reflux", false)::Bool
         reflux_reg = has_reflux ?
             build_reflux_register(p_ranges_f, lat, lat_m, C + 2, C, HasMHD, backend, FT) : nothing
+        has_rep = get(fc, "has_repartition", false)::Bool
+        rep_plan = if has_rep && dist_ctx !== nothing
+            g_pr = fc["rep_global_p_ranges"]::NTuple{D, UnitRange{Int}}
+            c_own_g = fc["rep_c_own_global"]::NTuple{D, UnitRange{Int}}
+            part_p = dist_ctx.partition
+            fine_procs_r = f_sim.dist.partition.procs
+            stage_N = ntuple(d -> length(c_own_g[d]), Val(D))
+            stage_orig = ntuple(d -> part_p.global_origin[d] + FT(first(c_own_g[d]) - 1) * grid.dx, Val(D))
+            stage_bnds = ntuple(d -> (stage_orig[d], stage_orig[d] + FT(stage_N[d]) * grid.dx), Val(D))
+            stage_grid = UniformGrid(stage_N; halo = grid.halo, origin = stage_orig, bounds = stage_bnds, dx = grid.dx, FT = FT)
+            is_vec_r = cparams !== nothing && _is_vectorial(cparams)
+            use_glm_r = HasMHD && !isempty(fields.psi)
+            stage_state = allocate_state_bundle(
+                backend, stage_grid, lat, Val(C);
+                lat_trans = (C > D && !is_vec_r) ? lat_t : nothing,
+                lat_m = HasMHD ? lat_m : nothing,
+                compressible = cparams !== nothing,
+                mhd = HasMHD,
+                field_splitting = SplitB0,
+                glm = use_glm_r,
+                shock_sensor = false,
+                vectorial = is_vec_r,
+            )
+            stage_sim = CoarseStageSim(
+                stage_grid, lat, lat_t, lat_m, stage_state, coll, forcing, cparams,
+                params["inv_mu0"]::FT, backend, work, nothing, nothing, use_ka, params["parity"]::Bool,
+            )
+            max_comp_r = max(
+                is_vec_r ? length(lat.w) * (C + 2) : length(lat.w),
+                (C > D && !is_vec_r) ? length(lat_t.w) : 1,
+                HasMHD ? length(lat_m.w) * (use_glm_r ? C + 1 : C) : 1,
+                C,
+            )
+            build_repartition_plan(part_p, fine_procs_r, g_pr, stage_sim, has_reflux, max_comp_r, FT)
+        else
+            nothing
+        end
         return NestedLevel{D, typeof(f_sim), FT}(
             f_sim,
             p_ranges_f,
@@ -504,6 +551,7 @@ function _unpack_sim_dict(
             fc["inv_tau_ratio"]::FT,
             cf_mask,
             reflux_reg,
+            rep_plan,
         )
     end
     fine_ckpt = get(data, "fine_ckpt", nothing)

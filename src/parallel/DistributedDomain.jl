@@ -25,6 +25,7 @@ export CartesianPartition,
     exchange_bool_halos!,
     mpi_exchange_axis_begin!,
     mpi_exchange_axis_end!,
+    mpi_p2p_exchange!,
     mpi_waitall!
 
 # ------------------------------------------------------------------------------
@@ -304,6 +305,15 @@ Wait until all communication handles in `reqs` complete on communicator `comm`.
 function mpi_waitall! end
 
 """
+    mpi_p2p_exchange!(send_peers, send_bufs, send_counts, recv_peers, recv_bufs, recv_counts, comm; tag=700)
+
+Execute a general non-blocking point-to-point vector exchange between arbitrary rank pairs
+in `comm` (handling local self-transfers via direct `copyto!`). Used by repartitioned
+coarse–fine nested load-balancing transfers.
+"""
+function mpi_p2p_exchange! end
+
+"""
     comm_split(comm, color::Int, key::Int)
 
 Split communicator `comm` into disjoint sub-communicators grouped by non-negative `color`
@@ -320,6 +330,7 @@ tasks for deterministic lockstep Plimpton halo exchanges, barriers, and reductio
 struct SimulatedCluster
     n_ranks::Int
     p2p::Array{Channel{Vector{UInt8}}, 3}
+    p2p_gen::Matrix{Channel{Vector{UInt8}}}
     reduce_in::Vector{Channel{Vector{UInt8}}}
     reduce_out::Vector{Channel{Vector{UInt8}}}
     barrier_in::Vector{Channel{Nothing}}
@@ -332,13 +343,14 @@ function SimulatedCluster(n_ranks::Integer)
     nr = Int(n_ranks)
     nr >= 1 || throw(ArgumentError("n_ranks must be >= 1, got $n_ranks"))
     p2p = [Channel{Vector{UInt8}}(64) for _ in 1:nr, _ in 1:nr, _ in 1:6]
+    p2p_gen = [Channel{Vector{UInt8}}(64) for _ in 1:nr, _ in 1:nr]
     reduce_in = [Channel{Vector{UInt8}}(64) for _ in 1:nr]
     reduce_out = [Channel{Vector{UInt8}}(64) for _ in 1:nr]
     barrier_in = [Channel{Nothing}(64) for _ in 1:nr]
     barrier_out = [Channel{Nothing}(64) for _ in 1:nr]
     split_in = [Channel{Tuple{Int, Int, Int}}(64) for _ in 1:nr]
     split_out = [Channel{Any}(64) for _ in 1:nr]
-    return SimulatedCluster(nr, p2p, reduce_in, reduce_out, barrier_in, barrier_out, split_in, split_out)
+    return SimulatedCluster(nr, p2p, p2p_gen, reduce_in, reduce_out, barrier_in, barrier_out, split_in, split_out)
 end
 
 """
@@ -931,6 +943,45 @@ function mpi_exchange_axis_end!(
         ::GhostExchange, ::Int, ::Int, ::SimulatedMPIComm, requests::Vector{SimulatedMPIRequest{FT}}
     ) where {FT}
     mpi_waitall!(requests)
+    return nothing
+end
+
+function mpi_p2p_exchange!(
+        send_peers::Vector{Int},
+        send_bufs::Vector{Vector{FT}},
+        send_counts::Vector{Int},
+        recv_peers::Vector{Int},
+        recv_bufs::Vector{Vector{FT}},
+        recv_counts::Vector{Int},
+        comm::SimulatedMPIComm;
+        tag::Int = 700,
+    ) where {FT <: AbstractFloat}
+    my_r = comm.rank
+    cl = comm.cluster
+    self_j = 0
+    for i in eachindex(send_peers)
+        p = send_peers[i]
+        n = send_counts[i]
+        n == 0 && continue
+        if p == my_r
+            while true
+                self_j += 1
+                if recv_peers[self_j] == my_r
+                    copyto!(recv_bufs[self_j], 1, send_bufs[i], 1, n)
+                    break
+                end
+            end
+        else
+            put!(cl.p2p_gen[my_r + 1, p + 1], _vec_to_bytes(send_bufs[i], n))
+        end
+    end
+    for j in eachindex(recv_peers)
+        p = recv_peers[j]
+        n = recv_counts[j]
+        (n == 0 || p == my_r) && continue
+        bytes = take!(cl.p2p_gen[p + 1, my_r + 1])
+        _bytes_to_vec!(recv_bufs[j], bytes, n)
+    end
     return nothing
 end
 

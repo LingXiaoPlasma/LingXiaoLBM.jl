@@ -82,6 +82,39 @@ function step!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, C, FT, HasM
         _sync_nested_parent_halos!(sim)
         return sim
     end
+    if sim.fine.repartition !== nothing
+        rep = sim.fine.repartition
+        @optional_timeit sim.timer "nested_prolong" begin
+            repartition_gather_coarse!(rep, sim)
+            prolongate_ghost_halo!(sim.fine, rep.stage, zero(FT))
+        end
+        @optional_timeit sim.timer "nested_reflux" begin
+            reflux_record_coarse!(rep.stage, sim.fine)
+            reflux_record_fine!(sim.fine)
+        end
+        _step_single_level!(sim)
+        step!(sim.fine.sim)
+        _sync_nested_parent_halos!(sim)
+        @optional_timeit sim.timer "nested_prolong" begin
+            repartition_gather_coarse!(rep, sim)
+            prolongate_ghost_halo!(sim.fine, rep.stage, FT(0.5))
+        end
+        @optional_timeit sim.timer "nested_reflux" reflux_record_fine!(sim.fine)
+        step!(sim.fine.sim)
+        @optional_timeit sim.timer "nested_restrict" begin
+            restrict_to_coarse!(rep.stage, sim.fine)
+            if sim.comp_params === nothing && !HasMHD
+                repartition_sync_stage_u!(rep, sim)
+                restrict_to_coarse!(rep.stage, sim.fine)
+            end
+        end
+        @optional_timeit sim.timer "nested_reflux" reflux_apply_coarse!(rep.stage, sim.fine)
+        @optional_timeit sim.timer "nested_restrict" repartition_scatter_coarse!(
+            rep, sim; include_reflux = (sim.fine.reflux !== nothing),
+        )
+        _sync_nested_parent_halos!(sim)
+        return sim
+    end
     @optional_timeit sim.timer "nested_prolong" prolongate_ghost_halo!(sim.fine, sim, zero(FT))
     @optional_timeit sim.timer "nested_reflux" begin
         reflux_record_coarse!(sim, sim.fine)
