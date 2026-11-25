@@ -1,6 +1,6 @@
 using Test
 using KernelAbstractions: CPU
-using LBM
+using LingXiaoLBM
 
 function _normal_shock_jump(rho1::Float64, M1n::Float64, gamma::Float64)
     m2 = M1n * M1n

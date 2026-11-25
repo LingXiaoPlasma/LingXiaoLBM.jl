@@ -42,7 +42,7 @@ $$\partial_t \mathbf{B} + \nabla \psi = \dots, \qquad \partial_t \psi + c_h^2 \n
 
 ```julia
 using KernelAbstractions: CPU
-using LBM
+using LingXiaoLBM
 
 bcs = DomainBoundaries(1; faces = (ExtrapolationOutflowBoundary(), ExtrapolationOutflowBoundary()))
 sim = Simulation(
@@ -70,7 +70,7 @@ run_simulation!(sim; nsteps = 20)
 
 ## 5. Mach-Number Envelope, Vectorial Relaxation (`:vectorial`) & Boris MHD
 
-Because `LBM.jl` solves discrete-velocity kinetic equations on explicit 1-hop stencils (`D1Q3`, `D2Q9`, `D3Q27`, and magnetic `D3Q7` with $c_{s,m}^2 = 1/4$), compressible and MHD runs are bounded by discrete-velocity causality, equilibrium positivity, and subcharacteristic wave bounds:
+Because `LingXiaoLBM.jl` solves discrete-velocity kinetic equations on explicit 1-hop stencils (`D1Q3`, `D2Q9`, `D3Q27`, and magnetic `D3Q7` with $c_{s,m}^2 = 1/4$), compressible and MHD runs are bounded by discrete-velocity causality, equilibrium positivity, and subcharacteristic wave bounds:
 
 - **Explicit stencil & subcharacteristic ceilings:** On `:hermite` 1-hop 3-speed lattices, explicit pull streaming restricts $|\mathbf{c}_{i}|_\infty \le 1$ per time step, requiring $|\tilde{u}_\alpha| + c_f < 1$ ($\text{practically } \lesssim 0.65\text{–}0.80$). On `:vectorial`, Jin–Xin relaxation uses tuned-sound-speed sets (`D1Q3_mag(cs2=4//5)`, `D2Q5(cs2=9//20)`, `D3Q7(cs2=3//10)`) and obeys the stricter subcharacteristic stability bound $|\lambda_{\max}| \le c_s = \sqrt{c_s^2}$ ($\sqrt{4/5} \approx 0.894$ in 1D, $\sqrt{9/20} \approx 0.671$ in 2D, and $\sqrt{3/10} \approx 0.548$ in 3D):
   $$|\tilde{\mathbf{u}}| + c_{f,\text{eff}} \le c_s, \qquad c_{f,\text{eff}} = \sqrt{\frac{\gamma p}{\rho} + v_{A,\text{eff}}^2}.$$

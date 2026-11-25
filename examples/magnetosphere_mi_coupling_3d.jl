@@ -1,5 +1,5 @@
 using KernelAbstractions: CPU
-using LBM
+using LingXiaoLBM
 using Printf
 
 include(joinpath(@__DIR__, "example_utils.jl"))

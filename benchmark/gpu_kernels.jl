@@ -1,5 +1,5 @@
 # ==============================================================================
-# LBM.jl CUDA GPU Roof-Line Audit & CPU vs GPU Speedup
+# LingXiaoLBM.jl CUDA GPU Roof-Line Audit & CPU vs GPU Speedup
 #
 # Run locally with:
 #   julia --startup-file=no --threads=4 --project=. benchmark/gpu_kernels.jl
@@ -9,7 +9,7 @@
 
 using CUDA
 using KernelAbstractions
-using LBM
+using LingXiaoLBM
 using Printf
 
 CUDA.allowscalar(false)
@@ -134,7 +134,7 @@ function main()
     peak_gbps = detect_peak_dram_gbps()
     println("="^112)
     @printf(
-        "LBM.jl CUDA Roof-Line Audit | %s (%.1f GB/s Peak DRAM) | CPU Threads = %d | N_gpu = %s\n",
+        "LingXiaoLBM.jl CUDA Roof-Line Audit | %s (%.1f GB/s Peak DRAM) | CPU Threads = %d | N_gpu = %s\n",
         dname,
         peak_gbps,
         Threads.nthreads(),

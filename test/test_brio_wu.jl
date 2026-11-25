@@ -1,6 +1,6 @@
 using Test
 using KernelAbstractions: CPU
-using LBM
+using LingXiaoLBM
 
 _bw_mean(v, idx) = sum(view(v, idx)) / length(idx)
 

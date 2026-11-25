@@ -1,5 +1,5 @@
 # ==============================================================================
-# LBM.jl CPU Kernel Benchmark & Roof-Line Audit
+# LingXiaoLBM.jl CPU Kernel Benchmark & Roof-Line Audit
 #
 # Run locally with:
 #   julia --startup-file=no --threads=1 --project=benchmark benchmark/cpu_kernels.jl
@@ -10,7 +10,7 @@
 
 using BenchmarkTools: median
 using KernelAbstractions
-using LBM
+using LingXiaoLBM
 using Printf
 
 const QUICK = get(ENV, "LBM_BENCH_QUICK", "0") == "1"
@@ -115,7 +115,7 @@ end
 function main()
     println("="^106)
     @printf(
-        "LBM.jl CPU Kernel Benchmark | Julia %s | Threads = %d | %s (%s)\n",
+        "LingXiaoLBM.jl CPU Kernel Benchmark | Julia %s | Threads = %d | %s (%s)\n",
         VERSION,
         Threads.nthreads(),
         Sys.CPU_NAME,

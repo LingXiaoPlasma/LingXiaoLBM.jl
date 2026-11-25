@@ -1,39 +1,39 @@
 # API Reference
 
-Every exported symbol across `LBM.jl` carries a docstring. `docs/check_api_coverage.jl` verifies complete docstring coverage, and `docs/check_pages.jl` ensures every submodule included by `src/LBM.jl` appears below.
+Every exported symbol across `LingXiaoLBM.jl` carries a docstring. `docs/check_api_coverage.jl` verifies complete docstring coverage, and `docs/check_pages.jl` ensures every submodule included by `src/LingXiaoLBM.jl` appears below.
 
 ## Core, Lattices, Grids & Buffers
 
 ```@autodocs
-Modules = [LBM.Lattices, LBM.Grids, LBM.Units, LBM.Distributions, LBM.Workspace, LBM.BackendServices, LBM.TimerUtils]
+Modules = [LingXiaoLBM.Lattices, LingXiaoLBM.Grids, LingXiaoLBM.Units, LingXiaoLBM.Distributions, LingXiaoLBM.Workspace, LingXiaoLBM.BackendServices, LingXiaoLBM.TimerUtils]
 Private = false
 ```
 
 ## Collision Operators, Forcing & Turbulence Closures
 
 ```@autodocs
-Modules = [LBM.Equilibrium, LBM.Collisions, LBM.Moments, LBM.Forcing, LBM.TurbulenceLES]
+Modules = [LingXiaoLBM.Equilibrium, LingXiaoLBM.Collisions, LingXiaoLBM.Moments, LingXiaoLBM.Forcing, LingXiaoLBM.TurbulenceLES]
 Private = false
 ```
 
 ## Compressible Physics, Shocks, Refinement & Magnetohydrodynamics
 
 ```@autodocs
-Modules = [LBM.CompressibleConfig, LBM.CubicDefect, LBM.ShockSensor, LBM.NestedRefinement, LBM.FieldSplitting, LBM.LatticeGLM]
+Modules = [LingXiaoLBM.CompressibleConfig, LingXiaoLBM.CubicDefect, LingXiaoLBM.ShockSensor, LingXiaoLBM.NestedRefinement, LingXiaoLBM.FieldSplitting, LingXiaoLBM.LatticeGLM]
 Private = false
 ```
 
 ## Boundary Conditions & Immersed Obstacles
 
 ```@autodocs
-Modules = [LBM.Boundaries, LBM.Obstacles, LBM.Bouzidi, LBM.Ionosphere]
+Modules = [LingXiaoLBM.Boundaries, LingXiaoLBM.Obstacles, LingXiaoLBM.Bouzidi, LingXiaoLBM.Ionosphere]
 Private = false
 ```
 
 ## Distributed Execution, Simulation, Diagnostics & I/O
 
 ```@autodocs
-Modules = [LBM.DistributedDomain, LBM.SimulationModule, LBM.Diagnostics, LBM.SimulationIO, LBM.Callbacks]
+Modules = [LingXiaoLBM.DistributedDomain, LingXiaoLBM.SimulationModule, LingXiaoLBM.Diagnostics, LingXiaoLBM.SimulationIO, LingXiaoLBM.Callbacks]
 Private = false
 ```
 

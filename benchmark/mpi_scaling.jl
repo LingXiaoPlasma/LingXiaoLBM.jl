@@ -1,5 +1,5 @@
 # ==============================================================================
-# LBM.jl Distributed MPI Strong/Weak Scaling & Halo Fraction Audit
+# LingXiaoLBM.jl Distributed MPI Strong/Weak Scaling & Halo Fraction Audit
 #
 # Run locally with Microsoft MPI / OpenMPI / MPICH:
 #   mpiexec -n 1 julia --startup-file=no --threads=1 --project=. benchmark/mpi_scaling.jl
@@ -8,7 +8,7 @@
 # ==============================================================================
 
 using KernelAbstractions
-using LBM
+using LingXiaoLBM
 using MPI
 using Printf
 using TimerOutputs
@@ -98,7 +98,7 @@ end
 function main()
     if RANK == 0
         println("="^96)
-        @printf("LBM.jl MPI Scaling Audit | Ranks = %d | Threads/Rank = %d\n", NR, Threads.nthreads())
+        @printf("LingXiaoLBM.jl MPI Scaling Audit | Ranks = %d | Threads/Rank = %d\n", NR, Threads.nthreads())
         println("="^96)
         @printf(
             "%-8s | %-22s | %5s | %-11s | %8s | %8s | %7s | %7s | %8s\n",

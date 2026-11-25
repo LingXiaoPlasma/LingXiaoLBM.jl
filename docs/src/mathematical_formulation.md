@@ -1,6 +1,6 @@
 # Mathematical Formulation
 
-`LBM.jl` solves the discrete-velocity Boltzmann equations across `D` spatial dimensions and `C` vector components ($1 \le D \le C \le 3$) on uniform Cartesian lattices (`dx_lat = 1`, `dt_lat = 1`) using Struct-of-Arrays double buffers.
+`LingXiaoLBM.jl` solves the discrete-velocity Boltzmann equations across `D` spatial dimensions and `C` vector components ($1 \le D \le C \le 3$) on uniform Cartesian lattices (`dx_lat = 1`, `dt_lat = 1`) using Struct-of-Arrays double buffers.
 
 ## 1. Isothermal Hydrodynamics & Transverse Populations (`D × C`)
 
@@ -24,7 +24,7 @@ This preserves 3D vector MHD dynamics (e.g., 1D3C circularly polarized Alfvén w
 
 ## 2. Collision Operators & Forcing
 
-`LBM.jl` provides four zero-allocation inline collision operators dispatched via `AbstractCollisionModel`:
+`LingXiaoLBM.jl` provides four zero-allocation inline collision operators dispatched via `AbstractCollisionModel`:
 
 - **BGK (`BGKCollision`):** Single relaxation rate $\omega = 1/\tau_f$, kinematic viscosity $\nu = c_s^2 (\tau_f - 1/2)$.
 - **TRT (`TRTCollision`):** Splits $f_i = f_i^+ + f_i^-$ into even/odd parity pairs under $\mathbf{c}_{\bar{i}} = -\mathbf{c}_i$ with independent rates $\omega^+, \omega^-$ linked by the magic parameter $\Lambda = (\tau^+ - 1/2)(\tau^- - 1/2)$. Setting `magic = 3/16` eliminates halfway bounce-back slip error in channel flows.
@@ -35,7 +35,7 @@ External body forces $\mathbf{F}$ (`ConstantBodyForce`) use either **Guo forcing
 
 ## 3. Dellar Vector MHD & Magnetic Field Splitting
 
-Rather than solving induction in curl-potential form, `LBM.jl` follows Dellar's vector-distribution formulation on magnetic lattices `D1Q3_mag` ($c_{s,m}^2 = 1/2$), `D2Q5` ($c_{s,m}^2 = 1/3$), `D2Q9_mag` ($c_{s,m}^2 = 1/3$), and `D3Q7` ($c_{s,m}^2 = 1/4$). At each cell, a rank-2 vector distribution $g_{k,\alpha}$ ($k = 1\dots Q_m$, $\alpha = 1\dots C$) satisfies:
+Rather than solving induction in curl-potential form, `LingXiaoLBM.jl` follows Dellar's vector-distribution formulation on magnetic lattices `D1Q3_mag` ($c_{s,m}^2 = 1/2$), `D2Q5` ($c_{s,m}^2 = 1/3$), `D2Q9_mag` ($c_{s,m}^2 = 1/3$), and `D3Q7` ($c_{s,m}^2 = 1/4$). At each cell, a rank-2 vector distribution $g_{k,\alpha}$ ($k = 1\dots Q_m$, $\alpha = 1\dots C$) satisfies:
 
 $$\sum_{k=1}^{Q_m} g_{k,\alpha} = B_{1,\alpha}, \qquad g_{k,\alpha}^{\text{eq}} = w_{m,k} \left[ B_{1,\alpha} + \frac{c_{m,k\beta}}{c_{s,m}^2} \left(u_\beta B_{\text{tot},\alpha} - B_{\text{tot},\beta} u_\alpha\right) \right]$$
 
@@ -51,7 +51,7 @@ When an `AbstractBackgroundField` (`UniformBackgroundField`, `LineDipole2D`, or 
 
 ```julia
 using KernelAbstractions: CPU
-using LBM
+using LingXiaoLBM
 
 bg = DipoleField((0.0, 0.0, -1.0), (0.0, 0.0, 0.0); r_min = 0.25)
 sim = Simulation(

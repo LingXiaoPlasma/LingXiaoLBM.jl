@@ -1,6 +1,6 @@
 using Test
 using KernelAbstractions
-using LBM
+using LingXiaoLBM
 
 @testset "Background Field Splitting Static Equilibrium (2D LineDipole2D & 3D DipoleField)" begin
     @testset "2D2C & 2D3C LineDipole2D Force-Free Equilibrium" begin

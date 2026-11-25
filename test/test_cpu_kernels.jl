@@ -1,7 +1,7 @@
 using Test
 using KernelAbstractions
 using StaticArrays
-using LBM
+using LingXiaoLBM
 
 function _init_shear_wave!(sim::Simulation{D, C, FT}) where {D, C, FT}
     init_fields!(

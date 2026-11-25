@@ -1,6 +1,6 @@
 using Test
 using KernelAbstractions: CPU
-using LBM
+using LingXiaoLBM
 
 function _ot_max_jz(B::AbstractArray{FT}, ir, inv_2dx::FT) where {FT}
     max_jz = zero(FT)
@@ -311,7 +311,7 @@ end
                 )
                 init_fields!(s; rho = 1.0, u = u_iso, B = B_div)
                 run_simulation!(s; nsteps = 120)
-                LBM.Boundaries.apply_magnetic_field_bcs!(s.state.fields.B, s.grid, s.bcs, Val(2), CPU())
+                LingXiaoLBM.Boundaries.apply_magnetic_field_bcs!(s.state.fields.B, s.grid, s.bcs, Val(2), CPU())
                 _, _, rel = divergence_B_l2(s.state.fields.B, s.grid)
                 if use_glm
                     rel_glm = rel

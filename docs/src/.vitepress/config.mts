@@ -31,8 +31,8 @@ const nav = [
 // https://vitepress.dev/reference/site-config
 export default defineConfig({
   base: '/',// TODO: replace this in makedocs!
-  title: 'LBM.jl',
-  description: 'Documentation for LBM.jl — Pure-Julia 1D/2D/3D CFD and MHD Lattice-Boltzmann Solver',
+  title: 'LingXiaoLBM.jl',
+  description: 'Documentation for LingXiaoLBM.jl — Pure-Julia 1D/2D/3D CFD and MHD Lattice-Boltzmann Solver',
   lastUpdated: true,
   cleanUrls: true,
   outDir: '../1', // This is required for MarkdownVitepress to work correctly...
@@ -92,9 +92,9 @@ export default defineConfig({
     nav,
     sidebar: 'REPLACE_ME_DOCUMENTER_VITEPRESS',
     sidebarDrawer: false,
-    editLink: { pattern: "https://github.com/henry2004y/LBM.jl/edit/main/docs/src/:path" },
+    editLink: { pattern: "https://github.com/henry2004y/LingXiaoLBM.jl/edit/main/docs/src/:path" },
     socialLinks: [
-      { icon: 'github', link: 'https://github.com/henry2004y/LBM.jl' }
+      { icon: 'github', link: 'https://github.com/henry2004y/LingXiaoLBM.jl' }
     ],
     footer: {
       message: 'Made with <a href="https://luxdl.github.io/DocumenterVitepress.jl/dev/" target="_blank"><strong>DocumenterVitepress.jl</strong></a><br>',

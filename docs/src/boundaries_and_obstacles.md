@@ -1,6 +1,6 @@
 # Domain Boundaries & Immersed Obstacles
 
-`LBM.jl` handles both outer Cartesian face conditions (`DomainBoundaries{D}`) and arbitrary smooth or voxelized immersed obstacles (`AbstractObstacle{D, FT}`) on CPU, CUDA, and multi-rank MPI domains.
+`LingXiaoLBM.jl` handles both outer Cartesian face conditions (`DomainBoundaries{D}`) and arbitrary smooth or voxelized immersed obstacles (`AbstractObstacle{D, FT}`) on CPU, CUDA, and multi-rank MPI domains.
 
 ## 1. Domain Face Boundary Conditions (`2D` Faces)
 
@@ -37,7 +37,7 @@ At `Simulation` construction, `Bouzidi.jl` extracts a sparse list of cut fluidâ€
 
 ```julia
 using KernelAbstractions: CPU
-using LBM
+using LingXiaoLBM
 
 cyl = CylinderObstacle((0.5, 0.5), 0.15; magnetic_bc = :insulating)
 box = BoxObstacle((1.1, 0.35), (1.3, 0.65); thermal_bc = :adiabatic)

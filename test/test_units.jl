@@ -1,5 +1,5 @@
 using Test
-using LBM
+using LingXiaoLBM
 
 @testset "LBMUnits Hydro & MHD" begin
     u_h = lbm_units_hydro(; Nx_char = 64, Re = 100.0, Ma = 0.1)

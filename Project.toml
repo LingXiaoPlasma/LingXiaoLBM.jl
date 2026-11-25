@@ -1,4 +1,4 @@
-name = "LBM"
+name = "LingXiaoLBM"
 uuid = "15fcfd76-43dc-4eac-bf9f-42c776f6f5fa"
 version = "0.1.0"
 authors = ["Hongyang Zhou <hyzhou@umich.edu> and contributors"]
@@ -22,8 +22,8 @@ CUDA = "052768ef-5323-5732-b1bb-66c8b64840ba"
 MPI = "da04e1cc-30fd-572f-bb4f-1f8673147195"
 
 [extensions]
-LBMCUDAExt = "CUDA"
-LBMMPIExt = "MPI"
+LingXiaoLBMCUDAExt = "CUDA"
+LingXiaoLBMMPIExt = "MPI"
 
 [compat]
 Adapt = "4"

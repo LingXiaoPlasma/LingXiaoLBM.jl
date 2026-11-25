@@ -1,7 +1,7 @@
 using Test
 using KernelAbstractions
 using StaticArrays
-using LBM
+using LingXiaoLBM
 
 const MPI_TEST_HAS_MPI = let
     ok = false
@@ -863,8 +863,8 @@ if !MPI_TEST_HAS_MPI || MPI_TEST_NRANKS == 1
         end
 
         if MPI_TEST_HAS_MPI
-            @testset "LBMMPIExt 1-Rank Real MPI.COMM_WORLD Checks" begin
-                @test Base.get_extension(LBM, :LBMMPIExt) !== nothing
+            @testset "LingXiaoLBMMPIExt 1-Rank Real MPI.COMM_WORLD Checks" begin
+                @test Base.get_extension(LingXiaoLBM, :LingXiaoLBMMPIExt) !== nothing
                 @test comm_rank(MPI_TEST_COMM) == 0
                 @test comm_size(MPI_TEST_COMM) == 1
                 mpi_barrier(MPI_TEST_COMM)
@@ -885,7 +885,7 @@ if !MPI_TEST_HAS_MPI || MPI_TEST_NRANKS == 1
                     c -> _run_case_2d_orszag_comp(gpu, c, (2, 1), 10),
                     make_simulated_comms(2),
                 )
-                LBM.device_synchronize(gpu)
+                LingXiaoLBM.device_synchronize(gpu)
                 _compare_ranks_vs_serial(sims_gpu, ref_ot; tol = 1.0e-12)
             end
         end
@@ -893,7 +893,7 @@ if !MPI_TEST_HAS_MPI || MPI_TEST_NRANKS == 1
 else
     # Real multi-process MPI test execution (mpirun / mpiexec -n 2, -n 4, ...)
     @testset "Real Multi-Process MPI ($(MPI_TEST_NRANKS) Ranks, Rank $(MPI_TEST_RANK))" begin
-        @test Base.get_extension(LBM, :LBMMPIExt) !== nothing
+        @test Base.get_extension(LingXiaoLBM, :LingXiaoLBMMPIExt) !== nothing
         be = CPU()
         comm = MPI_TEST_COMM
         nr = MPI_TEST_NRANKS
@@ -985,7 +985,7 @@ else
                 be; dim = 2, N = (16, 16), comm = comm, gpu_aware_mpi = :auto,
             )
             @test s_auto.dist.exchange.gpu_aware == false
-            # Directly exercise the gpu_aware=true buffer branch in LBMMPIExt on CPU
+            # Directly exercise the gpu_aware=true buffer branch in LingXiaoLBMMPIExt on CPU
             part = s_auto.dist.partition
             ex_direct = create_ghost_exchange(part.local_grid, be; max_comp = 1, gpu_aware = true)
             @test ex_direct.gpu_aware == true

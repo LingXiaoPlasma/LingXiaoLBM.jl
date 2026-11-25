@@ -1,6 +1,6 @@
 using Test
 using KernelAbstractions: CPU
-using LBM
+using LingXiaoLBM
 using StaticArrays
 
 @testset "Stage 1: Time-Varying Inflow & Magnetosphere Inner Shell BC" begin
@@ -527,8 +527,8 @@ using StaticArrays
         @test maximum(abs, F_cpu .- compute_obstacle_force(s_ka)) <= 1.0e-13
 
         for procs in ((2, 1, 1), (2, 2, 1))
-            comms = LBM.make_simulated_comms(prod(procs))
-            res = LBM.run_simulated_ranks(
+            comms = LingXiaoLBM.make_simulated_comms(prod(procs))
+            res = LingXiaoLBM.run_simulated_ranks(
                 c -> begin
                     s = build_3d(false; comm = c, procs = procs)
                     run_simulation!(s; nsteps = 8)

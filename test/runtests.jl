@@ -1,7 +1,7 @@
 using Test
-using LBM
+using LingXiaoLBM
 
-@testset "LBM.jl Test Suite" begin
+@testset "LingXiaoLBM.jl Test Suite" begin
     @testset "Aqua.jl" begin
         include("test_aqua.jl")
     end

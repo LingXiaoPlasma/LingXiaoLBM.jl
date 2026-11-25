@@ -1,6 +1,6 @@
 using Test
 using KernelAbstractions
-using LBM
+using LingXiaoLBM
 
 function _measure_step_alloc(sim; n = 4)
     run_step() = step!(sim)

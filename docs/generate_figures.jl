@@ -1,6 +1,6 @@
 using CairoMakie
 using KernelAbstractions: CPU
-using LBM
+using LingXiaoLBM
 using Printf
 
 include(joinpath(@__DIR__, "figure_manifest.jl"))
@@ -1466,7 +1466,7 @@ function generate_magnetosphere_mi_coupling_3d()
         if r_deg <= rmax_deg
             th = deg2rad(r_deg)
             ph = atan(-xd[i], -yd[j])
-            phi_dial[i, j] = LBM.Ionosphere._bilinear_iono(c.Phi, th, ph, c.dtheta, c.dphi, c.n_theta, c.n_phi)
+            phi_dial[i, j] = LingXiaoLBM.Ionosphere._bilinear_iono(c.Phi, th, ph, c.dtheta, c.dphi, c.n_theta, c.n_phi)
         end
     end
     phi_lim = max(maximum(abs, Iterators.filter(isfinite, phi_dial)), 1.0e-6)
@@ -1679,7 +1679,7 @@ function generate_nested_magnetosphere_3d()
         if r_deg <= rmax_deg
             th = deg2rad(r_deg)
             ph = atan(-xd[i], -yd[j])
-            phi_dial[i, j] = LBM.Ionosphere._bilinear_iono(c.Phi, th, ph, c.dtheta, c.dphi, c.n_theta, c.n_phi)
+            phi_dial[i, j] = LingXiaoLBM.Ionosphere._bilinear_iono(c.Phi, th, ph, c.dtheta, c.dphi, c.n_theta, c.n_phi)
         end
     end
     phi_lim = max(maximum(abs, Iterators.filter(isfinite, phi_dial)), 1.0e-6)

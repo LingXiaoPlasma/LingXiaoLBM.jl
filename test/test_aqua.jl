@@ -1,10 +1,10 @@
 using Test
 using Aqua
-using LBM
+using LingXiaoLBM
 
 @testset "Aqua QA" begin
     Aqua.test_all(
-        LBM;
+        LingXiaoLBM;
         ambiguities = true,
         unbound_args = true,
         undefined_exports = true,

@@ -1,5 +1,5 @@
 using KernelAbstractions: CPU
-using LBM
+using LingXiaoLBM
 using Test
 
 function _find_shock_x_2d(sim, rho_thr)

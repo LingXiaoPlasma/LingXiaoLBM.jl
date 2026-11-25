@@ -1,6 +1,6 @@
 using Test
 using LinearAlgebra
-using LBM
+using LingXiaoLBM
 
 function _check_isotropy_order4(lat::VelocitySet{D, Q, FT}) where {D, Q, FT}
     tol = 10 * eps(FT)

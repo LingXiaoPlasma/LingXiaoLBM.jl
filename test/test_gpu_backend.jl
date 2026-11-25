@@ -1,6 +1,6 @@
 using Adapt
 using KernelAbstractions
-using LBM
+using LingXiaoLBM
 using StaticArrays
 using Test
 
@@ -49,7 +49,7 @@ function _run_cuda_device_tests(cuda_mod)
     gpu = cuda_mod.CUDABackend()
     cpu = CPU()
 
-    ext = Base.get_extension(LBM, :LBMCUDAExt)
+    ext = Base.get_extension(LingXiaoLBM, :LingXiaoLBMCUDAExt)
     @test ext !== nothing
     @test occursin("CUDA", device_kind(gpu))
 
@@ -65,7 +65,7 @@ function _run_cuda_device_tests(cuda_mod)
     dst_host = ones(Float64, 4)
     stage_to_host!(dst_host, src_dev)
     @test all(iszero, dst_host)
-    @test LBM.device_synchronize(gpu) === nothing
+    @test LingXiaoLBM.device_synchronize(gpu) === nothing
 
     cuda_mod.allowscalar(false)
 
@@ -103,7 +103,7 @@ function _run_cuda_device_tests(cuda_mod)
             sg = build1(gpu)
             run_simulation!(sc; nsteps = 15)
             run_simulation!(sg; nsteps = 15)
-            LBM.device_synchronize(gpu)
+            LingXiaoLBM.device_synchronize(gpu)
             _compare_sim_parity(sc, sg, tol)
             @test Adapt.adapt(Array, sg.state).f.a isa Array
             @test Adapt.adapt(Array, sg.work).grad_u isa Array
@@ -155,7 +155,7 @@ function _run_cuda_device_tests(cuda_mod)
             sg = build2(gpu)
             run_simulation!(sc; nsteps = 15)
             run_simulation!(sg; nsteps = 15)
-            LBM.device_synchronize(gpu)
+            LingXiaoLBM.device_synchronize(gpu)
             @test sc.work.floor_hits[1] == 0
             @test Array(sg.work.floor_hits)[1] == 0
             _compare_sim_parity(sc, sg, tol)
@@ -200,7 +200,7 @@ function _run_cuda_device_tests(cuda_mod)
             sg = build3a(gpu)
             run_simulation!(sc; nsteps = 10)
             run_simulation!(sg; nsteps = 10)
-            LBM.device_synchronize(gpu)
+            LingXiaoLBM.device_synchronize(gpu)
             _compare_sim_parity(sc, sg, tol)
             @test Adapt.adapt(Array, sg.state).f.a isa Array
             @test Adapt.adapt(Array, sg.work).grad_u isa Array
@@ -236,7 +236,7 @@ function _run_cuda_device_tests(cuda_mod)
             sg = build3b(gpu)
             run_simulation!(sc; nsteps = 10)
             run_simulation!(sg; nsteps = 10)
-            LBM.device_synchronize(gpu)
+            LingXiaoLBM.device_synchronize(gpu)
             _compare_sim_parity(sc, sg, tol)
             @test Adapt.adapt(Array, sg.state).f.a isa Array
             @test Adapt.adapt(Array, sg.work).grad_u isa Array
@@ -288,7 +288,7 @@ function _run_cuda_device_tests(cuda_mod)
             sg = build3c(gpu)
             run_simulation!(sc; nsteps = 10)
             run_simulation!(sg; nsteps = 10)
-            LBM.device_synchronize(gpu)
+            LingXiaoLBM.device_synchronize(gpu)
             _compare_sim_parity(sc, sg, tol)
             @test Adapt.adapt(Array, sg.state).f.a isa Array
             @test Adapt.adapt(Array, sg.work).grad_u isa Array
@@ -325,7 +325,7 @@ function _run_cuda_device_tests(cuda_mod)
             sg = build4(gpu)
             run_simulation!(sc; nsteps = 15)
             run_simulation!(sg; nsteps = 15)
-            LBM.device_synchronize(gpu)
+            LingXiaoLBM.device_synchronize(gpu)
             _compare_sim_parity(sc, sg, tol)
             @test maximum(abs, compute_obstacle_force(sc) .- compute_obstacle_force(sg)) <= tol
             @test abs(compute_obstacle_torque(sc) - compute_obstacle_torque(sg)) <= tol
@@ -364,7 +364,7 @@ function _run_cuda_device_tests(cuda_mod)
             sg = build5(gpu)
             run_simulation!(sc; nsteps = 15)
             run_simulation!(sg; nsteps = 15)
-            LBM.device_synchronize(gpu)
+            LingXiaoLBM.device_synchronize(gpu)
             _compare_sim_parity(sc, sg, tol)
             @test Adapt.adapt(Array, sg.state).f.a isa Array
             @test Adapt.adapt(Array, sg.work).grad_u isa Array
@@ -398,7 +398,7 @@ function _run_cuda_device_tests(cuda_mod)
             sg = build6(gpu)
             run_simulation!(sc; nsteps = 8)
             run_simulation!(sg; nsteps = 8)
-            LBM.device_synchronize(gpu)
+            LingXiaoLBM.device_synchronize(gpu)
             _compare_sim_parity(sc, sg, tol)
             @test Adapt.adapt(Array, sg.state).f.a isa Array
             @test Adapt.adapt(Array, sg.work).grad_u isa Array
@@ -441,7 +441,7 @@ function _run_cuda_device_tests(cuda_mod)
             sg = build7(gpu)
             run_simulation!(sc; nsteps = 8)
             run_simulation!(sg; nsteps = 8)
-            LBM.device_synchronize(gpu)
+            LingXiaoLBM.device_synchronize(gpu)
             _compare_sim_parity(sc, sg, tol)
             @test Adapt.adapt(Array, sg.state).f.a isa Array
             @test Adapt.adapt(Array, sg.work).grad_u isa Array
@@ -504,7 +504,7 @@ function _run_cuda_device_tests(cuda_mod)
             cb_sum = SummaryCallback(4; io = devnull)
             run_simulation!(sc; nsteps = 8)
             run_simulation!(sg; nsteps = 8, callbacks = (cb_cons, cb_sum))
-            LBM.device_synchronize(gpu)
+            LingXiaoLBM.device_synchronize(gpu)
             @test length(cb_cons.history) == 2
             _compare_sim_parity(sc, sg, tol)
             @test abs(compute_total_mass(sc) - compute_total_mass(sg)) <= tol
@@ -517,7 +517,7 @@ function _run_cuda_device_tests(cuda_mod)
                 sg_res = load_checkpoint(ckpt, gpu)
                 run_simulation!(sg; nsteps = 3)
                 run_simulation!(sg_res; nsteps = 3)
-                LBM.device_synchronize(gpu)
+                LingXiaoLBM.device_synchronize(gpu)
                 @test maximum(abs, Array(sg.state.fields.rho) .- Array(sg_res.state.fields.rho)) == zero(FT)
                 @test maximum(abs, Array(sg.state.fields.B) .- Array(sg_res.state.fields.B)) == zero(FT)
 
@@ -597,7 +597,7 @@ function _run_cuda_device_tests(cuda_mod)
             sg = build9(gpu)
             run_simulation!(sc; nsteps = 8)
             run_simulation!(sg; nsteps = 8)
-            LBM.device_synchronize(gpu)
+            LingXiaoLBM.device_synchronize(gpu)
             _compare_sim_parity(sc, sg, tol)
             @test maximum(abs, compute_obstacle_force(sc) .- compute_obstacle_force(sg)) <= tol
             @test maximum(abs, compute_obstacle_torque(sc) .- compute_obstacle_torque(sg)) <= tol
@@ -607,7 +607,7 @@ function _run_cuda_device_tests(cuda_mod)
                 sg_res = load_checkpoint(ckpt, gpu)
                 run_simulation!(sg; nsteps = 3)
                 run_simulation!(sg_res; nsteps = 3)
-                LBM.device_synchronize(gpu)
+                LingXiaoLBM.device_synchronize(gpu)
                 @test maximum(abs, Array(sg.state.fields.rho) .- Array(sg_res.state.fields.rho)) == zero(FT)
                 @test maximum(abs, Array(sg.state.fields.B) .- Array(sg_res.state.fields.B)) == zero(FT)
             end
@@ -681,7 +681,7 @@ function _run_cuda_device_tests(cuda_mod)
             sg = build10(gpu)
             run_simulation!(sc; nsteps = 8)
             run_simulation!(sg; nsteps = 8)
-            LBM.device_synchronize(gpu)
+            LingXiaoLBM.device_synchronize(gpu)
             _compare_sim_parity(sc, sg, tol)
             @test maximum(abs, compute_obstacle_force(sc) .- compute_obstacle_force(sg)) <= tol
         end
@@ -723,7 +723,7 @@ function _run_cuda_device_tests(cuda_mod)
             sg = build11(gpu)
             run_simulation!(sc; nsteps = 8)
             run_simulation!(sg; nsteps = 8)
-            LBM.device_synchronize(gpu)
+            LingXiaoLBM.device_synchronize(gpu)
             _compare_sim_parity(sc, sg, tol)
 
             mktempdir() do d
@@ -732,7 +732,7 @@ function _run_cuda_device_tests(cuda_mod)
                 @test sg_res.hall_di == FT(1.5)
                 run_simulation!(sg; nsteps = 3)
                 run_simulation!(sg_res; nsteps = 3)
-                LBM.device_synchronize(gpu)
+                LingXiaoLBM.device_synchronize(gpu)
                 @test maximum(abs, Array(sg.state.fields.B) .- Array(sg_res.state.fields.B)) == zero(FT)
             end
         end
@@ -796,7 +796,7 @@ function _run_cuda_device_tests(cuda_mod)
             sg = build12(gpu)
             run_simulation!(sc; nsteps = 6)
             run_simulation!(sg; nsteps = 6)
-            LBM.device_synchronize(gpu)
+            LingXiaoLBM.device_synchronize(gpu)
             _compare_sim_parity(sc, sg, tol)
             @test maximum(abs, sc.ionosphere.Phi .- sg.ionosphere.Phi) <= tol
         end
@@ -822,7 +822,7 @@ function _run_cuda_device_tests(cuda_mod)
             sg = build13(gpu)
             run_simulation!(sc; nsteps = 6)
             run_simulation!(sg; nsteps = 6)
-            LBM.device_synchronize(gpu)
+            LingXiaoLBM.device_synchronize(gpu)
             _compare_sim_parity(sc, sg, tol)
             _compare_sim_parity(finest_level(sc), finest_level(sg), tol)
         end
@@ -850,7 +850,7 @@ end
         dst = zeros(Float64, 4)
         stage_to_host!(dst, src)
         @test dst == src
-        @test LBM.device_synchronize(CPU()) === nothing
+        @test LingXiaoLBM.device_synchronize(CPU()) === nothing
         @test device_kind(CPU()) isa String
 
         @test isbitstype(typeof(UniformGrid((8, 8))))
@@ -919,7 +919,7 @@ end
         )
         @test isbitstype(typeof(sim_vec.comp_params))
         @test Adapt.adapt(Array, sim_vec.state) isa StateBundle
-        @test Adapt.adapt(Array, sim_vec.state).f isa LBM.Distributions.MagneticPopulationBuffer
+        @test Adapt.adapt(Array, sim_vec.state).f isa LingXiaoLBM.Distributions.MagneticPopulationBuffer
     end
 
     @testset "Float32 vs Float64 Host KA Parity" begin
@@ -1080,7 +1080,7 @@ end
 
 const _HAS_FUNCTIONAL_CUDA = _cuda_available()
 
-@testset "LBMCUDAExt GPU Parity (FP64 & FP32, allowscalar=false)" begin
+@testset "LingXiaoLBMCUDAExt GPU Parity (FP64 & FP32, allowscalar=false)" begin
     if !_HAS_FUNCTIONAL_CUDA
         @test_skip "CUDA.jl unavailable or no functional device"
     else

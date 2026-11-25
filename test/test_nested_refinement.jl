@@ -1,6 +1,6 @@
 using Test
 using KernelAbstractions: CPU
-using LBM
+using LingXiaoLBM
 
 @testset "Stage 4a: Static 2:1 Telescopic Nested Mesh Refinement" begin
     @testset "Option & Geometry Validation" begin

@@ -5,7 +5,7 @@
 #   julia --threads=4 --heap-size-hint=4G --project=@jet test/jet_check.jl
 # ==============================================================================
 
-using LBM
+using LingXiaoLBM
 using KernelAbstractions: CPU
 using JET
 
@@ -19,9 +19,9 @@ end
 _run_step(sim) = step!(sim)
 
 function main()
-    report = JET.report_package(LBM; toplevel_logger = nothing)
+    report = JET.report_package(LingXiaoLBM; toplevel_logger = nothing)
     reports = JET.get_reports(report)
-    println("JET package reports for LBM: ", length(reports))
+    println("JET package reports for LingXiaoLBM: ", length(reports))
     for r in reports
         println(r)
     end
@@ -35,7 +35,7 @@ function main()
 
     for dim in (1, 2, 3), coll in colls
         sim = _build_hydro_sim(dim, coll)
-        JET.@test_opt target_modules = (LBM,) _run_step(sim)
+        JET.@test_opt target_modules = (LingXiaoLBM,) _run_step(sim)
     end
 
     # Non-periodic Hydro BCs (2D)
@@ -53,7 +53,7 @@ function main()
             ; dim = 2, N = (6, 6), bounds = ((0.0, 1.0), (0.0, 1.0)), collision = coll, bcs = bcs2_open
         )
         init_fields!(sim_open; rho = 1.0, u = (0.0, 0.0))
-        JET.@test_opt target_modules = (LBM,) _run_step(sim_open)
+        JET.@test_opt target_modules = (LingXiaoLBM,) _run_step(sim_open)
     end
 
     # Unified D×C MHD & FieldSplitting (1D3C, 2D2C, 2D3C, 3D3C)
@@ -71,7 +71,7 @@ function main()
             tau_g = 0.75,
         )
         init_fields!(sim_mhd; rho = 1.0, u = 0.0, B = 0.0)
-        JET.@test_opt target_modules = (LBM,) _run_step(sim_mhd)
+        JET.@test_opt target_modules = (LingXiaoLBM,) _run_step(sim_mhd)
     end
 
     # Hartmann Magnetic Wall BCs (Insulating & Conducting)
@@ -93,7 +93,7 @@ function main()
             tau_g = 1.4,
         )
         init_fields!(sim_h; rho = 1.0, u = 0.0, B = 0.0)
-        JET.@test_opt target_modules = (LBM,) _run_step(sim_h)
+        JET.@test_opt target_modules = (LingXiaoLBM,) _run_step(sim_h)
     end
 
     # Phase 2 Compressible Hydro + ThermalWallBoundary + Shock Sensor
@@ -120,7 +120,7 @@ function main()
         shock_sensor = true,
     )
     init_fields!(sim_comp_th; rho = 1.0, u = (0.02, 0.0), T = 1.0)
-    JET.@test_opt target_modules = (LBM,) _run_step(sim_comp_th)
+    JET.@test_opt target_modules = (LingXiaoLBM,) _run_step(sim_comp_th)
 
     # Phase 2 Compressible MHD + Lattice-GLM (1D3C, 2D2C, 3D3C)
     for (dim, nc, N) in ((1, 3, 8), (2, 2, (8, 8)), (3, 3, (6, 6, 6)))
@@ -145,7 +145,7 @@ function main()
             p = 0.1,
             B = ntuple(a -> a == 1 ? 0.05 : 0.02, nc),
         )
-        JET.@test_opt target_modules = (LBM,) _run_step(sim_cmhd_glm)
+        JET.@test_opt target_modules = (LingXiaoLBM,) _run_step(sim_cmhd_glm)
     end
 
     # Phase 2 Compressible Galilean Shift U0 = (1, 0) + Open/FreeSlip BCs
@@ -173,7 +173,7 @@ function main()
         U0 = (1, 0),
     )
     init_fields!(sim_u0; rho = 1.0, u = (0.95, 0.0), p = 0.38^2 / 1.4)
-    JET.@test_opt target_modules = (LBM,) _run_step(sim_u0)
+    JET.@test_opt target_modules = (LingXiaoLBM,) _run_step(sim_u0)
 
     # Phase 3 SDF Obstacles & Bouzidi Curved-Wall Closures (Hydro & Compressible MHD + GLM)
     cyl_obs = CylinderObstacle((0.5, 0.5), 0.18; omega = 0.02, thermal_bc = :isothermal, T_wall = 1.05)
@@ -188,7 +188,7 @@ function main()
             obstacle_mode = :bouzidi_linear,
         )
         init_fields!(sim_obs; rho = 1.0, u = (0.01, 0.0))
-        JET.@test_opt target_modules = (LBM,) _run_step(sim_obs)
+        JET.@test_opt target_modules = (LingXiaoLBM,) _run_step(sim_obs)
     end
     sim_obs_cmhd = Simulation(
         ;
@@ -205,7 +205,7 @@ function main()
         obstacles = cyl_obs,
     )
     init_fields!(sim_obs_cmhd; rho = 1.0, u = (0.01, 0.0, 0.0), T = 1.0, B = (0.02, 0.01, 0.0))
-    JET.@test_opt target_modules = (LBM,) _run_step(sim_obs_cmhd)
+    JET.@test_opt target_modules = (LingXiaoLBM,) _run_step(sim_obs_cmhd)
 
     bcs_sponge = DomainBoundaries(
         2;
@@ -226,7 +226,7 @@ function main()
         obstacles = CylinderObstacle((0.35, 0.375), 0.12),
     )
     init_fields!(sim_sponge; rho = 1.0, u = (0.03, 0.0))
-    JET.@test_opt target_modules = (LBM,) _run_step(sim_sponge)
+    JET.@test_opt target_modules = (LingXiaoLBM,) _run_step(sim_sponge)
 
     p_inf = 0.18^2 / (5 / 3)
     bcs_bow2 = DomainBoundaries(
@@ -257,9 +257,9 @@ function main()
         obstacles = CylinderObstacle((-0.4, 0.0), 0.25; thermal_bc = :adiabatic, magnetic_bc = :insulating),
     )
     init_fields!(sim_mag_bow2; rho = 1.0, u = (0.279, 0.0), p = p_inf, B = (0.0, 0.015))
-    JET.@test_opt target_modules = (LBM,) _run_step(sim_mag_bow2)
-    JET.@test_opt target_modules = (LBM,) compute_obstacle_force(sim_mag_bow2)
-    JET.@test_opt target_modules = (LBM,) compute_obstacle_torque(sim_mag_bow2)
+    JET.@test_opt target_modules = (LingXiaoLBM,) _run_step(sim_mag_bow2)
+    JET.@test_opt target_modules = (LingXiaoLBM,) compute_obstacle_force(sim_mag_bow2)
+    JET.@test_opt target_modules = (LingXiaoLBM,) compute_obstacle_torque(sim_mag_bow2)
 
     bcs_bow3 = DomainBoundaries(
         3;
@@ -293,13 +293,13 @@ function main()
         obstacles = SphereObstacle((-0.3, 0.0, 0.0), 0.3; thermal_bc = :adiabatic, magnetic_bc = :insulating),
     )
     init_fields!(sim_mag_bow3; rho = 1.0, u = (0.279, 0.0, 0.0), p = p_inf, B = (0.0, 0.0, 0.015))
-    JET.@test_opt target_modules = (LBM,) _run_step(sim_mag_bow3)
-    JET.@test_opt target_modules = (LBM,) compute_obstacle_force(sim_mag_bow3)
-    JET.@test_opt target_modules = (LBM,) compute_obstacle_torque(sim_mag_bow3)
+    JET.@test_opt target_modules = (LingXiaoLBM,) _run_step(sim_mag_bow3)
+    JET.@test_opt target_modules = (LingXiaoLBM,) compute_obstacle_force(sim_mag_bow3)
+    JET.@test_opt target_modules = (LingXiaoLBM,) compute_obstacle_torque(sim_mag_bow3)
 
-    JET.@test_opt target_modules = (LBM,) compute_total_mass(sim_obs_cmhd)
-    JET.@test_opt target_modules = (LBM,) compute_total_energy(sim_obs_cmhd)
-    JET.@test_opt target_modules = (LBM,) compute_divergence_B(sim_obs_cmhd)
+    JET.@test_opt target_modules = (LingXiaoLBM,) compute_total_mass(sim_obs_cmhd)
+    JET.@test_opt target_modules = (LingXiaoLBM,) compute_total_energy(sim_obs_cmhd)
+    JET.@test_opt target_modules = (LingXiaoLBM,) compute_divergence_B(sim_obs_cmhd)
 
     sim_vec_bow3 = Simulation(
         CPU();
@@ -322,9 +322,9 @@ function main()
         obstacles = SphereObstacle((-0.3, 0.0, 0.0), 0.3; thermal_bc = :adiabatic, magnetic_bc = :insulating),
     )
     init_fields!(sim_vec_bow3; rho = 1.0, u = (0.18, 0.0, 0.0), p = 0.002, B = (0.0, 0.0, 0.02))
-    JET.@test_opt target_modules = (LBM,) _run_step(sim_vec_bow3)
-    JET.@test_opt target_modules = (LBM,) compute_obstacle_force(sim_vec_bow3)
-    JET.@test_opt target_modules = (LBM,) compute_obstacle_torque(sim_vec_bow3)
+    JET.@test_opt target_modules = (LingXiaoLBM,) _run_step(sim_vec_bow3)
+    JET.@test_opt target_modules = (LingXiaoLBM,) compute_obstacle_force(sim_vec_bow3)
+    JET.@test_opt target_modules = (LingXiaoLBM,) compute_obstacle_torque(sim_vec_bow3)
 
     bcs_stage1 = DomainBoundaries(
         2;
@@ -368,7 +368,7 @@ function main()
         ),
     )
     init_fields!(sim_stage1; rho = 1.0, u = (0.2, 0.0), p = 0.002, B = (0.0, 0.02))
-    JET.@test_opt target_modules = (LBM,) _run_step(sim_stage1)
+    JET.@test_opt target_modules = (LingXiaoLBM,) _run_step(sim_stage1)
 
     sim_hall_v = Simulation(
         CPU();
@@ -379,7 +379,7 @@ function main()
         field_splitting = UniformBackgroundField((0.05, 0.0, 0.0)),
     )
     init_fields!(sim_hall_v; rho = 1.0, u = (0.02, 0.01, 0.0), p = 0.2, B = (0.01, 0.02, 0.01))
-    JET.@test_opt target_modules = (LBM,) _run_step(sim_hall_v)
+    JET.@test_opt target_modules = (LingXiaoLBM,) _run_step(sim_hall_v)
 
     sim_mi3 = Simulation(
         CPU();
@@ -400,7 +400,7 @@ function main()
         ),
     )
     init_fields!(sim_mi3; rho = 1.0, u = (0.15, 0.0, 0.0), p = 0.004, B = (0.0, 0.0, -0.02))
-    JET.@test_opt target_modules = (LBM,) _run_step(sim_mi3)
+    JET.@test_opt target_modules = (LingXiaoLBM,) _run_step(sim_mi3)
 
     sim_nest2 = Simulation(
         CPU();
@@ -409,7 +409,7 @@ function main()
         refinement = NestedRefinementConfig(NestedBox((5:12, 5:12))),
     )
     init_fields!(sim_nest2; rho = 1.0, u = (0.02, 0.01))
-    JET.@test_opt target_modules = (LBM,) _run_step(sim_nest2)
+    JET.@test_opt target_modules = (LingXiaoLBM,) _run_step(sim_nest2)
 
     sim_dist = Simulation(
         CPU();
@@ -429,10 +429,10 @@ function main()
         procs = (1, 1),
     )
     init_fields!(sim_dist; rho = 1.0, u = (0.05, 0.0), p = 0.25, B = (0.0, 0.05))
-    JET.@test_opt target_modules = (LBM,) _run_step(sim_dist)
-    JET.@test_opt target_modules = (LBM,) compute_total_mass(sim_dist)
-    JET.@test_opt target_modules = (LBM,) compute_divergence_B(sim_dist)
-    JET.@test_opt target_modules = (LBM,) compute_obstacle_force(sim_dist)
+    JET.@test_opt target_modules = (LingXiaoLBM,) _run_step(sim_dist)
+    JET.@test_opt target_modules = (LingXiaoLBM,) compute_total_mass(sim_dist)
+    JET.@test_opt target_modules = (LingXiaoLBM,) compute_divergence_B(sim_dist)
+    JET.@test_opt target_modules = (LingXiaoLBM,) compute_obstacle_force(sim_dist)
 
     println("All JET.@test_opt checks passed!")
     return length(reports)

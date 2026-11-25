@@ -1,6 +1,6 @@
 using Documenter
 using DocumenterVitepress
-using LBM
+using LingXiaoLBM
 
 # Figures under docs/src/assets/figures/ are committed and checked via SHA-256
 # in `docs/check_figures.jl` rather than regenerated on every docs build.
@@ -17,12 +17,12 @@ if !isdir(figures_dir) || isempty(readdir(figures_dir))
 end
 
 makedocs(;
-    modules = [LBM],
+    modules = [LingXiaoLBM],
     authors = "Hongyang Zhou <hyzhou@umich.edu> and contributors",
-    repo = Documenter.Remotes.GitHub("henry2004y", "LBM.jl"),
-    sitename = "LBM.jl",
+    repo = Documenter.Remotes.GitHub("henry2004y", "LingXiaoLBM.jl"),
+    sitename = "LingXiaoLBM.jl",
     format = DocumenterVitepress.MarkdownVitepress(
-        repo = "github.com/henry2004y/LBM.jl",
+        repo = "github.com/henry2004y/LingXiaoLBM.jl",
         devbranch = "main",
         devurl = "dev",
     ),
@@ -46,7 +46,7 @@ makedocs(;
 
 if get(ENV, "CI", "false") == "true"
     deploydocs(;
-        repo = "github.com/henry2004y/LBM.jl.git",
+        repo = "github.com/henry2004y/LingXiaoLBM.jl.git",
         target = "build",
         branch = "gh-pages",
         devbranch = "main",

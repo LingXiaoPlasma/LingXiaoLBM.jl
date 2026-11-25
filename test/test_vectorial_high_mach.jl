@@ -1,6 +1,6 @@
 using Test
 using KernelAbstractions: CPU
-using LBM
+using LingXiaoLBM
 using StaticArrays
 
 function _interior_l2(a::AbstractArray{FT}, b::AbstractArray{FT}, grid::UniformGrid{D}) where {D, FT}
@@ -762,8 +762,8 @@ end
 
         # SimulatedMPIComm 2-rank and 4-rank parity vs s_cpu
         for procs in ((2, 1, 1), (2, 2, 1))
-            comms = LBM.make_simulated_comms(prod(procs))
-            res = LBM.run_simulated_ranks(
+            comms = LingXiaoLBM.make_simulated_comms(prod(procs))
+            res = LingXiaoLBM.run_simulated_ranks(
                 c -> begin
                     s = build_3d_parity(false; comm = c, procs = procs)
                     run_simulation!(s; nsteps = 8)
@@ -796,7 +796,7 @@ end
         save_checkpoint(s_half, ckpt_path)
         try
             s_reloaded = load_checkpoint(ckpt_path)
-            @test s_reloaded.state.f isa LBM.Distributions.MagneticPopulationBuffer
+            @test s_reloaded.state.f isa LingXiaoLBM.Distributions.MagneticPopulationBuffer
             run_simulation!(s_reloaded; nsteps = 5)
             @test maximum(abs, s_reloaded.state.fields.rho[ir...] .- s_cont.state.fields.rho[ir...]) <= 1.0e-15
             @test maximum(abs, s_reloaded.state.fields.u[ir..., :] .- s_cont.state.fields.u[ir..., :]) <= 1.0e-15

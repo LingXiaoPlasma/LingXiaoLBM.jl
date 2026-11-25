@@ -1,4 +1,4 @@
-using LBM
+using LingXiaoLBM
 using Printf
 
 """
@@ -34,7 +34,7 @@ end
 
 function print_header(title::AbstractString)
     println("="^72)
-    println("LBM.jl Example: ", title)
+    println("LingXiaoLBM.jl Example: ", title)
     if smoke_mode()
         println("[smoke mode: LBM_EXAMPLE_STEPS=", ENV["LBM_EXAMPLE_STEPS"], "]")
     end

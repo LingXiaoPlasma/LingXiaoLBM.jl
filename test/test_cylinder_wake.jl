@@ -1,6 +1,6 @@
 using Test
 using KernelAbstractions
-using LBM
+using LingXiaoLBM
 
 @testset "Schäfer-Turek 2D Cylinder Wake & Sponge Outflow" begin
     @testset "Sponge Outflow CPU vs KA Parity (2D & 3D)" begin

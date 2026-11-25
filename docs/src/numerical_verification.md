@@ -1,6 +1,6 @@
 # Numerical Verification & Regression Gates
 
-Correctness across all `LBM.jl` modules is locked down by continuous automated test suites covering algebraic lattice properties, convergence rates, backend bit-level/FP parity, memory allocations, regression fingerprints, and documentation provenance.
+Correctness across all `LingXiaoLBM.jl` modules is locked down by continuous automated test suites covering algebraic lattice properties, convergence rates, backend bit-level/FP parity, memory allocations, regression fingerprints, and documentation provenance.
 
 ## 1. Lattice Moment Isotropy (`test/test_lattices.jl`)
 
@@ -19,7 +19,7 @@ Every physics regime tests host `Polyester` kernels against portable `KernelAbst
 
 ## 4. Distributed MPI Parity (`L∞ ≤ 10⁻¹⁴`)
 
-`test/test_mpi_distributed.jl` compares 2-rank and 4-rank decompositions against 1-rank serial references across 1D, 2D, and 3D isothermal and compressible Hydro/MHD (including curved Bouzidi obstacles crossing rank boundaries, parallel `.pvtr` export, and sharded JLD2 checkpoint/restart) under both `SimulatedMPIComm` and real `mpiexec` processes (`LBMMPIExt`), verifying machine-precision $L_\infty \le 10^{-14}$ parity. `test/test_nested_refinement.jl` and `test/test_ionosphere_mi.jl` further verify multi-rank parity for co-located and partial-overlap sub-communicator static `2:1` nested MPI and coupled M–I runs.
+`test/test_mpi_distributed.jl` compares 2-rank and 4-rank decompositions against 1-rank serial references across 1D, 2D, and 3D isothermal and compressible Hydro/MHD (including curved Bouzidi obstacles crossing rank boundaries, parallel `.pvtr` export, and sharded JLD2 checkpoint/restart) under both `SimulatedMPIComm` and real `mpiexec` processes (`LingXiaoLBMMPIExt`), verifying machine-precision $L_\infty \le 10^{-14}$ parity. `test/test_nested_refinement.jl` and `test/test_ionosphere_mi.jl` further verify multi-rank parity for co-located and partial-overlap sub-communicator static `2:1` nested MPI and coupled M–I runs.
 
 ## 5. Steady-State Allocation Floor (`test/test_alloc_scaling.jl`)
 

@@ -1,5 +1,5 @@
 # ==============================================================================
-# LBM.jl Vectorial Boris/Hall, M-I Coupling & Static 2:1 Nested Benchmarks
+# LingXiaoLBM.jl Vectorial Boris/Hall, M-I Coupling & Static 2:1 Nested Benchmarks
 #
 # Run:
 #   julia --startup-file=no --threads=1 --project=benchmark benchmark/nested_mi_benchmarks.jl
@@ -7,7 +7,7 @@
 # ==============================================================================
 
 using KernelAbstractions
-using LBM
+using LingXiaoLBM
 using Printf
 
 function time_sim(sim::Simulation; warmup::Int = 3, nsteps::Int = 10)
@@ -225,7 +225,7 @@ end
 function main()
     println("="^92)
     @printf(
-        "LBM.jl Vectorial, M-I & Nested Benchmarks | Threads = %d | Julia %s\n",
+        "LingXiaoLBM.jl Vectorial, M-I & Nested Benchmarks | Threads = %d | Julia %s\n",
         Threads.nthreads(),
         string(VERSION),
     )

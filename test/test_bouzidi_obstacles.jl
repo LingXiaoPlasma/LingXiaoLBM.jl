@@ -1,7 +1,7 @@
 using Test
 using KernelAbstractions
 using StaticArrays
-using LBM
+using LingXiaoLBM
 
 function _tc_exact_vel(r::Real, R1::Real, R2::Real, u1::Real)
     omega1 = u1 / R1

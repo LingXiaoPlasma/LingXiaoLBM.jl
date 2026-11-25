@@ -2,7 +2,7 @@
 
 # Support Matrix
 
-This page is the single source of truth for implemented and verified capabilities in `LBM.jl` `v0.1`. `docs/check_claims.jl` verifies automatically that every table row carries a concrete `Verified` reference and that the machine-readable `LATTICE_CONTRACT` matches `src/core/Lattices.jl`.
+This page is the single source of truth for implemented and verified capabilities in `LingXiaoLBM.jl` `v0.1`. `docs/check_claims.jl` verifies automatically that every table row carries a concrete `Verified` reference and that the machine-readable `LATTICE_CONTRACT` matches `src/core/Lattices.jl`.
 
 ## 1. Compile-Time Velocity Sets (`VelocitySet{D, Q, FT}`)
 
@@ -53,14 +53,14 @@ This page is the single source of truth for implemented and verified capabilitie
 | Ionosphere M–I coupling | `IonosphereModel`, `IonosphereCoupler`, `solve_ionosphere_potential!`, `update_ionosphere!`, `compute_cross_polar_cap_potential` ($J_\parallel \to \Sigma_P(J_\parallel), \Sigma_H(J_\parallel) \to \Phi \to \mathbf{E}\times\mathbf{B}_0/|\mathbf{B}_0|^2 + \boldsymbol{\Omega}_{\text{corot}}\times\mathbf{r}$ onto 3D3C `:magnetosphere_inner` with arbitrary 3D dipole tilt) | `test/test_ionosphere_mi.jl` |
 | Static `2:1` nested refinement | `NestedBox`, `NestedRefinementConfig` (telescopic & multi-patch sibling tuples; `reflux = true` Berger–Colella flux refluxing on `:vectorial`; `repartition = true` all-ranks MPI fine load balancing for single-box levels via host-staged transfers), `NestedLevel`, `NestedPatchGroup`, `num_levels`, `num_patches`, `level_sim`, `finest_level` (CPU/KA/CUDA + co-located, partial-overlap, and repartitioned multi-rank MPI `2:1` Berger–Oliger sub-cycling across 1D/2D/3D) | `test/test_nested_refinement.jl`, `test/test_mpi_distributed.jl` |
 | Magnetic splitting | `NoBackgroundField`, `UniformBackgroundField`, `LineDipole2D`, `DipoleField` | `test/test_field_splitting.jl`, `test/test_magnetized_obstacle.jl` |
-| Backends & Precision | `CPU()` (`Polyester` + KA, `0 B` CPU steady allocations), `CUDABackend()` (`Float64` & `Float32`), `SimulatedMPIComm`, `LBMMPIExt` (`MPI.Comm`, MS-MPI/OpenMPI, `gpu_aware_mpi = false | true | :auto` via `mpi_has_cuda`; live CUDA-aware MPI RDMA hardware untested in CI) | `test/test_alloc_scaling.jl`, `test/test_gpu_backend.jl`, `test/test_mpi_distributed.jl` |
+| Backends & Precision | `CPU()` (`Polyester` + KA, `0 B` CPU steady allocations), `CUDABackend()` (`Float64` & `Float32`), `SimulatedMPIComm`, `LingXiaoLBMMPIExt` (`MPI.Comm`, MS-MPI/OpenMPI, `gpu_aware_mpi = false | true | :auto` via `mpi_has_cuda`; live CUDA-aware MPI RDMA hardware untested in CI) | `test/test_alloc_scaling.jl`, `test/test_gpu_backend.jl`, `test/test_mpi_distributed.jl` |
 | I/O & Checkpoints | Serial `.vtr` & parallel MPI `.pvtr` + per-rank `.vtr` rectilinear grids (flat & nested) with rank-0 `.pvd` series (`WriteVTK`), serial & multi-rank sharded `JLD2` binary restart checkpoints | `test/test_io_callbacks.jl`, `test/test_mpi_distributed.jl` |
 
 ## 5. Non-Goals & Claim Discipline Dictionary
 
 The following claims are audited against documentation pages by `docs/check_claims.jl`:
 
-| Disallowed Claim | Accurate Contract in `LBM.jl` `v0.1` |
+| Disallowed Claim | Accurate Contract in `LingXiaoLBM.jl` `v0.1` |
 | :--- | :--- |
 | "arbitrary lattice" / "arbitrary-lattice" | Compile-time `VelocitySet{D,Q,FT}` instances listed in §1 (`D1Q3`..`D3Q27`, magnetic `D1Q3_mag`/`D2Q5`/`D2Q9_mag`/`D3Q7`). |
 | "unconditionally stable" | Explicit discrete-velocity LBM subject to acoustic/fast-magnetosonic CFL bounds, relaxation positivity ($\tau > 0.5$), and compressible positivity floor guards (`rho_floor`, `p_floor`). |

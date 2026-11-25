@@ -5,7 +5,7 @@
 #       julia --project=. docs/check_api_coverage.jl --list
 # Exit: 0 = pass, 1 = missing docstrings or allowlist ceiling exceeded.
 
-using LBM
+using LingXiaoLBM
 using REPL
 
 const ALLOWLIST_CEILING = 0
@@ -14,12 +14,12 @@ const ALLOWLIST_PATH = joinpath(@__DIR__, "api_allowlist.txt")
 """
     exported_names() -> Vector{Symbol}
 
-All exported names of `LBM` (excluding root `:LBM`).
+All exported names of `LingXiaoLBM` (excluding root `:LingXiaoLBM`).
 """
-exported_names() = sort([n for n in names(LBM) if Base.isexported(LBM, n) && n !== :LBM])
+exported_names() = sort([n for n in names(LingXiaoLBM) if Base.isexported(LingXiaoLBM, n) && n !== :LingXiaoLBM])
 
 has_docstring(name::Symbol) =
-    !occursin("no documentation found", lowercase(string(REPL.doc(Docs.Binding(LBM, name)))))
+    !occursin("no documentation found", lowercase(string(REPL.doc(Docs.Binding(LingXiaoLBM, name)))))
 
 """
     undocumented() -> Vector{Symbol}

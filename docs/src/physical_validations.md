@@ -1,6 +1,6 @@
 # Physical Validations
 
-`LBM.jl` validates eleven canonical fluid and plasma physics problems spanning viscous channels, incompressible wakes, Alfvén waves, shock tubes, magnetic reconnection, and moderate- to high-Mach magnetized bow shocks. Each regime also has a standalone runnable script under `examples/`.
+`LingXiaoLBM.jl` validates eleven canonical fluid and plasma physics problems spanning viscous channels, incompressible wakes, Alfvén waves, shock tubes, magnetic reconnection, and moderate- to high-Mach magnetized bow shocks. Each regime also has a standalone runnable script under `examples/`.
 
 ## 1. Poiseuille & Couette Channel Flows
 
@@ -59,7 +59,7 @@
 
 ```julia
 using KernelAbstractions: CPU
-using LBM
+using LingXiaoLBM
 
 w_y = ConductingWallBoundary((0.0, 0.0); Bn_wall = 0.0)
 bcs = DomainBoundaries(2; faces = (PeriodicBoundary(), PeriodicBoundary(), w_y, w_y))

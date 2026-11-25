@@ -1,9 +1,9 @@
-module LBMMPIExt
+module LingXiaoLBMMPIExt
 
 using MPI: MPI
 using StaticArrays: SVector
-using LBM.DistributedDomain: CartesianPartition, GhostExchange
-import LBM.DistributedDomain:
+using LingXiaoLBM.DistributedDomain: CartesianPartition, GhostExchange
+import LingXiaoLBM.DistributedDomain:
     comm_rank,
     comm_size,
     comm_split,
@@ -154,4 +154,4 @@ function mpi_p2p_exchange!(
     return nothing
 end
 
-end # module LBMMPIExt
+end # module LingXiaoLBMMPIExt

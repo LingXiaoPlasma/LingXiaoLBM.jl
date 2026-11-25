@@ -1,6 +1,6 @@
 using BenchmarkTools
 using KernelAbstractions
-using LBM
+using LingXiaoLBM
 
 const SUITE = BenchmarkGroup()
 
@@ -447,7 +447,7 @@ const BENCH_SIM_MAP = Dict(
 
 function run_benchmarks(; seconds::Float64 = 0.5, samples::Int = 5)
     println("="^74)
-    println(" Running LBM.jl Benchmark Suite (BenchmarkTools)")
+    println(" Running LingXiaoLBM.jl Benchmark Suite (BenchmarkTools)")
     println("="^74)
     allocs = check_allocations()
     println("Allocation gate (0 B CPU): ", allocs)

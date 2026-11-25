@@ -3,7 +3,7 @@
 layout: home
 
 hero:
-  name: "LBM.jl"
+  name: "LingXiaoLBM.jl"
   text: "Pure-Julia 1D/2D/3D CFD & MHD"
   tagline: "Double-buffered Lattice-Boltzmann hydrodynamics and compressible magnetohydrodynamics across CPU, CUDA, and MPI"
   actions:
@@ -23,13 +23,13 @@ features:
   - title: Compressible & Dellar Vector MHD
     details: Double-distribution total-energy and vectorial Jin–Xin (:vectorial + boris_cA) closures, cubic Mach-defect correction, Ducros/pressure shock sensor, B₀ + B₁ splitting, and Lattice-Dedner GLM.
   - title: CPU · CUDA · Plimpton MPI
-    details: Allocation-free Polyester CPU loops, GPU kernels via KernelAbstractions & LBMCUDAExt, and 2D-message Plimpton halo sweeps via LBMMPIExt.
+    details: Allocation-free Polyester CPU loops, GPU kernels via KernelAbstractions & LingXiaoLBMCUDAExt, and 2D-message Plimpton halo sweeps via LingXiaoLBMMPIExt.
 ---
 ```
 
-# LBM.jl Overview
+# LingXiaoLBM.jl Overview
 
-`LBM.jl` is a pure-Julia Lattice-Boltzmann solver for **1D, 2D, and 3D hydrodynamics and
+`LingXiaoLBM.jl` is a pure-Julia Lattice-Boltzmann solver for **1D, 2D, and 3D hydrodynamics and
 magnetohydrodynamics (MHD)** in both weakly compressible (isothermal) and compressible
 shock-capturing regimes. Inspired by related Julia Lattice-Boltzmann packages such as
 [lbxflow](https://github.com/grasingerm/lbxflow), it combines Struct-of-Arrays (SoA)
@@ -56,8 +56,8 @@ flowchart TB
 
     subgraph BACKENDS["Hardware Extensions"]
         CPU["CPU<br/>Polyester (0 B alloc) & KA"]
-        CUDA["GPU<br/>LBMCUDAExt (FP32/FP64)"]
-        MPI["Distributed<br/>LBMMPIExt Plimpton 2D Sweep"]
+        CUDA["GPU<br/>LingXiaoLBMCUDAExt (FP32/FP64)"]
+        MPI["Distributed<br/>LingXiaoLBMMPIExt Plimpton 2D Sweep"]
         CPU ~~~ CUDA ~~~ MPI
     end
 
@@ -76,7 +76,7 @@ flowchart TB
 
 ```julia
 using KernelAbstractions: CPU
-using LBM
+using LingXiaoLBM
 
 bcs = DomainBoundaries(
     2;
@@ -106,7 +106,7 @@ run_simulation!(sim; nsteps = 500)
 
 ```julia
 using KernelAbstractions: CPU
-using LBM
+using LingXiaoLBM
 
 sim = Simulation(
     CPU();
@@ -156,7 +156,7 @@ run_simulation!(sim; nsteps = 100)
 
 ## Verification & Benchmarks
 
-`LBM.jl` passes 2,400+ unit, physics, parity, QA, and documentation checks across 1D/2D/3D regimes:
+`LingXiaoLBM.jl` passes 2,400+ unit, physics, parity, QA, and documentation checks across 1D/2D/3D regimes:
 
 | Benchmark / Gate | Verification Criterion | Test File |
 | :--- | :--- | :--- |
@@ -174,7 +174,7 @@ run_simulation!(sim; nsteps = 100)
 | **Ionosphere M–I Coupling** | 2nd-order spherical elliptic solver ($Y_1^1$, Hall rotation), 3D dipole tilt, corotation, auroral conductance & 3D3C CPCP | `test/test_ionosphere_mi.jl` |
 | **Static `2:1` Nested Refinement** | Acoustic-scaling Berger–Oliger sub-cycling, Berger–Colella refluxing, co-located & partial-overlap nested MPI, 3D3C nested M–I | `test/test_nested_refinement.jl` |
 | **Harris Sheet Reconnection** | $X$-point $J_z$ peak, flux growth $\Phi(t)$, `2D2C` & `2D3C` guide field | `test/test_harris_reconnection.jl` |
-| **CUDA GPU Parity (`LBMCUDAExt`)** | `Float64` ($<10^{-12}$) & `Float32` ($<10^{-5}$), `allowscalar(false)` | `test/test_gpu_backend.jl` |
+| **CUDA GPU Parity (`LingXiaoLBMCUDAExt`)** | `Float64` ($<10^{-12}$) & `Float32` ($<10^{-5}$), `allowscalar(false)` | `test/test_gpu_backend.jl` |
 | **MPI Plimpton Sweep & Parallel I/O** | 1-, 2-, 4-rank parity $L_\infty \le 10^{-14}$ (`89.8%`–`93.6%` eff.), parallel `.pvtr` & sharded JLD2 restart | `test/test_mpi_distributed.jl` |
 | **Steady-State Allocations & Locks** | `0 B` CPU heap allocations (`test_alloc_scaling.jl`) & SHA fingerprints | `test/test_alloc_scaling.jl`, `test/reference_fingerprints.jl` |
 | **Docs & Provenance** | 100% exported docstrings (`237/237`), SHA-256 figure manifest | `test/test_docs.jl`, `docs/check_figures.jl` |

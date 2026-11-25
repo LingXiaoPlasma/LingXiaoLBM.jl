@@ -1,4 +1,4 @@
-module LBM
+module LingXiaoLBM
 
 include("core/TimerUtils.jl")
 using .TimerUtils: @optional_timeit
@@ -546,4 +546,4 @@ export AbstractCallback,
 
 include("simulation/PrecompileWorkload.jl")
 
-end # module LBM
+end # module LingXiaoLBM

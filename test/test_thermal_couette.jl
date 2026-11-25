@@ -1,6 +1,6 @@
 using Test
 using KernelAbstractions: CPU
-using LBM
+using LingXiaoLBM
 
 _rel_l2(a, b) = sqrt(sum(abs2, a .- b) / sum(abs2, b))
 

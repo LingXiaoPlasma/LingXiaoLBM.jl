@@ -1,7 +1,7 @@
-module LBMCUDAExt
+module LingXiaoLBMCUDAExt
 
 using CUDA: CUDA, CUDABackend, CuArray
-import LBM.BackendServices:
+import LingXiaoLBM.BackendServices:
     device_kind,
     device_synchronize,
     device_workspace,
@@ -49,4 +49,4 @@ Return a human-readable identifier for the active CUDA device.
 device_kind(::CUDABackend) =
     CUDA.functional() ? "CUDA ($(CUDA.name(CUDA.device())))" : "CUDA (unavailable)"
 
-end # module LBMCUDAExt
+end # module LingXiaoLBMCUDAExt

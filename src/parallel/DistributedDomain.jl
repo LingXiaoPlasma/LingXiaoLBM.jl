@@ -251,7 +251,7 @@ comm_size(::Nothing) = 1
     mpi_has_cuda(comm) -> Bool
 
 Return `true` when `comm` is backed by a CUDA-aware MPI library (`MPI.has_cuda()` under
-`LBMMPIExt`), and `false` for serial (`nothing`), `SimulatedMPIComm`, or host-only MPI.
+`LingXiaoLBMMPIExt`), and `false` for serial (`nothing`), `SimulatedMPIComm`, or host-only MPI.
 """
 mpi_has_cuda(::Any) = false
 
@@ -275,7 +275,7 @@ Returns `value` unchanged when `comm === nothing` or single-rank.
     global_reduce!(buf::Array{FT}, op, comm) -> buf
 
 In-place elementwise global reduction across all MPI ranks (`MPI.Allreduce!` under
-`LBMMPIExt`, deterministic in-process reduction under `SimulatedMPIComm`, and a zero-cost
+`LingXiaoLBMMPIExt`, deterministic in-process reduction under `SimulatedMPIComm`, and a zero-cost
 no-op when `comm === nothing`).
 """
 @inline global_reduce!(buf::Array, ::Any, ::Nothing) = buf
@@ -286,7 +286,7 @@ no-op when `comm === nothing`).
 
 Initiate asynchronous halo exchange along spatial `axis` for buffer `buf` with `n_comp`
 vector/population components, returning an opaque waitable request handle. Executed inside
-the Plimpton coordinate-sweep step via `LBMMPIExt` or `SimulatedMPIComm`.
+the Plimpton coordinate-sweep step via `LingXiaoLBMMPIExt` or `SimulatedMPIComm`.
 """
 function mpi_exchange_axis_begin! end
 

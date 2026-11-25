@@ -1,8 +1,8 @@
 # Distributed MPI & GPU Execution
 
-`LBM.jl` executes on NVIDIA GPUs via `ext/LBMCUDAExt.jl` (`CUDA.jl`) and across distributed memory ranks via `ext/LBMMPIExt.jl` (`MPI.jl`) using the Plimpton sequential ghost-inclusive halo sweep.
+`LingXiaoLBM.jl` executes on NVIDIA GPUs via `ext/LingXiaoLBMCUDAExt.jl` (`CUDA.jl`) and across distributed memory ranks via `ext/LingXiaoLBMMPIExt.jl` (`MPI.jl`) using the Plimpton sequential ghost-inclusive halo sweep.
 
-## 1. GPU Acceleration (`LBMCUDAExt`)
+## 1. GPU Acceleration (`LingXiaoLBMCUDAExt`)
 
 Every core array buffer, grid, boundary, obstacle link list, and workspace implements `Adapt.@adapt_structure` so `Simulation(CUDABackend(); ...)` promotes state arrays onto device memory and launches portable `KernelAbstractions` kernels:
 
@@ -12,7 +12,7 @@ Every core array buffer, grid, boundary, obstacle link list, and workspace imple
 - **Async Host Staging:** `BackendServices.jl` provides [`stage_to_host!`](@ref), [`pinned_buffer`](@ref), and [`device_synchronize`](@ref) so `Diagnostics`, `VTKCallback`, and checkpoints transfer snapshots cleanly without unnecessary kernel blocking.
 
 ```julia
-using CUDA, LBM
+using CUDA, LingXiaoLBM
 
 if CUDA.functional()
     sim = Simulation(
@@ -30,7 +30,7 @@ if CUDA.functional()
 end
 ```
 
-## 2. Plimpton Sequential Ghost-Inclusive Sweep (`LBMMPIExt`)
+## 2. Plimpton Sequential Ghost-Inclusive Sweep (`LingXiaoLBMMPIExt`)
 
 Because D2Q9, D3Q19, and D3Q27 stream diagonally across edges and corners (e.g., $\mathbf{c}_i = (1, -1, 1)$), a single non-sequential face exchange leaves diagonal ghost corners stale. Instead of maintaining 8-neighbor (2D) or 26-neighbor (3D) corner buffers, `DistributedDomain.jl` performs a Plimpton sequential coordinate sweep in at most $2D$ neighbor messages:
 
@@ -46,7 +46,7 @@ Because D2Q9, D3Q19, and D3Q27 stream diagonally across edges and corners (e.g.,
 
 ```julia
 using KernelAbstractions: CPU
-using LBM
+using LingXiaoLBM
 
 comms = make_simulated_comms(4)
 masses = run_simulated_ranks(comms) do c
@@ -59,7 +59,7 @@ end
 
 ## 3. Distributed Static `2:1` Nested Refinement
 
-Static `2:1` telescopic nested levels (`refinement = NestedRefinementConfig(...)`) run across MPI ranks in two modes under `LBMMPIExt` and `SimulatedMPIComm`:
+Static `2:1` telescopic nested levels (`refinement = NestedRefinementConfig(...)`) run across MPI ranks in two modes under `LingXiaoLBMMPIExt` and `SimulatedMPIComm`:
 
 - **Co-located Nested MPI:** When all ranks intersect a child `NestedBox` (each overlapping by at least the required coarse margin), every rank holds its local slice of both parent and child grids and advances both levels in lockstep with local coarse↔fine prolongation, restriction, and Berger–Colella flux refluxing.
 - **Partial-Overlap Sub-Communicator Nested MPI:** When a refined `NestedBox` covers only a subset of ranks in the parent communicator, `Simulation` splits the parent communicator via `comm_split` into an active child sub-communicator for intersecting ranks and assigns a lightweight `NestedInactiveLevel` placeholder to non-intersecting ranks. Cross-communicator halo prolongation, coarse-cell restriction, and refluxing stay local to active child ranks, while global reductions ([`compute_obstacle_force`](@ref), [`compute_obstacle_torque`](@ref), and [`compute_cross_polar_cap_potential`](@ref)) aggregate cleanly on the root communicator.
@@ -67,7 +67,7 @@ Static `2:1` telescopic nested levels (`refinement = NestedRefinementConfig(...)
 
 ```julia
 using KernelAbstractions: CPU
-using LBM
+using LingXiaoLBM
 
 comms = make_simulated_comms(4)
 masses = run_simulated_ranks(comms) do c

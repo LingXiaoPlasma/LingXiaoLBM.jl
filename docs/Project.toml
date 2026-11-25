@@ -3,7 +3,7 @@ CairoMakie = "13f3f980-e62b-5c42-98c6-ff1f3baf88f0"
 Documenter = "e30172f5-a6a5-5a46-863b-614d45cd2de4"
 DocumenterVitepress = "4710194d-e776-4893-9690-8d956a29c365"
 KernelAbstractions = "63c18a36-062a-441e-b654-da1e3ab1ce7c"
-LBM = "15fcfd76-43dc-4eac-bf9f-42c776f6f5fa"
+LingXiaoLBM = "15fcfd76-43dc-4eac-bf9f-42c776f6f5fa"
 Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
 REPL = "3fa0cd96-eef1-5676-8a61-b3b8758bbffb"
 ReadVTK = "dc215faf-f008-4882-a9f7-a79a826fadc3"
@@ -13,4 +13,4 @@ TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
 TimerOutputs = "a759f4b9-e2f1-59dc-863e-4aeb61b1ea8f"
 
 [sources]
-LBM = {path = "C:\\Users\\hyzhou\\Documents\\GitHub\\LBM.jl"}
+LingXiaoLBM = {path = ".."}

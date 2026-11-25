@@ -12,7 +12,7 @@ const _DOCS_SRC = joinpath(_PAGES_DIR, "src")
 """
     documented_modules(path = "docs/src/api.md") -> Vector{String}
 
-All `LBM.<Submodule>` entries listed across all `@autodocs` blocks in `api.md` (sorted, may
+All `LingXiaoLBM.<Submodule>` entries listed across all `@autodocs` blocks in `api.md` (sorted, may
 preserve duplicates if caller checks for them; see `documented_modules_raw`).
 """
 function documented_modules_raw(path = joinpath(_DOCS_SRC, "api.md"))
@@ -24,9 +24,9 @@ function documented_modules_raw(path = joinpath(_DOCS_SRC, "api.md"))
         for raw in split(m.captures[1], ',')
             entry = strip(raw)
             isempty(entry) && continue
-            entry == "LBM" && continue
-            startswith(entry, "LBM.") || continue
-            push!(mods, entry[(length("LBM.") + 1):end])
+            entry == "LingXiaoLBM" && continue
+            startswith(entry, "LingXiaoLBM.") || continue
+            push!(mods, entry[(length("LingXiaoLBM.") + 1):end])
         end
     end
     return mods
@@ -35,11 +35,11 @@ end
 documented_modules(path = joinpath(_DOCS_SRC, "api.md")) = sort(unique(documented_modules_raw(path)))
 
 """
-    source_modules(path = "src/LBM.jl") -> Vector{String}
+    source_modules(path = "src/LingXiaoLBM.jl") -> Vector{String}
 
-Submodules imported via `using .<Name>` in `src/LBM.jl`.
+Submodules imported via `using .<Name>` in `src/LingXiaoLBM.jl`.
 """
-function source_modules(path = joinpath(_SRC_ROOT, "LBM.jl"))
+function source_modules(path = joinpath(_SRC_ROOT, "LingXiaoLBM.jl"))
     text = read(path, String)
     return sort(unique([m.captures[1] for m in eachmatch(r"^using \.([A-Za-z0-9_]+)\b"m, text)]))
 end
@@ -83,16 +83,16 @@ function check_api_modules()
     raw_mods = documented_modules_raw()
     for name in unique(raw_mods)
         if count(==(name), raw_mods) > 1
-            push!(problems, "module `LBM.$name` appears multiple times in docs/src/api.md `@autodocs` blocks")
+            push!(problems, "module `LingXiaoLBM.$name` appears multiple times in docs/src/api.md `@autodocs` blocks")
         end
     end
     documented = sort(unique(raw_mods))
     actual = source_modules()
     for name in setdiff(actual, documented)
-        push!(problems, "module `LBM.$name` is used in `src/LBM.jl` but missing from `docs/src/api.md`")
+        push!(problems, "module `LingXiaoLBM.$name` is used in `src/LingXiaoLBM.jl` but missing from `docs/src/api.md`")
     end
     for name in setdiff(documented, actual)
-        push!(problems, "module `LBM.$name` is listed in `docs/src/api.md` but not a submodule in `src/LBM.jl`")
+        push!(problems, "module `LingXiaoLBM.$name` is listed in `docs/src/api.md` but not a submodule in `src/LingXiaoLBM.jl`")
     end
     return problems
 end

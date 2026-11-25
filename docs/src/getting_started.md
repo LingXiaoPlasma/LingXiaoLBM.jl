@@ -2,17 +2,17 @@
 
 ## Installation
 
-Install `LBM.jl` from the repository or local development path:
+Install `LingXiaoLBM.jl` from the repository or local development path:
 
 ```julia
 using Pkg
-Pkg.develop(url = "https://github.com/henry2004y/LBM.jl")
+Pkg.develop(url = "https://github.com/henry2004y/LingXiaoLBM.jl")
 ```
 
-To enable NVIDIA GPU execution or multi-rank distributed MPI, also add `CUDA` and/or `MPI` to your active environment so Julia automatically loads `LBMCUDAExt` and `LBMMPIExt`:
+To enable NVIDIA GPU execution or multi-rank distributed MPI, also add `CUDA` and/or `MPI` to your active environment so Julia automatically loads `LingXiaoLBMCUDAExt` and `LingXiaoLBMMPIExt`:
 
 ```julia
-using CUDA, MPI, LBM
+using CUDA, MPI, LingXiaoLBM
 ```
 
 ## Dimensionless Unit Conversion (`LBMUnits`)
@@ -20,7 +20,7 @@ using CUDA, MPI, LBM
 Lattice-Boltzmann kernels advance on uniform cell spacing $\Delta x_{\text{lat}} = 1$ and time step $\Delta t_{\text{lat}} = 1$ with isothermal lattice sound speed $c_s^2 = 1/3$. [`LBMUnits`](@ref) translates between physical (or normalized dimensionless) units and lattice quantities:
 
 ```julia
-using LBM
+using LingXiaoLBM
 
 units_hydro = lbm_units_hydro(;
     L_phys = 1.0,
@@ -56,7 +56,7 @@ Every workflow follows three steps:
 
 ```julia
 using KernelAbstractions: CPU
-using LBM
+using LingXiaoLBM
 
 sim = Simulation(
     CPU();
@@ -106,7 +106,7 @@ julia --project=. docs/run_examples.jl
 Inspecting available lattice parameters at the REPL:
 
 ```julia
-using LBM
+using LingXiaoLBM
 
 lat = D3Q19()
 println("dim=$(spatial_dim(lat)), Q=$(n_velocities(lat)), halo=$(halo_width(lat))")

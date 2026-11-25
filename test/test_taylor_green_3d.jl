@@ -1,7 +1,7 @@
 using Test
 using KernelAbstractions
 using StaticArrays
-using LBM
+using LingXiaoLBM
 
 function _init_tgv_chapman_enskog!(sim::Simulation, U0::Float64, bounds)
     grid = sim.grid

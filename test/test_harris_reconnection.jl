@@ -1,5 +1,5 @@
 using KernelAbstractions: CPU
-using LBM
+using LingXiaoLBM
 using Test
 
 """

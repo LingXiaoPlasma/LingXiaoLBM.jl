@@ -1,6 +1,6 @@
-# AGENTS.md — AI Development Guidelines for LBM.jl
+# AGENTS.md — AI Development Guidelines for LingXiaoLBM.jl
 
-`LBM.jl` is a pure-Julia Struct-of-Arrays (SoA) double-buffered Lattice-Boltzmann solver for 1D, 2D, and 3D weakly compressible (isothermal) and shock-capturing compressible hydrodynamics and visco-resistive magnetohydrodynamics (MHD) across `1D1C` through `3D3C` (`CPU`, `CUDA`, and `MPI`).
+`LingXiaoLBM.jl` is a pure-Julia Struct-of-Arrays (SoA) double-buffered Lattice-Boltzmann solver for 1D, 2D, and 3D weakly compressible (isothermal) and shock-capturing compressible hydrodynamics and visco-resistive magnetohydrodynamics (MHD) across `1D1C` through `3D3C` (`CPU`, `CUDA`, and `MPI`).
 
 Every agent session working in this repository must follow the rules below.
 
@@ -21,7 +21,7 @@ Every module and feature belongs to one of three tiers:
   - analytical laminar/MHD channel profiles, viscous/resistive decay rates, or linear Alfvén dispersion (`test/test_poiseuille_couette.jl`, `test/test_thermal_couette.jl`, `test/test_hartmann.jl`, `test/test_taylor_green_3d.jl`, `test/test_alfven_wave.jl`),
   - Riemann shock tubes, compressible MHD vortex/reconnection benchmarks, curved-body drag/Strouhal numbers, or magnetized bow shocks (`test/test_sod_shock_tube.jl`, `test/test_brio_wu.jl`, `test/test_orszag_tang.jl`, `test/test_cylinder_wake.jl`, `test/test_harris_reconnection.jl`, `test/test_magnetized_obstacle.jl`), or
   - multi-resolution spatial convergence slopes, discrete conservation laws, and machine-precision `CPU` (`Polyester`) / `KernelAbstractions` / `CUDA` / multi-rank `MPI` parity on non-uniform states (`test/test_cpu_kernels.jl`, `test/test_gpu_backend.jl`, `test/test_mpi_distributed.jl`).
-- **`(b)` Experimental**: Standalone kernels or prototypes not wired into `Simulation` / `step!`, or features with algebraic/self-consistency checks only. Symbols belonging only to `(b)` modules stay inside their submodule (`LBM.<Submodule>.*`) and **must not** be re-exported from top-level `src/LBM.jl` or claimed as supported in `docs/src/support_matrix.md` §§1–4.
+- **`(b)` Experimental**: Standalone kernels or prototypes not wired into `Simulation` / `step!`, or features with algebraic/self-consistency checks only. Symbols belonging only to `(b)` modules stay inside their submodule (`LingXiaoLBM.<Submodule>.*`) and **must not** be re-exported from top-level `src/LingXiaoLBM.jl` or claimed as supported in `docs/src/support_matrix.md` §§1–4.
 - **`(c)` Toy, facade, or superseded duplicate (delete)**: Code whose name promises physics it does not evolve, mock communication paths that bypass `GhostExchange`, or older kernels left beside their replacements. Delete `(c)` code, its exports, its tests, and its doc claims outright.
 
 Every table row in `docs/src/support_matrix.md` §§1–4 strictly requires **`(a)`** verification with a non-empty `Verified` reference, and out-of-scope regimes must remain explicitly bounded in `docs/src/support_matrix.md` §§5–6.
@@ -33,7 +33,7 @@ Every table row in `docs/src/support_matrix.md` §§1–4 strictly requires **`(
   - `kernels/*` (`Equilibrium`, `Collisions`, `Moments`, `KernelsHydroCPU`, `KernelsHydroKA`, `KernelsMHDCPU`, `KernelsMHDKA`, `KernelsCompressible`, `KernelsVectorial`),
   - `numerics/*` (`Forcing`, `TurbulenceLES`, `CompressibleConfig`, `LatticeGLM`, `CubicDefect`, `ShockSensor`, `NestedRefinement`),
   - `physics/*` (`FieldSplitting`, `Boundaries` + `boundaries/*`, `Obstacles`, `Bouzidi`, `Ionosphere`),
-  - `parallel/DistributedDomain.jl` (`CartesianPartition`, Plimpton `GhostExchange` with reusable `MPI.MultiRequest` slots, and the deterministic `SimulatedMPIComm` lockstep test harness sharing the exact `pack_halo_axis!` / `unpack_halo_axis!` path with `ext/LBMMPIExt.jl`) + `ext/LBMCUDAExt.jl`,
+  - `parallel/DistributedDomain.jl` (`CartesianPartition`, Plimpton `GhostExchange` with reusable `MPI.MultiRequest` slots, and the deterministic `SimulatedMPIComm` lockstep test harness sharing the exact `pack_halo_axis!` / `unpack_halo_axis!` path with `ext/LingXiaoLBMMPIExt.jl`) + `ext/LingXiaoLBMCUDAExt.jl`,
   - `simulation/*` (`Simulation`, `Diagnostics`, `IO`, `Callbacks`, `PrecompileWorkload`).
   - *Known wiring notes*:
     - `LatticeGLM` (`glm = true`) is wired into `init_fields!` and `step!` across isothermal MHD (`KernelsMHDCPU`/`KernelsMHDKA`), compressible `:hermite` (`KernelsCompressible`), and compressible `:vectorial` (`KernelsVectorial`).
@@ -61,14 +61,14 @@ Every feature or fix must meet outcome-based criteria:
   - Run smooth convergence, viscous/resistive decay, and linear Alfvén dispersion fits without shock-sensor artificial dissipation (`shock_sensor = false`, `c_hyper = 0`, `c_filter = 0`) and assert `sim.work.floor_hits[1] == 0`. Positivity floors (`rho_floor`, `p_floor`) and shock-capturing filters/hyperviscosity clip unstable or under-resolved runs into bounded wrong answers and degrade smooth accuracy.
 - **Zero-allocation & GPU/MPI parity preserved**: Steady-state CPU `step!(sim)` must maintain `0 B` heap allocations after warmup (`test/test_alloc_scaling.jl`), GPU kernels must pass under `CUDA.allowscalar(false)` (`test/test_gpu_backend.jl`), and Plimpton halo sweeps must preserve multi-rank vs serial parity (`test/test_mpi_distributed.jl`).
 - **Superseded code deleted**: Remove replaced functions, types, exports, tests, and docs in the same PR.
-- **Dependency discipline**: Do not add a package to `[deps]` in `Project.toml` without measuring and reporting `using LBM` load time and precompile time before and after. Put optional hardware/MPI integrations in `[weakdeps]` + `ext/` (`LBMCUDAExt`, `LBMMPIExt`), plotting (`CairoMakie`) in `docs/`, and test-only packages in `[extras]` / `[targets]`.
+- **Dependency discipline**: Do not add a package to `[deps]` in `Project.toml` without measuring and reporting `using LingXiaoLBM` load time and precompile time before and after. Put optional hardware/MPI integrations in `[weakdeps]` + `ext/` (`LingXiaoLBMCUDAExt`, `LingXiaoLBMMPIExt`), plotting (`CairoMakie`) in `docs/`, and test-only packages in `[extras]` / `[targets]`.
 
 ---
 
 ## 5. Banned Patterns
 
 - **Parallel implementations**: Never add a second grid/state container, separate collide-then-stream pipeline beside the double-buffered pull-stream-collide stepper, duplicate halo exchanger alongside Plimpton `GhostExchange`, or alternate simulation driver outside `Simulation`.
-- **Unreachable top-level exports**: Never `export` symbols from `src/LBM.jl` that are not part of the public `Simulation` / `step!` workflow (internal kernel drivers in `KernelsHydroCPU`, `KernelsHydroKA`, `KernelsMHDCPU`, `KernelsMHDKA`, and `KernelsCompressible` remain unexported, as must any standalone `(b)` prototypes).
+- **Unreachable top-level exports**: Never `export` symbols from `src/LingXiaoLBM.jl` that are not part of the public `Simulation` / `step!` workflow (internal kernel drivers in `KernelsHydroCPU`, `KernelsHydroKA`, `KernelsMHDCPU`, `KernelsMHDKA`, and `KernelsCompressible` remain unexported, as must any standalone `(b)` prototypes).
 - **Constant- or trivial-state tests as feature verification**:
   - Uniform resting states ($\rho \equiv \text{const}$, $\mathbf{u} \equiv \mathbf{0}$, $\mathbf{B} \equiv \text{const}$) check quadrature weight sums only; streaming shifts, finite-difference velocity/scalar gradients, cubic-defect corrections (`CubicDefect`), Lorentz stresses, and halo exchanges vanish on uniform states.
   - Purely 1D or symmetric states hide transposed velocity/component indices (`c[α, i]`, `g[I..., k, a]`), missing transverse $\phi_{a,k}$ fluxes ($C > D$), sign errors in $\mathbf{B}_0 + \mathbf{B}_1$ background-field cross terms, and broken Plimpton corner propagation across multi-dimensional rank boundaries.
@@ -104,10 +104,10 @@ If a test still passes under any relevant fault above, rewrite the test so it ca
 
 ## 8. Repository Verification & Infrastructure Notes
 
-- **Shell quoting on Windows PowerShell**: Escape double quotes inside `julia -e "..."` as `` `" `` (for example, `julia --project=. -e "using Test, LBM; include(\`"test/test_alfven_wave.jl\`")"`), or use single-quoted `-e '...'` strings when no PowerShell variable interpolation is needed.
+- **Shell quoting on Windows PowerShell**: Escape double quotes inside `julia -e "..."` as `` `" `` (for example, `julia --project=. -e "using Test, LingXiaoLBM; include(\`"test/test_alfven_wave.jl\`")"`), or use single-quoted `-e '...'` strings when no PowerShell variable interpolation is needed.
 - **Iterate with targeted test files** before running the full suite:
   ```powershell
-  julia --project=. -e "using Test, LBM; include(\`"test/test_cpu_kernels.jl\`")"
+  julia --project=. -e "using Test, LingXiaoLBM; include(\`"test/test_cpu_kernels.jl\`")"
   ```
 - **Physics, parity & numerical correctness suites**:
   - Units, lattices & grids: `test/test_units.jl`, `test/test_lattices.jl`, `test/test_grids.jl`
@@ -118,7 +118,7 @@ If a test still passes under any relevant fault above, rewrite the test so it ca
 - **Documentation consistency gates** (`julia --project=. test/test_docs.jl`):
   These scripts verify **internal consistency only**, never physical correctness:
   - `docs/check_claims.jl`: forbidden phrasing (`FORBIDDEN`), `LATTICE_CONTRACT` vs `src/core/Lattices.jl`, and non-empty `Verified` cells in `docs/src/support_matrix.md`.
-  - `docs/check_pages.jl`: `@autodocs` submodule list in `docs/src/api.md` must match `using .<Submodule>` lines in `src/LBM.jl` without duplicates; `pages` in `docs/make.jl` must match `docs/src/**/*.md`.
+  - `docs/check_pages.jl`: `@autodocs` submodule list in `docs/src/api.md` must match `using .<Submodule>` lines in `src/LingXiaoLBM.jl` without duplicates; `pages` in `docs/make.jl` must match `docs/src/**/*.md`.
   - `docs/check_api_coverage.jl` & `test/test_docs.jl`: every exported symbol requires a docstring (`ALLOWLIST_CEILING = 0`), `@docs` blocks in `docs/src/api.md` must name exported symbols, every `examples/*.jl` script (except `example_utils.jl`) must be referenced in `docs/src/` or `README.md`, and `test/test_docs.jl` enforces `length(exported_names()) >= 200`.
   - `docs/check_tables.jl`: `.jl` file paths cited in `docs/src/numerical_verification.md` §8 must exist on disk, and every `benchmark/*.jl` script must be cited there.
   - `docs/check_figures.jl`: hashes source files listed in `docs/figures.toml` (`docs/generate_figures.jl`, `examples/*.jl`, `benchmark/*.jl`) and `test/reference_fingerprints.jl`. Editing a tracked source file or `test/reference_fingerprints.jl` requires regenerating the figure manifest (`julia --project=docs docs/generate_figures.jl`).

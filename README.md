@@ -1,10 +1,10 @@
-# LBM.jl
+# LingXiaoLBM.jl
 
 *Pure-Julia 1D, 2D, and 3D Lattice-Boltzmann solver for compressible hydrodynamics and magnetohydrodynamics (MHD) across CPU, CUDA, and MPI.*
 
-[![CI](https://github.com/henry2004y/LBM.jl/actions/workflows/CI.yml/badge.svg)](https://github.com/henry2004y/LBM.jl/actions/workflows/CI.yml)
-[![MPI](https://github.com/henry2004y/LBM.jl/actions/workflows/mpi.yml/badge.svg)](https://github.com/henry2004y/LBM.jl/actions/workflows/mpi.yml)
-[![Documentation](https://img.shields.io/badge/docs-vitepress-blue.svg)](https://henry2004y.github.io/LBM.jl/dev/)
+[![CI](https://github.com/henry2004y/LingXiaoLBM.jl/actions/workflows/CI.yml/badge.svg)](https://github.com/henry2004y/LingXiaoLBM.jl/actions/workflows/CI.yml)
+[![MPI](https://github.com/henry2004y/LingXiaoLBM.jl/actions/workflows/mpi.yml/badge.svg)](https://github.com/henry2004y/LingXiaoLBM.jl/actions/workflows/mpi.yml)
+[![Documentation](https://img.shields.io/badge/docs-vitepress-blue.svg)](https://henry2004y.github.io/LingXiaoLBM.jl/dev/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Aqua QA](https://raw.githubusercontent.com/JuliaTesting/Aqua.jl/master/badge.svg)](https://github.com/JuliaTesting/Aqua.jl)
 
@@ -12,7 +12,7 @@
 
 ## Overview
 
-`LBM.jl` is a pure-Julia Struct-of-Arrays (SoA) double-buffered Lattice-Boltzmann solver supporting `1D1C` through `3D3C` hydrodynamics and resistive MHD. Inspired by [`lbxflow`](https://github.com/grasingerm/lbxflow), it unifies isothermal and shock-capturing compressible regimes under a single compile-time parameterized API running portably on multi-threaded CPUs (`Polyester`), NVIDIA GPUs (`CUDA.jl`), and distributed clusters (`MPI.jl` via the $2D$-message Plimpton sweep).
+`LingXiaoLBM.jl` is a pure-Julia Struct-of-Arrays (SoA) double-buffered Lattice-Boltzmann solver supporting `1D1C` through `3D3C` hydrodynamics and resistive MHD. Inspired by [`lbxflow`](https://github.com/grasingerm/lbxflow), it unifies isothermal and shock-capturing compressible regimes under a single compile-time parameterized API running portably on multi-threaded CPUs (`Polyester`), NVIDIA GPUs (`CUDA.jl`), and distributed clusters (`MPI.jl` via the $2D$-message Plimpton sweep).
 
 ---
 
@@ -24,26 +24,26 @@
 - **Dellar Vector MHD, Field Splitting, Hall MHD & M–I Coupling:** Component-wise magnetic populations $g_{k,\alpha}$ with static analytical splitting $\mathbf{B} = \mathbf{B}_0 + \mathbf{B}_1$ (`UniformBackgroundField`, `LineDipole2D`, `DipoleField`), hyperbolic-parabolic Lattice-Dedner GLM $\psi$ divergence cleaning, local Hall drift (`hall_di`), and 2D spherical thin-shell `IonosphereModel` coupling with arbitrary 3D dipole tilt, planetary corotation (`omega_corot`), and dynamic auroral conductance (`aurora_P`, `aurora_H`, `aurora_J0`).
 - **Static `2:1` Nested Refinement & Production Parallel I/O:** Telescopic `NestedRefinementConfig` levels with Berger–Oliger sub-cycling, conservative Berger–Colella flux refluxing (`reflux = true`), co-located and partial-overlap sub-communicator MPI, parallel `.pvtr` / `.vtr` + rank-0 `.pvd` VTK output, and sharded multi-rank JLD2 checkpoint/restart.
 - **Curved Immersed Obstacles & Domain Boundaries:** SDF primitives (`CylinderObstacle`, `SphereObstacle`, `BoxObstacle`, `EllipsoidObstacle`, `MaskObstacle`, `CustomSDFObstacle`, `UnionObstacle`) with moving/rotating, thermal, insulating/conducting, and `:magnetosphere_inner` reservoir walls, linear/quadratic Bouzidi curved interpolation, and Wen et al. + Maxwell force evaluation.
-- **Zero-Allocation CPU Kernels & Hardware Extensions:** Steady-state `step!(sim)` runs with `0 B` CPU heap allocations under `Polyester`; weakdeps `LBMCUDAExt` (`CUDABackend()`, `Float32`/`Float64`, `CUDA.allowscalar(false)`) and `LBMMPIExt` ($2D$-message Plimpton sequential ghost-inclusive halo sweep + `SimulatedMPIComm`) scale across GPUs and MPI ranks.
+- **Zero-Allocation CPU Kernels & Hardware Extensions:** Steady-state `step!(sim)` runs with `0 B` CPU heap allocations under `Polyester`; weakdeps `LingXiaoLBMCUDAExt` (`CUDABackend()`, `Float32`/`Float64`, `CUDA.allowscalar(false)`) and `LingXiaoLBMMPIExt` ($2D$-message Plimpton sequential ghost-inclusive halo sweep + `SimulatedMPIComm`) scale across GPUs and MPI ranks.
 
 ---
 
 ## Installation
 
-Install `LBM.jl` from the Julia package manager:
+Install `LingXiaoLBM.jl` from the Julia package manager:
 
 ```julia
 using Pkg
-Pkg.add(url = "https://github.com/henry2004y/LBM.jl")
+Pkg.add(url = "https://github.com/henry2004y/LingXiaoLBM.jl")
 ```
 
-To enable GPU acceleration or distributed MPI, install `CUDA` and/or `MPI` in your project environment and load them alongside `LBM`:
+To enable GPU acceleration or distributed MPI, install `CUDA` and/or `MPI` in your project environment and load them alongside `LingXiaoLBM`:
 
 ```julia
-using CUDA, MPI, LBM
+using CUDA, MPI, LingXiaoLBM
 ```
 
-> **Note on General Registry Registration:** Because `LBM` is a 3-character package name (`< 5` characters), submitting `LBM.jl` to Julia's General Registry triggers the standard 3-day manual naming review window.
+> **Note on General Registry Registration:** Because `LBM` is a 3-character package name (`< 5` characters), submitting `LingXiaoLBM.jl` to Julia's General Registry triggers the standard 3-day manual naming review window.
 
 ---
 
@@ -53,7 +53,7 @@ using CUDA, MPI, LBM
 
 ```julia
 using KernelAbstractions: CPU
-using LBM
+using LingXiaoLBM
 
 sim = Simulation(
     CPU();
@@ -83,7 +83,7 @@ run_simulation!(sim; nsteps = 160)
 
 ```julia
 using KernelAbstractions: CPU
-using LBM
+using LingXiaoLBM
 
 sim = Simulation(
     CPU();
@@ -130,17 +130,17 @@ See `examples/` for 12 complete standalone scripts covering Poiseuille/Hartmann 
 
 ## Documentation
 
-Full mathematical formulations, architecture diagrams, capability support matrices, physical validation benchmarks, performance audits, and complete API documentation are available in the [LBM.jl Documentation](https://henry2004y.github.io/LBM.jl/dev/) (built with `DocumenterVitepress.jl`).
+Full mathematical formulations, architecture diagrams, capability support matrices, physical validation benchmarks, performance audits, and complete API documentation are available in the [LingXiaoLBM.jl Documentation](https://henry2004y.github.io/LingXiaoLBM.jl/dev/) (built with `DocumenterVitepress.jl`).
 
 ---
 
 ## Related Packages
 
-- [`lbxflow`](https://github.com/grasingerm/lbxflow) — An earlier Julia Lattice-Boltzmann method package that inspired `LBM.jl`.
+- [`lbxflow`](https://github.com/grasingerm/lbxflow) — An earlier Julia Lattice-Boltzmann method package that inspired `LingXiaoLBM.jl`.
 - [`VlasovDG.jl`](https://github.com/henry2004y/VlasovDG.jl) — Companion Julia plasma simulation package sharing the package layout, GPU/MPI test patterns, and documentation infrastructure.
 
 ---
 
 ## License
 
-`LBM.jl` is licensed under the [MIT License](LICENSE).
+`LingXiaoLBM.jl` is licensed under the [MIT License](LICENSE).

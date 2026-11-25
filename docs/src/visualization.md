@@ -1,6 +1,6 @@
 # Visualization, VTK Export & JLD2 Checkpoints
 
-`LBM.jl` decouples compute kernels from visualization, writing standard VTK Rectilinear Grid (`.vtr`) and ParaView Time Series (`.pvd`) files via `WriteVTK.jl` alongside `JLD2.jl` binary restart checkpoints.
+`LingXiaoLBM.jl` decouples compute kernels from visualization, writing standard VTK Rectilinear Grid (`.vtr`) and ParaView Time Series (`.pvd`) files via `WriteVTK.jl` alongside `JLD2.jl` binary restart checkpoints.
 
 ## 1. ParaView `.vtr`, Parallel `.pvtr` & `.pvd` Output (`VTKCallback` & `write_vtk_fields`)
 
@@ -11,7 +11,7 @@ All macroscopic quantities — `rho`, `velocity`, `p`, and (when active) `T`, `E
 
 ```julia
 using KernelAbstractions: CPU
-using LBM
+using LingXiaoLBM
 
 mktempdir() do outdir
     sim = Simulation(
@@ -40,7 +40,7 @@ Exact population buffers (`f`, `phi`, `h`, `g`), macroscopic arrays, step index,
 
 ```julia
 using KernelAbstractions: CPU
-using LBM
+using LingXiaoLBM
 
 mktempdir() do tmp
     ckpt = joinpath(tmp, "restart.jld2")

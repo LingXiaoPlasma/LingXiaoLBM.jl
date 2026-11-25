@@ -1,7 +1,7 @@
 using Test
 using KernelAbstractions
 using StaticArrays
-using LBM
+using LingXiaoLBM
 
 @testset "Isothermal 2D & 3D Couette, Poiseuille, FreeSlip & Open Channel" begin
     @testset "2D & 3D Planar Couette (BGK, TRT, MRT, HRR)" begin

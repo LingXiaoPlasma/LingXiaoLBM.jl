@@ -1,6 +1,6 @@
 using Test
 using KernelAbstractions
-using LBM
+using LingXiaoLBM
 
 function _hartmann_exact(xi::Real, L::Real, Ha::Real, G::Real, rho0::Real, mu0::Real, nu::Real, B0::Real, conducting::Bool)
     s = xi / L

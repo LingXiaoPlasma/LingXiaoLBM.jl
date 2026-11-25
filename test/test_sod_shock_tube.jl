@@ -1,6 +1,6 @@
 using Test
 using KernelAbstractions: CPU
-using LBM
+using LingXiaoLBM
 
 function _sod_pressure_f(p::Float64, rho_k::Float64, p_k::Float64, a_k::Float64, gamma::Float64)
     if p > p_k

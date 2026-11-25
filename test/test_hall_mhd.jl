@@ -1,6 +1,6 @@
 using Test
 using KernelAbstractions: CPU
-using LBM
+using LingXiaoLBM
 using StaticArrays
 
 @testset "Stage 3a: Local Hall MHD Drift (Whistler Dispersion & Hall Reconnection)" begin
@@ -54,7 +54,7 @@ using StaticArrays
             )
 
             h = sim.grid.halo
-            xs = [LBM.Grids.cell_coord(sim.grid, 1, ix) for ix in 1:Nx]
+            xs = [LingXiaoLBM.Grids.cell_coord(sim.grid, 1, ix) for ix in 1:Nx]
             mode_phase() = begin
                 re = 0.0
                 im_ = 0.0
@@ -172,7 +172,7 @@ using StaticArrays
             B = x -> (-amp * sin(k * x[2]), 0.0, amp * cos(k * x[2])),
         )
         h = sim_y.grid.halo
-        ys = [LBM.Grids.cell_coord(sim_y.grid, 2, iy) for iy in 1:Ny]
+        ys = [LingXiaoLBM.Grids.cell_coord(sim_y.grid, 2, iy) for iy in 1:Ny]
         phase_y() = begin
             re = 0.0
             im_ = 0.0
@@ -216,7 +216,7 @@ using StaticArrays
                 B_arr[ix, iy, 2] = 0.22
                 B_arr[ix, iy, 3] = 0.33
             end
-            LBM.Boundaries.apply_magnetic_field_bcs!(B_arr, grid, bcs_m, Val(3), CPU(); use_ka = use_ka)
+            LingXiaoLBM.Boundaries.apply_magnetic_field_bcs!(B_arr, grid, bcs_m, Val(3), CPU(); use_ka = use_ka)
             # ConductingWall(Bn=0.25) at x_lo: Bn_g = 2*0.25 - 0.18 = 0.32, Bt copied
             @test B_arr[h, h + 2, 1] ≈ 0.32
             @test B_arr[h, h + 2, 2] ≈ 0.22
@@ -247,7 +247,7 @@ using StaticArrays
                 B_c[ix, iy, 2] = 0.15
                 B_c[ix, iy, 3] = 0.3
             end
-            LBM.Boundaries.apply_magnetic_field_bcs!(B_c, grid, bcs_cm, Val(3), CPU(); use_ka = use_ka)
+            LingXiaoLBM.Boundaries.apply_magnetic_field_bcs!(B_c, grid, bcs_cm, Val(3), CPU(); use_ka = use_ka)
             # Corner [h, h] must mirror [h, h+1] (By negated, Bx & Bz copied)
             @test B_c[h, h, 1] ≈ 0.11
             @test B_c[h, h, 2] ≈ -0.15

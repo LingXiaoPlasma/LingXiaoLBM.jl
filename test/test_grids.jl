@@ -1,6 +1,6 @@
 using Test
 using Adapt
-using LBM
+using LingXiaoLBM
 
 @testset "UniformGrid 1D/2D/3D" begin
     g1 = UniformGrid(16; bounds = ((0.0, 2.0),), halo = 2)

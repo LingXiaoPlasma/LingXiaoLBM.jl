@@ -1,7 +1,7 @@
 using Test
 using KernelAbstractions
 using StaticArrays
-using LBM
+using LingXiaoLBM
 
 @testset "Diagnostics, JLD2 Checkpointing, VTK I/O & Callbacks" begin
     @testset "Diagnostics Conservation & Divergence Checks" begin

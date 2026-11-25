@@ -1,6 +1,6 @@
 using Test
 using KernelAbstractions: CPU
-using LBM
+using LingXiaoLBM
 using StaticArrays
 
 @testset "Stage 3b: 2D Spherical Ionospheric Potential Solver & M-I Coupling" begin
@@ -216,7 +216,7 @@ using StaticArrays
         max_u = 0.0
         for th in (0.35, 0.75, pi - 0.75, pi - 0.35), ph in (0.0, 0.7, 1.5, 2.8, 4.5)
             pos = SVector(r_m * sin(th) * cos(ph), r_m * sin(th) * sin(ph), r_m * cos(th))
-            u_c = LBM.Ionosphere._map_convection_velocity(pos, c, dip)
+            u_c = LingXiaoLBM.Ionosphere._map_convection_velocity(pos, c, dip)
             B0 = evaluate_B0(dip, pos, Val(3))
             un = sqrt(sum(abs2, u_c))
             bn = sqrt(sum(abs2, B0))
@@ -238,7 +238,7 @@ using StaticArrays
         for k in 1:n_int
             ph = ph_a + (k - 0.5) * dph_int
             pos = SVector(r_m * sin(th_arc) * cos(ph), r_m * sin(th_arc) * sin(ph), r_m * cos(th_arc))
-            u_c = LBM.Ionosphere._map_convection_velocity(pos, c, dip)
+            u_c = LingXiaoLBM.Ionosphere._map_convection_velocity(pos, c, dip)
             B0 = evaluate_B0(dip, pos, Val(3))
             E_m = SVector(
                 -(u_c[2] * B0[3] - u_c[3] * B0[2]),
@@ -258,7 +258,7 @@ using StaticArrays
         for k in 1:n_int
             th = th_a + (k - 0.5) * dth_int
             pos = SVector(r_m * sin(th) * cos(ph_arc), r_m * sin(th) * sin(ph_arc), r_m * cos(th))
-            u_c = LBM.Ionosphere._map_convection_velocity(pos, c, dip)
+            u_c = LingXiaoLBM.Ionosphere._map_convection_velocity(pos, c, dip)
             B0 = evaluate_B0(dip, pos, Val(3))
             E_m = SVector(
                 -(u_c[2] * B0[3] - u_c[3] * B0[2]),
@@ -455,7 +455,7 @@ using StaticArrays
             ph = ph_a + (k - 0.5) * dph_int
             pos_dip = SVector(r_m * sin(th_arc) * cos(ph), r_m * sin(th_arc) * sin(ph), r_m * cos(th_arc))
             pos_lab = c_t.R_dip * pos_dip
-            u_c = LBM.Ionosphere._map_convection_velocity(pos_lab, c_t, dip_t)
+            u_c = LingXiaoLBM.Ionosphere._map_convection_velocity(pos_lab, c_t, dip_t)
             B0 = evaluate_B0(dip_t, pos_lab, Val(3))
             @test abs(sum(u_c .* B0)) <= 1.0e-13 * sqrt(sum(B0 .^ 2))
             E_m = SVector(
@@ -482,7 +482,7 @@ using StaticArrays
         # 3D omega_corot + u_max velocity capping check
         m_cor3 = IonosphereModel(; r_iono = r_i, r_sample = 0.45, n_theta = 16, n_phi = 32, omega_corot = (0.2, -0.3, 0.5), u_max = 0.05)
         c_cor3 = build_ionosphere_coupler(m_cor3, nothing, nothing, CPU(); r_inner = r_m)
-        u_cap = LBM.Ionosphere._corotation_velocity(SVector(0.25, 0.0, 0.0), c_cor3)
+        u_cap = LingXiaoLBM.Ionosphere._corotation_velocity(SVector(0.25, 0.0, 0.0), c_cor3)
         @test abs(sqrt(sum(u_cap .^ 2)) - 0.05) <= 1.0e-14
 
         # 2) Planetary corotation on resting J_r = 0 plasma: exact rigid-body Ω × (r - c) on wall_u
@@ -535,7 +535,7 @@ using StaticArrays
                 ph = (j - 0.5) * c.dphi
                 c.h_Jr[i, j] = c.active[i, j] ? (-2.0 * sin(2 * th) * sin(ph)) : 0.0
             end
-            LBM.Ionosphere._update_auroral_conductance!(c)
+            LingXiaoLBM.Ionosphere._update_auroral_conductance!(c)
             solve_ionosphere_potential!(c, c.h_Jr)
             return c
         end

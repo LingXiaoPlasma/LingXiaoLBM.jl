@@ -8,7 +8,7 @@ export device_workspace, pinned_buffer, stage_to_host!, device_synchronize, devi
     device_workspace(backend, ::Type{T}, dims...) -> AbstractArray
 
 Allocate a reusable workspace array on `backend`. Uses `zeros` on `CPU()` and is
-extended by device extensions (such as `LBMCUDAExt`) for GPU allocations.
+extended by device extensions (such as `LingXiaoLBMCUDAExt`) for GPU allocations.
 """
 device_workspace(::CPU, ::Type{T}, dims::Integer...) where {T} = zeros(T, dims...)
 

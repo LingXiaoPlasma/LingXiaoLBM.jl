@@ -1,7 +1,7 @@
 using Test
 using KernelAbstractions
 using StaticArrays
-using LBM
+using LingXiaoLBM
 
 @testset "1D3C Alfvén Wave, Field Splitting & MHD KA Parity" begin
     @testset "1D3C Circularly Polarized Alfvén Wave Speed, Damping & J" begin
@@ -57,7 +57,7 @@ using LBM
         J_ex_z = zeros(Nx)
         for j in 1:Nx
             I = CartesianIndex(h + j)
-            g_loc = LBM.KernelsMHDCPU._pull_mag(g_src, lat_m, I, Val(3))
+            g_loc = LingXiaoLBM.KernelsMHDCPU._pull_mag(g_src, lat_m, I, Val(3))
             u_loc = SVector{3, Float64}(
                 sim.state.fields.u[I[1], 1], sim.state.fields.u[I[1], 2], sim.state.fields.u[I[1], 3]
             )

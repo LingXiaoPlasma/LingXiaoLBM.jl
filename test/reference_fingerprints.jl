@@ -1,6 +1,6 @@
 using Test
 using KernelAbstractions
-using LBM
+using LingXiaoLBM
 
 function _collect_fingerprint(sim::Simulation)
     ir = interior_ranges(sim.grid)
