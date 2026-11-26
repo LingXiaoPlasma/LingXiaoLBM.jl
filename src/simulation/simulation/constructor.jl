@@ -44,7 +44,7 @@ mutable struct Simulation{
         Dist,
         Iono,
         Fine,
-    }
+    } <: AbstractPlasmaSimulation
     grid::Grid
     lattice::Lat
     transverse_lattice::LatT

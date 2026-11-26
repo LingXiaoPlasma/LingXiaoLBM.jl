@@ -3,6 +3,7 @@ module SimulationIO
 using Adapt: Adapt
 using JLD2: jldopen
 using KernelAbstractions: CPU, KernelAbstractions
+using LingXiaoIO: LingXiaoIO
 using ReadVTK: VTKFile, get_coordinates, get_data, get_point_data
 using TimerOutputs: TimerOutput
 using WriteVTK: pvtk_grid, vtk_grid, vtk_save
@@ -42,6 +43,8 @@ export VTKFieldData,
     load_checkpoint,
     write_vtk_fields,
     load_vtk_fields
+
+const _IO_PKG = LingXiaoIO
 
 @inline _as_host(a::Array) = a
 @inline _as_host(a::AbstractArray) = Array(a)

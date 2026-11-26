@@ -1,5 +1,6 @@
 module FieldSplitting
 
+using LingXiaoPhysics: AbstractBackgroundField
 using StaticArrays: SVector
 using ..Grids: UniformGrid
 
@@ -11,14 +12,6 @@ export AbstractBackgroundField,
     has_field_splitting,
     evaluate_B0,
     populate_B0!
-
-"""
-    AbstractBackgroundField
-
-Abstract supertype for static analytic background magnetic fields `B₀(x)` used in magnetic
-field splitting (`B = B₀ + B₁`).
-"""
-abstract type AbstractBackgroundField end
 
 """
     NoBackgroundField()

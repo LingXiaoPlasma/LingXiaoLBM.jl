@@ -1,5 +1,6 @@
 module Callbacks
 
+using LingXiaoBase: AbstractCallback
 using ..Bouzidi: compute_obstacle_force
 using ..DistributedDomain: global_reduce, mpi_barrier
 using ..Diagnostics:
@@ -18,14 +19,6 @@ export AbstractCallback,
     DivergenceBCallback,
     ObstacleForceCallback,
     VTKCallback
-
-"""
-    AbstractCallback
-
-Abstract supertype for callable simulation monitoring and I/O callbacks invoked after
-every step in `run_simulation!`.
-"""
-abstract type AbstractCallback end
 
 """
     SummaryCallback(every=100; io=stdout)

@@ -1,5 +1,7 @@
 module Units
 
+using LingXiaoBase: AbstractPlasmaUnits
+
 export LBMUnits,
     lbm_units_hydro,
     lbm_units_mhd,
@@ -17,12 +19,12 @@ export LBMUnits,
     viscosity_from_relaxation_time
 
 """
-    LBMUnits{FT<:AbstractFloat}
+    LBMUnits{FT<:AbstractFloat} <: AbstractPlasmaUnits
 
 Conversion scales and dimensionless-to-lattice parameter mapping between physical (or
 dimensionless) simulation units and LBM lattice units (`dx_lat = 1, dt_lat = 1`).
 """
-struct LBMUnits{FT <: AbstractFloat}
+struct LBMUnits{FT <: AbstractFloat} <: AbstractPlasmaUnits
     L_phys::FT
     U_phys::FT
     rho_phys::FT

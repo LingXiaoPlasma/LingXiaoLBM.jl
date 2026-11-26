@@ -1,6 +1,8 @@
 module SimulationModule
 
 using KernelAbstractions: CPU, synchronize
+using LingXiaoBase: AbstractPlasmaSimulation
+import LingXiaoBase: step!
 using StaticArrays: SMatrix, SVector
 using TimerOutputs: TimerOutputs, TimerOutput, reset_timer!, print_timer
 using ..Boundaries:
