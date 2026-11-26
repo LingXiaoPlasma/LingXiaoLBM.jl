@@ -448,18 +448,40 @@ export BoundaryLinkList,
 
 include("physics/Ionosphere.jl")
 using .Ionosphere:
-    IonosphereModel,
+    AbstractConductanceModel,
+    UniformConductance,
+    SolarEUVConductance,
+    MoenBrekkeEUVConductance,
+    AuroralConductance,
+    CustomConductance,
+    IonosphereConfig,
+    IonosphereSolver,
     IonosphereCoupler,
     build_ionosphere_coupler,
-    solve_ionosphere_potential!,
     update_ionosphere!,
-    compute_cross_polar_cap_potential
-export IonosphereModel,
+    solve_ionosphere!,
+    reset_ionosphere!,
+    ionosphere_field_view,
+    eval_ionosphere_E,
+    eval_ionosphere_u_exb,
+    cross_polar_cap_potential
+export AbstractConductanceModel,
+    UniformConductance,
+    SolarEUVConductance,
+    MoenBrekkeEUVConductance,
+    AuroralConductance,
+    CustomConductance,
+    IonosphereConfig,
+    IonosphereSolver,
     IonosphereCoupler,
     build_ionosphere_coupler,
-    solve_ionosphere_potential!,
     update_ionosphere!,
-    compute_cross_polar_cap_potential
+    solve_ionosphere!,
+    reset_ionosphere!,
+    ionosphere_field_view,
+    eval_ionosphere_E,
+    eval_ionosphere_u_exb,
+    cross_polar_cap_potential
 
 include("numerics/CubicDefect.jl")
 using .CubicDefect: delta_Q_diag, compute_cubic_defect_tensor

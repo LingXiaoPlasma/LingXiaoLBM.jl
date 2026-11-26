@@ -36,7 +36,7 @@ end
 
 ## 2. Restart Checkpointing (`save_checkpoint` & `load_checkpoint!`)
 
-Exact population buffers (`f`, `phi`, `h`, `g`), macroscopic arrays, step index, parity flag, simulation time `t`, nested refinement levels, and full `IonosphereCoupler` state (including dipole tilt frame `R_dip`, corotation `omega_corot`, and auroral conductances) serialize to HDF5-backed `.jld2` archives. On multi-rank MPI runs (including partial-overlap nested MPI), `save_checkpoint` and `load_checkpoint!` automatically write and restore sharded per-rank `.jld2` files with bitwise restart parity:
+Exact population buffers (`f`, `phi`, `h`, `g`), macroscopic arrays, step index, parity flag, simulation time `t`, nested refinement levels, and full `IonosphereCoupler` / `IonosphereSolver` state (including dipole tilt frame, corotation `omega_corot`, and conductance models) serialize to HDF5-backed `.jld2` archives. On multi-rank MPI runs (including partial-overlap nested MPI), `save_checkpoint` and `load_checkpoint!` automatically write and restore sharded per-rank `.jld2` files with bitwise restart parity:
 
 ```julia
 using KernelAbstractions: CPU

@@ -749,9 +749,9 @@ function _run_cuda_device_tests(cuda_mod)
                     hydro_bc = :magnetosphere_inner, rho_wall = FT(1.0), p_wall = p_inf,
                     magnetic_bc = :conducting, FT = FT,
                 )
-                iono = IonosphereModel(;
-                    r_iono = 0.125, n_theta = 16, n_phi = 32,
-                    sigma_P = 5.0, sigma_H = 1.5, couple_every = 2, u_max = 0.08,
+                iono = IonosphereConfig(;
+                    r_iono = 0.125, r_ib = r_sph, n_theta_hem = 9, n_phi = 32,
+                    conductance = UniformConductance(5.0, 1.5), couple_every = 2, u_max = 0.08,
                     tol = FT === Float32 ? 1.0e-5 : 1.0e-10,
                 )
                 bcs = DomainBoundaries(
@@ -798,7 +798,7 @@ function _run_cuda_device_tests(cuda_mod)
             run_simulation!(sg; nsteps = 6)
             LingXiaoLBM.device_synchronize(gpu)
             _compare_sim_parity(sc, sg, tol)
-            @test maximum(abs, sc.ionosphere.Phi .- sg.ionosphere.Phi) <= tol
+            @test maximum(abs, sc.ionosphere.solver.phi_solved .- sg.ionosphere.solver.phi_solved) <= tol
         end
 
         # 13. 2D2C & 3D3C Stage 4a: Static 2:1 Telescopic Nested Refinement

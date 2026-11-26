@@ -103,7 +103,10 @@ function _step_compressible!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
             )
             if HasMHD && g_src !== nothing
                 apply_obstacle_magnetic_bcs!(
-                    g_src, lat_m, obs, vc, sim.backend; use_ka = sim.use_ka_on_cpu,
+                    g_src, lat_m, obs, vc, sim.backend;
+                    use_ka = sim.use_ka_on_cpu,
+                    B_arr = fields.B,
+                    B0_arr = SplitB0 ? fields.B0 : nothing,
                 )
             end
         end
@@ -145,7 +148,7 @@ function _step_compressible!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
             comm_eff = sim.dist === nothing ? nothing : sim.dist.comm
             update_ionosphere!(
                 sim.ionosphere, fields.B, sim.field_splitting, obs, grid,
-                cparams.inv_mu0, comm_eff, sim.backend; use_ka = sim.use_ka_on_cpu,
+                cparams.inv_mu0, comm_eff, sim.backend; use_ka = sim.use_ka_on_cpu, t = sim.t,
             )
         end
         if obs !== nothing
@@ -310,7 +313,10 @@ function _step_vectorial!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, 
             )
             if HasMHD && g_src !== nothing
                 apply_obstacle_magnetic_bcs!(
-                    g_src, lat_m, obs, vc, sim.backend; use_ka = sim.use_ka_on_cpu,
+                    g_src, lat_m, obs, vc, sim.backend;
+                    use_ka = sim.use_ka_on_cpu,
+                    B_arr = fields.B,
+                    B0_arr = SplitB0 ? fields.B0 : nothing,
                 )
             end
         end
@@ -352,7 +358,7 @@ function _step_vectorial!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, 
             comm_eff = sim.dist === nothing ? nothing : sim.dist.comm
             update_ionosphere!(
                 sim.ionosphere, fields.B, sim.field_splitting, obs, grid,
-                cparams.inv_mu0, comm_eff, sim.backend; use_ka = sim.use_ka_on_cpu,
+                cparams.inv_mu0, comm_eff, sim.backend; use_ka = sim.use_ka_on_cpu, t = sim.t,
             )
         end
         if obs !== nothing

@@ -427,6 +427,8 @@ end
 
 @inline function _link_magnetic_bc_raw!(
         g_src,
+        B_arr,
+        B0_arr,
         larrs::Tuple,
         n_sp::Int,
         lat_m::VelocitySet{D, Qm, FT},
@@ -434,7 +436,7 @@ end
         vc::Val{C},
         l::Int,
     ) where {D, Qm, C, FT}
-    fluid_idx, solid_idx, upstream_idx, _, dir_i, opp_i, is_valid_up, _, mag_kind, q_arr, _, wall_normal, _, wall_B, _, _, _ = larrs
+    fluid_idx, solid_idx, upstream_idx, _, dir_i, opp_i, is_valid_up, _, mag_kind, q_arr, _, wall_normal, wall_u, wall_B, hydro_kind, _, _ = larrs
     C_mag = _mag_ncomp_lin(g_src)
     @inbounds begin
         sf = fluid_idx[l]
@@ -484,9 +486,43 @@ end
                 bw_n = @_fma(bw_vec[c], nc, bw_n)
             end
             gin_n = _curved_abb(gf_n, gff_n, gfo_n, two_wk * bw_n, q, vup, use_curved)
+
+            # Moving-conductor tangential induction flux shift when wall_u != 0 (e.g. M-I ExB reservoir)
+            has_uw = hydro_kind[l] == HYDRO_RESERVOIR && B_arr !== nothing
+            flux_vec = if has_uw
+                uw = SVector{C, FT}(ntuple(c -> wall_u[l, c], vc))
+                btot = if B0_arr !== nothing
+                    SVector{C, FT}(ntuple(c -> B_arr[sf + (c - 1) * n_sp] + B0_arr[sf + (c - 1) * n_sp], vc))
+                else
+                    SVector{C, FT}(ntuple(c -> B_arr[sf + (c - 1) * n_sp], vc))
+                end
+                SVector{C, FT}(
+                    ntuple(vc) do a
+                        fl = zero(FT)
+                        for b in 1:D
+                            fl = @_fma(FT(lat_m.c[b, k]), uw[b] * btot[a] - btot[b] * uw[a], fl)
+                        end
+                        fl
+                    end,
+                )
+            else
+                zero(SVector{C, FT})
+            end
+            flux_n = zero(FT)
+            if has_uw
+                for c in 1:C
+                    flux_n = @_fma(flux_vec[c], n_pad[c], flux_n)
+                end
+            end
+            shift_coef = two_wk * lat_m.inv_cs2
+
             for c in 1:C
                 col_o = (ok - 1 + Qm * (c - 1)) * n_sp
                 gt_fc = gf_vec[c] - gf_n * n_pad[c]
+                if has_uw
+                    flux_tc = flux_vec[c] - flux_n * n_pad[c]
+                    gt_fc -= shift_coef * flux_tc
+                end
                 g_src[ss + col_o] = @_fma(gin_n, n_pad[c], gt_fc)
             end
             if C_mag > C
@@ -507,26 +543,29 @@ end
 
 @inline function _link_magnetic_bc!(
         g_src,
+        B_arr,
+        B0_arr,
         links::BoundaryLinkList,
         lat_m::VelocitySet,
         use_curved::Bool,
         vc::Val{C},
         l::Int,
     ) where {C}
-    return _link_magnetic_bc_raw!(g_src, _link_arrays(links), links.n_spatial, lat_m, use_curved, vc, l)
+    return _link_magnetic_bc_raw!(g_src, B_arr, B0_arr, _link_arrays(links), links.n_spatial, lat_m, use_curved, vc, l)
 end
 
 @kernel function _obstacle_mag_bc_kernel!(
-        g_src, links::BoundaryLinkList, lat_m::VelocitySet, use_curved::Bool, vc::Val{C}
+        g_src, B_arr, B0_arr, links::BoundaryLinkList, lat_m::VelocitySet, use_curved::Bool, vc::Val{C}
     ) where {C}
     l = @index(Global, Linear)
-    _link_magnetic_bc!(g_src, links, lat_m, use_curved, vc, l)
+    _link_magnetic_bc!(g_src, B_arr, B0_arr, links, lat_m, use_curved, vc, l)
 end
 
 """
-    apply_obstacle_magnetic_bcs!(g_src, lat_m, obs::ObstacleBundle, vc, backend; use_ka=false)
+    apply_obstacle_magnetic_bcs!(g_src, lat_m, obs::ObstacleBundle, vc, backend; use_ka=false, B_arr=nothing, B0_arr=nothing)
 
-Enforce insulating, prescribed-`B`, conducting, or Neumann surface magnetic boundary
+Enforce insulating, prescribed-`B`, conducting (including moving-conductor ``\\mathbf{u}_w\\times\\mathbf{B}``
+tangential induction flux when `B_arr` is supplied), or Neumann surface magnetic boundary
 conditions on Dellar vector buffer `g_src` across `obs.links_m`.
 """
 function apply_obstacle_magnetic_bcs!(
@@ -536,6 +575,8 @@ function apply_obstacle_magnetic_bcs!(
         vc::Val{C},
         backend;
         use_ka::Bool = false,
+        B_arr = nothing,
+        B0_arr = nothing,
     ) where {D, Qm, C, FT}
     links = obs.links_m
     (links === nothing || links.n_links == 0) && return nothing
@@ -545,11 +586,11 @@ function apply_obstacle_magnetic_bcs!(
         n_sp = links.n_spatial
         n_links = links.n_links
         @_cpu_batch for l in 1:n_links
-            _link_magnetic_bc_raw!(g_src, larrs, n_sp, lat_m, use_curved, vc, l)
+            _link_magnetic_bc_raw!(g_src, B_arr, B0_arr, larrs, n_sp, lat_m, use_curved, vc, l)
         end
     else
         k = _obstacle_mag_bc_kernel!(backend)
-        k(g_src, links, lat_m, use_curved, vc; ndrange = links.n_links)
+        k(g_src, B_arr, B0_arr, links, lat_m, use_curved, vc; ndrange = links.n_links)
         synchronize(backend)
     end
     return nothing

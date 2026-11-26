@@ -329,10 +329,10 @@ using LingXiaoLBM
                 (0.0, 0.0, 0.0), r_sph;
                 hydro_bc = :magnetosphere_inner, rho_wall = 1.0, p_wall = 0.008, magnetic_bc = :conducting,
             )
-            iono = IonosphereModel(
-                ; r_iono = 0.125, r_sample = 0.42, n_theta = 16, n_phi = 32,
-                sigma_P = 5.0, sigma_H = (th, ph) -> 2.0 * cos(th),
-                couple_every = 2, u_max = 0.08, dirichlet_equator = true, tol = 1.0e-11,
+            iono = IonosphereConfig(
+                ; r_iono = 0.125, r_fac = 0.42, r_ib = r_sph, n_theta_hem = 9, n_phi = 32,
+                conductance = UniformConductance(5.0, 2.0),
+                couple_every = 2, u_max = 0.08, low_lat_bc = :dirichlet, tol = 1.0e-11,
             )
             bcs = DomainBoundaries(
                 3;
@@ -387,7 +387,7 @@ using LingXiaoLBM
         @test s_cpu.work.floor_hits[1] == 0
         @test f_cpu.work.floor_hits[1] == 0
 
-        cpcp = compute_cross_polar_cap_potential(s_cpu)
+        cpcp = cross_polar_cap_potential(s_cpu)
         @test cpcp.north > 1.0e-6
         @test cpcp.south > 1.0e-6
 
@@ -395,7 +395,7 @@ using LingXiaoLBM
         ir_f = interior_ranges(f_cpu.grid)
         @test maximum(abs, s_cpu.state.fields.B[ir_c..., :] .- s_ka.state.fields.B[ir_c..., :]) <= 1.0e-12
         @test maximum(abs, f_cpu.state.fields.B[ir_f..., :] .- f_ka.state.fields.B[ir_f..., :]) <= 1.0e-12
-        @test maximum(abs, f_cpu.ionosphere.Phi .- f_ka.ionosphere.Phi) <= 1.0e-12
+        @test maximum(abs, f_cpu.ionosphere.solver.phi_solved .- f_ka.ionosphere.solver.phi_solved) <= 1.0e-12
 
         # Lossless JLD2 checkpoint round-trip across nested levels + ionosphere
         mktempdir() do tmpd
@@ -403,10 +403,10 @@ using LingXiaoLBM
             save_checkpoint(s_cpu, ckpt)
             s_re = load_checkpoint(ckpt, CPU())
             @test num_levels(s_re) == 2
-            @test compute_cross_polar_cap_potential(s_re) == cpcp
+            @test cross_polar_cap_potential(s_re) == cpcp
             run_simulation!(s_cpu; nsteps = 2)
             run_simulation!(s_re; nsteps = 2)
-            @test maximum(abs, finest_level(s_re).ionosphere.Phi .- finest_level(s_cpu).ionosphere.Phi) <= 1.0e-14
+            @test maximum(abs, finest_level(s_re).ionosphere.solver.phi_solved .- finest_level(s_cpu).ionosphere.solver.phi_solved) <= 1.0e-14
             @test maximum(abs, finest_level(s_re).state.fields.B[ir_f..., :] .- finest_level(s_cpu).state.fields.B[ir_f..., :]) <= 1.0e-14
         end
     end
@@ -426,7 +426,7 @@ using LingXiaoLBM
             err = max(err, Float64(maximum(abs, s_rank.state.fields.B[ir..., :] .- s_ref.state.fields.B[ref_idx..., :])))
         end
         if s_ref.ionosphere !== nothing
-            err = max(err, Float64(maximum(abs, s_rank.ionosphere.Phi .- s_ref.ionosphere.Phi)))
+            err = max(err, Float64(maximum(abs, s_rank.ionosphere.solver.phi_solved .- s_ref.ionosphere.solver.phi_solved)))
         end
         if s_ref.fine !== nothing && hasproperty(s_rank.fine, :sim)
             err = max(err, _nested_max_err(s_rank.fine.sim, s_ref.fine.sim))
@@ -494,7 +494,7 @@ using LingXiaoLBM
             @test _nested_max_err(sr, ref_3l) <= 1.0e-13
         end
 
-        # 3D3C nested :vectorial + DipoleField + SphereObstacle + IonosphereModel straddling rank seams
+        # 3D3C nested :vectorial + DipoleField + SphereObstacle + IonosphereConfig straddling rank seams
         function run_3d_nested_mi(comm, procs)
             r_sph = 0.25
             r_cav = 0.55
@@ -504,10 +504,10 @@ using LingXiaoLBM
                 (0.0, 0.0, 0.0), r_sph;
                 hydro_bc = :magnetosphere_inner, rho_wall = 1.0, p_wall = 0.008, magnetic_bc = :conducting,
             )
-            iono = IonosphereModel(
-                ; r_iono = 0.125, r_sample = 0.42, n_theta = 16, n_phi = 32,
-                sigma_P = 5.0, sigma_H = (th, ph) -> 2.0 * cos(th),
-                couple_every = 2, u_max = 0.08, dirichlet_equator = true, tol = 1.0e-11,
+            iono = IonosphereConfig(
+                ; r_iono = 0.125, r_fac = 0.42, r_ib = r_sph, n_theta_hem = 9, n_phi = 32,
+                conductance = UniformConductance(5.0, 2.0),
+                couple_every = 2, u_max = 0.08, low_lat_bc = :dirichlet, tol = 1.0e-11,
             )
             bcs = DomainBoundaries(
                 3;
@@ -864,10 +864,10 @@ using LingXiaoLBM
                 (0.0, 0.0, 0.0), r_sph;
                 hydro_bc = :magnetosphere_inner, rho_wall = 1.0, p_wall = 0.008, magnetic_bc = :conducting,
             )
-            iono = IonosphereModel(
-                ; r_iono = 0.125, r_sample = 0.42, n_theta = 12, n_phi = 24,
-                sigma_P = 5.0, sigma_H = (th, ph) -> 2.0 * cos(th),
-                couple_every = 2, u_max = 0.08, dirichlet_equator = true, tol = 1.0e-11,
+            iono = IonosphereConfig(
+                ; r_iono = 0.125, r_fac = 0.42, r_ib = r_sph, n_theta_hem = 7, n_phi = 24,
+                conductance = UniformConductance(5.0, 2.0),
+                couple_every = 2, u_max = 0.08, low_lat_bc = :dirichlet, tol = 1.0e-11,
             )
             bcs = DomainBoundaries(
                 3;
@@ -908,7 +908,7 @@ using LingXiaoLBM
                 sim = s,
                 force = compute_obstacle_force(s),
                 torque = compute_obstacle_torque(s),
-                cpcp = compute_cross_polar_cap_potential(s),
+                cpcp = cross_polar_cap_potential(s),
             )
         end
 

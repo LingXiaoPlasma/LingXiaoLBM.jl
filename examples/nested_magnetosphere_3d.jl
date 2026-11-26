@@ -37,17 +37,17 @@ function run_nested_magnetosphere_3d()
         p_wall = p_wall,
         magnetic_bc = :conducting,
     )
-    iono = IonosphereModel(
+    iono = IonosphereConfig(
         ;
         r_iono = 0.125,
-        r_sample = 0.4,
-        n_theta = 24,
+        r_fac = 0.4,
+        r_ib = r_sph,
+        n_theta_hem = 13,
         n_phi = 48,
-        sigma_P = 5.0,
-        sigma_H = (th, ph) -> 2.0 * cos(th),
+        conductance = UniformConductance(5.0, 2.0),
         couple_every = 4,
         u_max = 0.08,
-        dirichlet_equator = true,
+        low_lat_bc = :dirichlet,
         tol = 1.0e-11,
     )
     bcs = DomainBoundaries(
@@ -106,7 +106,7 @@ function run_nested_magnetosphere_3d()
     l2 = finest_level(sim)
     ir2 = interior_ranges(l2.grid)
     rho_max_l2 = maximum(l2.state.fields.rho[ir2...])
-    cpcp = compute_cross_polar_cap_potential(sim)
+    cpcp = cross_polar_cap_potential(sim)
     fh = ntuple(l -> level_sim(sim, l - 1).work.floor_hits[1], num_levels(sim))
     total_cells = sum(prod(level_sim(sim, l - 1).grid.N) for l in 1:num_levels(sim))
     equiv_cells = prod(N0) * (4^3)

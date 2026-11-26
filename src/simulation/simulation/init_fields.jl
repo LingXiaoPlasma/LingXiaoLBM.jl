@@ -342,8 +342,8 @@ function init_fields!(
         apply_velocity_bcs!(fields.u, grid, sim.bcs, Val(C), sim.backend; use_ka = sim.use_ka_on_cpu)
     end
     if obs !== nothing
-        if sim.ionosphere !== nothing
-            Ionosphere.reset_ionosphere!(sim.ionosphere, obs, sim.backend)
+        if sim.ionosphere !== nothing && sim.field_splitting isa DipoleField
+            Ionosphere.reset_ionosphere!(sim.ionosphere, obs, sim.field_splitting, sim.backend)
         end
         apply_obstacle_macro_bcs!(
             fields.rho, fields.u, fields.p, fields.T, fields.E_tot, fields.B, fields.psi,
@@ -375,7 +375,10 @@ function init_fields!(
         end
         if HasMHD && g_src !== nothing
             apply_obstacle_magnetic_bcs!(
-                g_src, lat_m, obs, Val(C), sim.backend; use_ka = sim.use_ka_on_cpu,
+                g_src, lat_m, obs, Val(C), sim.backend;
+                use_ka = sim.use_ka_on_cpu,
+                B_arr = fields.B,
+                B0_arr = SplitB0 ? fields.B0 : nothing,
             )
         end
     end

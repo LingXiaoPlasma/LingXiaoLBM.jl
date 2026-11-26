@@ -113,15 +113,15 @@ function run_single_level_suite()
             r_min = 0.5,
         ),
         obstacles = SphereObstacle((0.0, 0.0, 0.0), 0.75; hydro_bc = :magnetosphere_inner, rho_wall = 1.0, p_wall = 0.02),
-        ionosphere = IonosphereModel(;
-            sigma_P = 5.0,
-            sigma_H = 2.0,
-            n_theta = 16,
+        ionosphere = IonosphereConfig(;
+            r_ib = 0.75,
+            conductance = AuroralConductance(
+                UniformConductance(5.0, 2.0);
+                sigma_P_max = 3.0, hall_ratio = 0.5, fac_scale = 0.05, mode = :saturating,
+            ),
+            n_theta_hem = 9,
             n_phi = 32,
             omega_corot = 0.01,
-            aurora_P = 3.0,
-            aurora_H = 1.5,
-            aurora_J0 = 0.05,
         ),
     )
     init_fields!(s_mi; rho = 1.0, u = (0.04, 0.0, 0.0), p = 0.02, B = (0.0, 0.0, -0.01))
@@ -201,7 +201,9 @@ function run_nested_suite()
             boris_cA = 0.25,
             field_splitting = DipoleField((0.0, 0.0, -0.05), (0.0, 0.0, 0.0); r_min = 0.5),
             obstacles = SphereObstacle((0.0, 0.0, 0.0), 0.7; hydro_bc = :magnetosphere_inner, rho_wall = 1.0, p_wall = 0.02),
-            ionosphere = IonosphereModel(; sigma_P = 5.0, sigma_H = 2.0, n_theta = 12, n_phi = 16),
+            ionosphere = IonosphereConfig(;
+                r_ib = 0.7, conductance = UniformConductance(5.0, 2.0), n_theta_hem = 7, n_phi = 16,
+            ),
             refinement = refinement,
         )
         init_fields!(s; rho = 1.0, u = (0.04, 0.0, 0.0), p = 0.02, B = (0.0, 0.0, -0.01))

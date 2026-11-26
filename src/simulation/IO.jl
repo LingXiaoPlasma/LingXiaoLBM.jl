@@ -58,51 +58,32 @@ function _to_backend_array(backend, host_arr::AbstractArray)
     return dev
 end
 
-function _iono_to_host(c::IonosphereCoupler{FT}) where {FT}
+function _iono_to_host(c::IonosphereCoupler{FT, C}) where {FT, C}
+    h_solver = deepcopy(c.solver)
     h_d_Jr = _as_host(c.d_Jr)
-    return IonosphereCoupler{FT, typeof(h_d_Jr)}(
-        c.n_theta, c.n_phi, c.dtheta, c.dphi,
-        c.r_iono, c.r_inner, c.r_sample, c.center,
-        c.R_dip, c.dip_sign, c.omega_corot,
-        c.couple_every, c.u_max, c.use_dip_factor, c.dirichlet_equator, c.tol, c.max_iter, c.sigma_ref,
-        c.aurora_P, c.aurora_H, c.aurora_J0,
-        copy(c.sin_th), copy(c.cos_th), copy(c.sin_th_face), copy(c.area_weight), c.total_area,
-        copy(c.active),
-        copy(c.s_tt_th_base), copy(c.s_tp_th_base), copy(c.s_tp_ph_base), copy(c.s_pp_ph_base),
-        copy(c.s_tt_th), copy(c.s_tp_th), copy(c.s_tp_ph), copy(c.s_pp_ph),
-        copy(c.inv_diag),
-        copy(c.h_Jr), copy(h_d_Jr), copy(c.Phi), copy(c.E_theta), copy(c.E_phi),
-        copy(c.rhs_v), copy(c.x_v), copy(c.r_v), copy(c.r0_v), copy(c.p_v),
-        copy(c.v_v), copy(c.s_v), copy(c.t_v), copy(c.y_v), copy(c.z_v),
-        copy(c.h_links_wall_u), copy(c.h_smap_wall_u),
-        copy(c.h_links_hydro_kind), copy(c.h_links_cut_pos),
-        copy(c.h_smap_hydro_kind), copy(c.h_smap_pos),
-        c.last_iters, c.last_rel_res,
+    return IonosphereCoupler{FT, C, typeof(h_d_Jr)}(
+        h_solver,
+        c.r_inner, c.r_sample, c.couple_every, c.u_max,
+        h_d_Jr,
+        copy(c.h_links_f_wall_u), copy(c.h_links_f_hydro_kind), copy(c.h_links_f_cut_pos),
+        copy(c.h_links_m_wall_u), copy(c.h_links_m_hydro_kind), copy(c.h_links_m_cut_pos),
+        copy(c.h_smap_wall_u), copy(c.h_smap_hydro_kind), copy(c.h_smap_pos),
     )
 end
 
-function _iono_to_backend(c::IonosphereCoupler{FT}, obs, backend) where {FT}
-    d_Jr = _to_backend_array(backend, c.h_Jr)
-    h_links_wall_u = (obs !== nothing && backend isa CPU) ? (obs.links_f.wall_u::Matrix{FT}) : copy(c.h_links_wall_u)
+function _iono_to_backend(c::IonosphereCoupler{FT, C}, obs, backend) where {FT, C}
+    b_solver = deepcopy(c.solver)
+    d_Jr = backend isa CPU ? b_solver.jr_outward : _to_backend_array(backend, Array(c.d_Jr))
+    h_links_f_wall_u = (obs !== nothing && backend isa CPU) ? (obs.links_f.wall_u::Matrix{FT}) : copy(c.h_links_f_wall_u)
+    h_links_m_wall_u = (obs !== nothing && obs.links_m !== nothing && backend isa CPU) ? (obs.links_m.wall_u::Matrix{FT}) : copy(c.h_links_m_wall_u)
     h_smap_wall_u = (obs !== nothing && backend isa CPU) ? (obs.solid_bmap.wall_u::Matrix{FT}) : copy(c.h_smap_wall_u)
-    return IonosphereCoupler{FT, typeof(d_Jr)}(
-        c.n_theta, c.n_phi, c.dtheta, c.dphi,
-        c.r_iono, c.r_inner, c.r_sample, c.center,
-        c.R_dip, c.dip_sign, c.omega_corot,
-        c.couple_every, c.u_max, c.use_dip_factor, c.dirichlet_equator, c.tol, c.max_iter, c.sigma_ref,
-        c.aurora_P, c.aurora_H, c.aurora_J0,
-        copy(c.sin_th), copy(c.cos_th), copy(c.sin_th_face), copy(c.area_weight), c.total_area,
-        copy(c.active),
-        copy(c.s_tt_th_base), copy(c.s_tp_th_base), copy(c.s_tp_ph_base), copy(c.s_pp_ph_base),
-        copy(c.s_tt_th), copy(c.s_tp_th), copy(c.s_tp_ph), copy(c.s_pp_ph),
-        copy(c.inv_diag),
-        copy(c.h_Jr), d_Jr, copy(c.Phi), copy(c.E_theta), copy(c.E_phi),
-        copy(c.rhs_v), copy(c.x_v), copy(c.r_v), copy(c.r0_v), copy(c.p_v),
-        copy(c.v_v), copy(c.s_v), copy(c.t_v), copy(c.y_v), copy(c.z_v),
-        h_links_wall_u, h_smap_wall_u,
-        copy(c.h_links_hydro_kind), copy(c.h_links_cut_pos),
-        copy(c.h_smap_hydro_kind), copy(c.h_smap_pos),
-        c.last_iters, c.last_rel_res,
+    return IonosphereCoupler{FT, C, typeof(d_Jr)}(
+        b_solver,
+        c.r_inner, c.r_sample, c.couple_every, c.u_max,
+        d_Jr,
+        h_links_f_wall_u, copy(c.h_links_f_hydro_kind), copy(c.h_links_f_cut_pos),
+        h_links_m_wall_u, copy(c.h_links_m_hydro_kind), copy(c.h_links_m_cut_pos),
+        h_smap_wall_u, copy(c.h_smap_hydro_kind), copy(c.h_smap_pos),
     )
 end
 

@@ -64,7 +64,7 @@ function _compare_local_vs_serial(sim_rank::Simulation{D, C, FT, HasMHD}, sim_re
         end
     end
     if sim_ref.ionosphere !== nothing
-        max_err = max(max_err, Float64(maximum(abs, sim_rank.ionosphere.Phi .- sim_ref.ionosphere.Phi)))
+        max_err = max(max_err, Float64(maximum(abs, sim_rank.ionosphere.solver.phi_solved .- sim_ref.ionosphere.solver.phi_solved)))
     end
     if sim_ref.fine !== nothing && hasproperty(sim_rank.fine, :sim)
         max_err = max(max_err, _compare_local_vs_serial(sim_rank.fine.sim, sim_ref.fine.sim, sim_rank.fine.sim.dist.partition))
@@ -546,9 +546,9 @@ function _run_case_3d_stage3b_ionosphere_mi(be, comm, procs, nsteps::Int)
         hydro_bc = :magnetosphere_inner, rho_wall = 1.0, p_wall = p_inf,
         magnetic_bc = :conducting,
     )
-    iono = IonosphereModel(;
-        r_iono = 0.125, n_theta = 16, n_phi = 32,
-        sigma_P = 5.0, sigma_H = 1.5, couple_every = 2, u_max = 0.08, tol = 1.0e-10,
+    iono = IonosphereConfig(;
+        r_iono = 0.125, r_ib = r_sph, n_theta_hem = 9, n_phi = 32,
+        conductance = UniformConductance(5.0, 1.5), couple_every = 2, u_max = 0.08, tol = 1.0e-10,
     )
     bcs = DomainBoundaries(
         3;
@@ -618,10 +618,10 @@ function _run_case_3d_stage4b_nested_mi(be, comm, procs, nsteps::Int)
         (0.0, 0.0, 0.0), r_sph;
         hydro_bc = :magnetosphere_inner, rho_wall = 1.0, p_wall = 0.008, magnetic_bc = :conducting,
     )
-    iono = IonosphereModel(
-        ; r_iono = 0.125, r_sample = 0.42, n_theta = 16, n_phi = 32,
-        sigma_P = 5.0, sigma_H = (th, ph) -> 2.0 * cos(th),
-        couple_every = 2, u_max = 0.08, dirichlet_equator = true, tol = 1.0e-11,
+    iono = IonosphereConfig(
+        ; r_iono = 0.125, r_fac = 0.42, r_ib = r_sph, n_theta_hem = 9, n_phi = 32,
+        conductance = UniformConductance(5.0, 2.0),
+        couple_every = 2, u_max = 0.08, low_lat_bc = :dirichlet, tol = 1.0e-11,
     )
     bcs = DomainBoundaries(
         3;

@@ -394,9 +394,9 @@ function main()
             hydro_bc = :magnetosphere_inner, rho_wall = 1.0, p_wall = 0.004,
             magnetic_bc = :conducting,
         ),
-        ionosphere = IonosphereModel(
-            ; r_iono = 0.125, r_sample = 0.45, n_theta = 12, n_phi = 24,
-            sigma_P = 5.0, sigma_H = 1.0, couple_every = 1,
+        ionosphere = IonosphereConfig(
+            ; r_iono = 0.125, r_fac = 0.45, r_ib = 0.25, n_theta_hem = 7, n_phi = 24,
+            conductance = UniformConductance(5.0, 1.0), couple_every = 1,
         ),
     )
     init_fields!(sim_mi3; rho = 1.0, u = (0.15, 0.0, 0.0), p = 0.004, B = (0.0, 0.0, -0.02))

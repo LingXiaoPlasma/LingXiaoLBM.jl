@@ -403,7 +403,7 @@ using LingXiaoLBM
             @test occursin("nested_000002.pvtr", pvd_mpi_txt)
             @test occursin("nested_000004.pvtr", pvd_mpi_txt)
 
-            # 4) 3D3C nested :vectorial + DipoleField + SphereObstacle + IonosphereModel sharded restart
+            # 4) 3D3C nested :vectorial + DipoleField + SphereObstacle + IonosphereConfig sharded restart
             comms2 = make_simulated_comms(2)
             ckpt_nmi = joinpath(tmpdir, "nested_mi_mpi.jld2")
             run_simulated_ranks(comms2) do c
@@ -415,10 +415,10 @@ using LingXiaoLBM
                     (0.0, 0.0, 0.0), r_sph;
                     hydro_bc = :magnetosphere_inner, rho_wall = 1.0, p_wall = 0.008, magnetic_bc = :conducting,
                 )
-                iono = IonosphereModel(
-                    ; r_iono = 0.125, r_sample = 0.42, n_theta = 16, n_phi = 32,
-                    sigma_P = 5.0, sigma_H = (th, ph) -> 2.0 * cos(th),
-                    couple_every = 2, u_max = 0.08, dirichlet_equator = true, tol = 1.0e-11,
+                iono = IonosphereConfig(
+                    ; r_iono = 0.125, r_fac = 0.42, r_ib = r_sph, n_theta_hem = 9, n_phi = 32,
+                    conductance = UniformConductance(5.0, 2.0),
+                    couple_every = 2, u_max = 0.08, low_lat_bc = :dirichlet, tol = 1.0e-11,
                 )
                 bcs = DomainBoundaries(
                     3;
@@ -463,7 +463,7 @@ using LingXiaoLBM
                 run_simulation!(s_rl; nsteps = 2)
                 @test maximum(abs, s.state.fields.B .- s_rl.state.fields.B) == 0.0
                 @test maximum(abs, finest_level(s).state.fields.B .- finest_level(s_rl).state.fields.B) == 0.0
-                @test maximum(abs, finest_level(s).ionosphere.Phi .- finest_level(s_rl).ionosphere.Phi) == 0.0
+                @test maximum(abs, finest_level(s).ionosphere.solver.phi_solved .- finest_level(s_rl).ionosphere.solver.phi_solved) == 0.0
             end
         end
     end

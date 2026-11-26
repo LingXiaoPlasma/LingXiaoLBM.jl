@@ -154,7 +154,7 @@ function Simulation(
         bcs::Union{Nothing, DomainBoundaries} = nothing,
         obstacles = (),
         obstacle_mode::Symbol = :bouzidi_linear,
-        ionosphere::Union{Nothing, IonosphereModel} = nothing,
+        ionosphere::Union{Nothing, IonosphereConfig} = nothing,
         refinement::Union{Nothing, NestedRefinementConfig} = nothing,
         mhd::Bool = false,
         field_splitting::AbstractBackgroundField = NoBackgroundField(),
@@ -456,32 +456,32 @@ function Simulation(
     end
     iono_coupler = if iono_local !== nothing
         (D == 3 && C == 3 && mhd && compressible && is_vec) || throw(
-            ArgumentError("IonosphereModel requires dim=3, n_comp=3, mhd=true, compressible=true, and compressible_scheme=:vectorial."),
+            ArgumentError("IonosphereConfig requires dim=3, n_comp=3, mhd=true, compressible=true, and compressible_scheme=:vectorial."),
         )
         field_splitting isa DipoleField || throw(
-            ArgumentError("IonosphereModel requires field_splitting::DipoleField, got $(typeof(field_splitting))."),
+            ArgumentError("IonosphereConfig requires field_splitting::DipoleField, got $(typeof(field_splitting))."),
         )
         obs_bundle !== nothing || throw(
-            ArgumentError("IonosphereModel requires a SphereObstacle with hydro_bc = :magnetosphere_inner."),
+            ArgumentError("IonosphereConfig requires a SphereObstacle with hydro_bc = :magnetosphere_inner."),
         )
         n_res = count(o -> hasproperty(o, :hydro_bc) && o.hydro_bc === :magnetosphere_inner, obs_bundle.obstacles)
         n_res == 1 || throw(
-            ArgumentError("IonosphereModel requires exactly one :magnetosphere_inner SphereObstacle, got $n_res."),
+            ArgumentError("IonosphereConfig requires exactly one :magnetosphere_inner SphereObstacle, got $n_res."),
         )
         sph_idx = findfirst(o -> o isa SphereObstacle && o.hydro_bc === :magnetosphere_inner, obs_bundle.obstacles)
         sph_idx !== nothing || throw(
-            ArgumentError("IonosphereModel requires a SphereObstacle with hydro_bc = :magnetosphere_inner."),
+            ArgumentError("IonosphereConfig requires a SphereObstacle with hydro_bc = :magnetosphere_inner."),
         )
         sph_obs = obs_bundle.obstacles[sph_idx]::SphereObstacle
         dip = field_splitting::DipoleField
         any(!iszero, dip.moment) || throw(
-            ArgumentError("IonosphereModel requires a non-zero DipoleField moment, got $(dip.moment)."),
+            ArgumentError("IonosphereConfig requires a non-zero DipoleField moment, got $(dip.moment)."),
         )
         (dip.center[1] == sph_obs.center[1] && dip.center[2] == sph_obs.center[2] && dip.center[3] == sph_obs.center[3]) || throw(
-            ArgumentError("IonosphereModel requires DipoleField center $(dip.center) to match SphereObstacle center $(sph_obs.center)."),
+            ArgumentError("IonosphereConfig requires DipoleField center $(dip.center) to match SphereObstacle center $(sph_obs.center)."),
         )
         (all(iszero, sph_obs.velocity) && all(iszero, sph_obs.omega)) || throw(
-            ArgumentError("IonosphereModel requires a stationary SphereObstacle (velocity == 0 and omega == 0)."),
+            ArgumentError("IonosphereConfig requires a stationary SphereObstacle (velocity == 0 and omega == 0)."),
         )
         coupler = build_ionosphere_coupler(
             iono_local, obs_bundle, grid, backend;
@@ -491,7 +491,7 @@ function Simulation(
             FT = FT,
         )
         coupler.r_sample * coupler.r_sample > dip.r_min_sq || throw(
-            ArgumentError("IonosphereModel requires r_sample ($(coupler.r_sample)) > DipoleField.r_min ($(sqrt(dip.r_min_sq)))."),
+            ArgumentError("IonosphereConfig requires r_sample ($(coupler.r_sample)) > DipoleField.r_min ($(sqrt(dip.r_min_sq)))."),
         )
         coupler
     else
@@ -942,7 +942,7 @@ function Simulation(
             if _has_obstacles(obstacles) || ionosphere !== nothing
                 throw(
                     ArgumentError(
-                        "Obstacles and IonosphereModel are not yet supported on multi-patch sibling levels; " *
+                        "Obstacles and IonosphereConfig are not yet supported on multi-patch sibling levels; " *
                             "use a single finest NestedBox around the obstacle.",
                     ),
                 )

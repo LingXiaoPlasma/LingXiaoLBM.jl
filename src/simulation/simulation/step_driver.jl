@@ -577,16 +577,16 @@ function TimerOutputs.print_timer(io::IO, sim::Simulation; kwargs...)
 end
 TimerOutputs.print_timer(sim::Simulation; kwargs...) = TimerOutputs.print_timer(stdout, sim; kwargs...)
 
-function Ionosphere.compute_cross_polar_cap_potential(sim::Simulation)
+function Ionosphere.cross_polar_cap_potential(sim::Simulation)
     leaf = finest_level(sim)
     if sim.dist === nothing
-        leaf.ionosphere !== nothing || throw(ArgumentError("Simulation has no IonosphereModel attached."))
-        return compute_cross_polar_cap_potential(leaf.ionosphere)
+        leaf.ionosphere !== nothing || throw(ArgumentError("Simulation has no IonosphereConfig attached."))
+        return cross_polar_cap_potential(leaf.ionosphere)
     end
     comm = sim.dist.comm
     has_any = global_reduce(leaf.ionosphere !== nothing ? 1 : 0, +, comm) > 0
-    has_any || throw(ArgumentError("Simulation has no IonosphereModel attached."))
-    loc = leaf.ionosphere !== nothing ? compute_cross_polar_cap_potential(leaf.ionosphere) : (north = 0.0, south = 0.0)
+    has_any || throw(ArgumentError("Simulation has no IonosphereConfig attached."))
+    loc = leaf.ionosphere !== nothing ? cross_polar_cap_potential(leaf.ionosphere) : (north = 0.0, south = 0.0)
     return (
         north = global_reduce(Float64(loc.north), max, comm),
         south = global_reduce(Float64(loc.south), max, comm),

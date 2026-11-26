@@ -70,9 +70,9 @@ using ..FieldSplitting:
     AbstractBackgroundField, DipoleField, NoBackgroundField, evaluate_B0, has_field_splitting, populate_B0!
 using ..Ionosphere:
     Ionosphere,
-    IonosphereModel,
+    IonosphereConfig,
     build_ionosphere_coupler,
-    compute_cross_polar_cap_potential,
+    cross_polar_cap_potential,
     update_ionosphere!
 using ..Obstacles: SphereObstacle
 using ..Forcing:

@@ -1318,6 +1318,21 @@ function generate_hall_reconnection()
     return nothing
 end
 
+function _bilinear_iono_phi(sol, th::Float64, ph::Float64)
+    fi = clamp(th / sol.dtheta + 1.0, 1.0, Float64(sol.n_theta))
+    i0 = clamp(floor(Int, fi), 1, sol.n_theta - 1)
+    i1 = i0 + 1
+    wt = fi - i0
+    fj = mod(ph, 2 * pi) / sol.dphi + 1.0
+    j0_raw = floor(Int, fj)
+    wp = fj - j0_raw
+    j0 = mod1(j0_raw, sol.n_phi)
+    j1 = mod1(j0_raw + 1, sol.n_phi)
+    P = sol.phi_solved
+    return (1.0 - wt) * ((1.0 - wp) * P[i0, j0] + wp * P[i0, j1]) +
+        wt * ((1.0 - wp) * P[i1, j0] + wp * P[i1, j1])
+end
+
 function generate_magnetosphere_mi_coupling_3d()
     r_sph = 0.25
     r_cav = 0.65
@@ -1336,17 +1351,17 @@ function generate_magnetosphere_mi_coupling_3d()
         p_wall = p_wall,
         magnetic_bc = :conducting,
     )
-    iono = IonosphereModel(
+    iono = IonosphereConfig(
         ;
         r_iono = 0.125,
-        r_sample = 0.4,
-        n_theta = 32,
+        r_fac = 0.4,
+        r_ib = r_sph,
+        n_theta_hem = 17,
         n_phi = 64,
-        sigma_P = 5.0,
-        sigma_H = (th, ph) -> 2.0 * cos(th),
+        conductance = UniformConductance(5.0, 2.0),
         couple_every = 2,
         u_max = 0.08,
-        dirichlet_equator = true,
+        low_lat_bc = :dirichlet,
         tol = 1.0e-11,
     )
     bcs = DomainBoundaries(
@@ -1407,7 +1422,7 @@ function generate_magnetosphere_mi_coupling_3d()
     for k in 1:nsteps
         step!(sim)
         if k % 4 == 0
-            cval = compute_cross_polar_cap_potential(sim)
+            cval = cross_polar_cap_potential(sim)
             push!(ts, k)
             push!(cpcp_n, Float64(cval.north))
             push!(cpcp_s, Float64(cval.south))
@@ -1454,7 +1469,7 @@ function generate_magnetosphere_mi_coupling_3d()
     end
 
     # Northern polar cap dial projection (colatitude theta <= 48 deg)
-    # Noon (sunward -x, phi=pi) at top (+Y), Dawn (-y, phi=-pi/2) on right (+X), Dusk (+y, phi=+pi/2) on left (-X)
+    # Noon (sunward -x, phi=pi) at top (+Y), Dawn (+y, phi=+pi/2) on right (+X), Dusk (-y, phi=-pi/2) on left (-X)
     c = sim.ionosphere
     rmax_deg = 48.0
     n_dial = 160
@@ -1465,8 +1480,8 @@ function generate_magnetosphere_mi_coupling_3d()
         r_deg = hypot(xd[i], yd[j])
         if r_deg <= rmax_deg
             th = deg2rad(r_deg)
-            ph = atan(-xd[i], -yd[j])
-            phi_dial[i, j] = LingXiaoLBM.Ionosphere._bilinear_iono(c.Phi, th, ph, c.dtheta, c.dphi, c.n_theta, c.n_phi)
+            ph = atan(xd[i], -yd[j])
+            phi_dial[i, j] = _bilinear_iono_phi(c.solver, th, ph)
         end
     end
     phi_lim = max(maximum(abs, Iterators.filter(isfinite, phi_dial)), 1.0e-6)
@@ -1499,7 +1514,7 @@ function generate_magnetosphere_mi_coupling_3d()
     )
     hidedecorations!(ax2)
     hidespines!(ax2)
-    hm2 = heatmap!(ax2, xd, yd, phi_dial .* 1.0e3; colormap = :RdBu, colorrange = (-phi_lim * 1.0e3, phi_lim * 1.0e3))
+    hm2 = heatmap!(ax2, xd, yd, phi_dial .* 1.0e3; colormap = Reverse(:RdBu), colorrange = (-phi_lim * 1.0e3, phi_lim * 1.0e3))
     contour!(ax2, xd, yd, phi_dial .* 1.0e3; levels = 10, color = (:black, 0.55), linewidth = 0.9)
     for rdeg in (15.0, 30.0, 45.0)
         lines!(ax2, rdeg .* cos.(ang), rdeg .* sin.(ang); color = (:gray30, 0.65), linestyle = :dot, linewidth = 0.9)
@@ -1592,17 +1607,17 @@ function generate_nested_magnetosphere_3d()
         p_wall = p_wall,
         magnetic_bc = :conducting,
     )
-    iono = IonosphereModel(
+    iono = IonosphereConfig(
         ;
         r_iono = 0.125,
-        r_sample = 0.4,
-        n_theta = 24,
+        r_fac = 0.4,
+        r_ib = r_sph,
+        n_theta_hem = 13,
         n_phi = 48,
-        sigma_P = 5.0,
-        sigma_H = (th, ph) -> 2.0 * cos(th),
+        conductance = UniformConductance(5.0, 2.0),
         couple_every = 4,
         u_max = 0.08,
-        dirichlet_equator = true,
+        low_lat_bc = :dirichlet,
         tol = 1.0e-11,
     )
     bcs = DomainBoundaries(
@@ -1678,8 +1693,8 @@ function generate_nested_magnetosphere_3d()
         r_deg = hypot(xd[i], yd[j])
         if r_deg <= rmax_deg
             th = deg2rad(r_deg)
-            ph = atan(-xd[i], -yd[j])
-            phi_dial[i, j] = LingXiaoLBM.Ionosphere._bilinear_iono(c.Phi, th, ph, c.dtheta, c.dphi, c.n_theta, c.n_phi)
+            ph = atan(xd[i], -yd[j])
+            phi_dial[i, j] = _bilinear_iono_phi(c.solver, th, ph)
         end
     end
     phi_lim = max(maximum(abs, Iterators.filter(isfinite, phi_dial)), 1.0e-6)
@@ -1735,7 +1750,7 @@ function generate_nested_magnetosphere_3d()
     )
     hidedecorations!(ax3)
     hidespines!(ax3)
-    hm3 = heatmap!(ax3, xd, yd, phi_dial .* 1.0e3; colormap = :RdBu, colorrange = (-phi_lim * 1.0e3, phi_lim * 1.0e3))
+    hm3 = heatmap!(ax3, xd, yd, phi_dial .* 1.0e3; colormap = Reverse(:RdBu), colorrange = (-phi_lim * 1.0e3, phi_lim * 1.0e3))
     contour!(ax3, xd, yd, phi_dial .* 1.0e3; levels = 10, color = (:black, 0.55), linewidth = 0.9)
     for rdeg in (15.0, 30.0, 45.0)
         lines!(ax3, rdeg .* cos.(ang), rdeg .* sin.(ang); color = (:gray30, 0.65), linestyle = :dot, linewidth = 0.9)

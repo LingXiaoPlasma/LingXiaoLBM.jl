@@ -27,17 +27,17 @@ function run_magnetosphere_mi_coupling_3d()
         p_wall = p_wall,
         magnetic_bc = :conducting,
     )
-    iono = IonosphereModel(
+    iono = IonosphereConfig(
         ;
         r_iono = 0.125,
-        r_sample = 0.4,
-        n_theta = 32,
+        r_fac = 0.4,
+        r_ib = r_sph,
+        n_theta_hem = 17,
         n_phi = 64,
-        sigma_P = 5.0,
-        sigma_H = (th, ph) -> 2.0 * cos(th),
+        conductance = UniformConductance(5.0, 2.0),
         couple_every = 2,
         u_max = 0.08,
-        dirichlet_equator = true,
+        low_lat_bc = :dirichlet,
         tol = 1.0e-11,
     )
     bcs = DomainBoundaries(
@@ -94,7 +94,7 @@ function run_magnetosphere_mi_coupling_3d()
 
     ir = interior_ranges(sim.grid)
     rho_max = maximum(sim.state.fields.rho[ir...])
-    cpcp = compute_cross_polar_cap_potential(sim)
+    cpcp = cross_polar_cap_potential(sim)
     u_conv_max = maximum(abs, sim.obstacles.links_f.wall_u)
     M_inf = u_inf / sqrt((5.0 / 3.0) * p_inf / rho_inf)
     M_A = u_inf / abs(Bz_imf)

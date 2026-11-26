@@ -320,15 +320,15 @@ sim_3d_mi_tilted = Simulation(
         r_min = 0.5,
     ),
     obstacles = SphereObstacle((0.0, 0.0, 0.0), 0.8; hydro_bc = :magnetosphere_inner, rho_wall = 1.0, p_wall = 0.02),
-    ionosphere = IonosphereModel(;
-        sigma_P = 5.0,
-        sigma_H = 2.0,
-        n_theta = 16,
+    ionosphere = IonosphereConfig(;
+        r_ib = 0.8,
+        conductance = AuroralConductance(
+            UniformConductance(5.0, 2.0);
+            sigma_P_max = 3.0, hall_ratio = 0.5, fac_scale = 0.05, mode = :saturating,
+        ),
+        n_theta_hem = 9,
         n_phi = 32,
         omega_corot = 0.01,
-        aurora_P = 3.0,
-        aurora_H = 1.5,
-        aurora_J0 = 0.05,
     ),
 )
 init_fields!(sim_3d_mi_tilted; rho = 1.0, u = (0.04, 0.0, 0.0), p = 0.02, B = (0.0, 0.0, -0.01))

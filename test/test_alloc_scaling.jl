@@ -610,7 +610,10 @@ end
                 hydro_bc = :magnetosphere_inner, rho_wall = 1.0, p_wall = 0.004,
                 magnetic_bc = :conducting,
             )
-            iono_mi = IonosphereModel(; r_iono = 0.125, n_theta = 16, n_phi = 32, sigma_P = 5.0, sigma_H = 1.5, couple_every = 1)
+            iono_mi = IonosphereConfig(
+                ; r_iono = 0.125, r_ib = 0.25, n_theta_hem = 9, n_phi = 32,
+                conductance = UniformConductance(5.0, 1.5), couple_every = 1,
+            )
             sim_mi3 = Simulation(
                 CPU();
                 dim = 3, n_comp = 3, N = (16, 12, 12),
