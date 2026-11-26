@@ -50,6 +50,9 @@ jobs:
 
       - uses: julia-actions/cache@v2
 
+      - name: Add LingXiaoRegistry
+        run: julia -e 'using Pkg; Pkg.Registry.add(RegistrySpec(url = "https://github.com/henry2004y/LingXiaoRegistry.git"))'
+
       - name: Configure MPI.jl with System OpenMPI
         run: |
           julia --project -e 'using Pkg; Pkg.instantiate(); Pkg.add(["MPIPreferences", "MPI"]); using MPIPreferences; MPIPreferences.use_system_binary()'

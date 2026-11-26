@@ -107,16 +107,16 @@ end
             rho_exact = if dim == 1
                 [
                     begin
-                            dx = mod(cell_coord(sim.grid, 1, ix) - x_center + 0.5, 1.0) - 0.5
-                            1.0 + 0.1 * exp(-(dx / 0.08)^2)
-                        end for ix in 1:N
+                        dx = mod(cell_coord(sim.grid, 1, ix) - x_center + 0.5, 1.0) - 0.5
+                        1.0 + 0.1 * exp(-(dx / 0.08)^2)
+                    end for ix in 1:N
                 ]
             else
                 [
                     begin
-                            dx = mod(cell_coord(sim.grid, 1, ix) - x_center + 0.5, 1.0) - 0.5
-                            1.0 + 0.1 * exp(-(dx / 0.08)^2)
-                        end for ix in 1:N[1], _ in 1:N[2]
+                        dx = mod(cell_coord(sim.grid, 1, ix) - x_center + 0.5, 1.0) - 0.5
+                        1.0 + 0.1 * exp(-(dx / 0.08)^2)
+                    end for ix in 1:N[1], _ in 1:N[2]
                 ]
             end
             rel_l2 = sqrt(sum(abs2, rho_num .- rho_exact) / sum(abs2, rho_exact))

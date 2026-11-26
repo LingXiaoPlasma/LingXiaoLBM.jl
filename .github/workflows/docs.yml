@@ -48,6 +48,9 @@ jobs:
 
       - uses: julia-actions/cache@v2
 
+      - name: Add LingXiaoRegistry
+        run: julia -e 'using Pkg; Pkg.Registry.add(RegistrySpec(url = "https://github.com/henry2004y/LingXiaoRegistry.git"))'
+
       - name: Install dependencies
         run: |
           julia --project=docs/ -e '
