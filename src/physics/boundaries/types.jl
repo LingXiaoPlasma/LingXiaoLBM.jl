@@ -348,6 +348,58 @@ end
     end
 end
 
+@inline function _inflow_at(
+        rho_arr::AbstractArray{FT, 1}, u_arr, p_arr, B_arr, psi_arr,
+        k1::Int, ::Int, ::Val{C},
+    ) where {C, FT}
+    @inbounds return (
+        rho_arr[k1],
+        SVector{C, FT}(ntuple(a -> u_arr[k1, a], Val(C))),
+        p_arr[k1],
+        SVector{C, FT}(ntuple(a -> B_arr[k1, a], Val(C))),
+        psi_arr[k1],
+    )
+end
+
+@inline function _inflow_at(
+        rho_arr::AbstractArray{FT, 2}, u_arr, p_arr, B_arr, psi_arr,
+        k1::Int, k2::Int, ::Val{C},
+    ) where {C, FT}
+    @inbounds return (
+        rho_arr[k1, k2],
+        SVector{C, FT}(ntuple(a -> u_arr[k1, k2, a], Val(C))),
+        p_arr[k1, k2],
+        SVector{C, FT}(ntuple(a -> B_arr[k1, k2, a], Val(C))),
+        psi_arr[k1, k2],
+    )
+end
+
+@inline function _inflow_u_at(u_arr::AbstractArray{FT, 2}, k1::Int, ::Int, ::Val{C}) where {C, FT}
+    @inbounds return SVector{C, FT}(ntuple(a -> u_arr[k1, a], Val(C)))
+end
+@inline function _inflow_u_at(u_arr::AbstractArray{FT, 3}, k1::Int, k2::Int, ::Val{C}) where {C, FT}
+    @inbounds return SVector{C, FT}(ntuple(a -> u_arr[k1, k2, a], Val(C)))
+end
+
+@inline function _inflow_mag_at(
+        u_arr::AbstractArray{FT, 2}, B_arr, psi_arr, k1::Int, ::Int, ::Val{C},
+    ) where {C, FT}
+    @inbounds return (
+        SVector{C, FT}(ntuple(a -> u_arr[k1, a], Val(C))),
+        SVector{C, FT}(ntuple(a -> B_arr[k1, a], Val(C))),
+        psi_arr[k1],
+    )
+end
+@inline function _inflow_mag_at(
+        u_arr::AbstractArray{FT, 3}, B_arr, psi_arr, k1::Int, k2::Int, ::Val{C},
+    ) where {C, FT}
+    @inbounds return (
+        SVector{C, FT}(ntuple(a -> u_arr[k1, k2, a], Val(C))),
+        SVector{C, FT}(ntuple(a -> B_arr[k1, k2, a], Val(C))),
+        psi_arr[k1, k2],
+    )
+end
+
 """
     ExtrapolationOutflowBoundary(; sponge_width=0, sigma_sponge=0.0, FT=Float64)
 

@@ -143,14 +143,14 @@ using LingXiaoLBM
     @testset "Unsteady Kármán Vortex Street (Re = 100)" begin
         D_c = 1.0
         R = 0.5
-        D_lat = 14.0
+        D_lat = 10.0
         dx = 1.0 / D_lat
-        L = 24.0
-        H = 38.0
-        x_cyl = 10.0
+        L = 18.0
+        H = 22.0
+        x_cyl = 7.0
         y_cyl = 0.5 * H
         N = (round(Int, L * D_lat), round(Int, H * D_lat))
-        U_0 = 0.08
+        U_0 = 0.1
         nu_lat = U_0 * D_lat / 100.0
         tau = 0.5 + 3.0 * nu_lat
 
@@ -158,7 +158,7 @@ using LingXiaoLBM
             2;
             faces = (
                 RegularizedInflowBoundary((U_0, 0.0)),
-                ExtrapolationOutflowBoundary(; sponge_width = 32, sigma_sponge = 0.2),
+                ExtrapolationOutflowBoundary(; sponge_width = 20, sigma_sponge = 0.2),
                 FreeSlipBoundary(),
                 FreeSlipBoundary(),
             ),

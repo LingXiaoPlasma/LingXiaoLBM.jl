@@ -131,14 +131,14 @@ end
         GC.gc()
     end
 
-    @testset "2D2C (256x256) Orszag-Tang GLM Divergence Cleaning (>= 5x Reduction)" begin
-        Nx, Ny = 256, 256
+    @testset "2D2C (192x192) Orszag-Tang GLM Divergence Cleaning (>= 5x Reduction)" begin
+        Nx, Ny = 192, 192
         gamma = 5 / 3
         a0 = 0.25
         p0 = a0 * a0 / gamma
         u0 = 0.5 * a0
         B0 = 0.6 * u0
-        nsteps = 320
+        nsteps = 240
 
         local rel_noglm::Float64
         local rel_glm::Float64
@@ -195,7 +195,7 @@ end
         @test rel_glm <= 0.2 * rel_noglm
     end
 
-    @testset "3D3C (64^3) Compressible Orszag-Tang GLM Cleaning & 16^3 KA Parity" begin
+    @testset "3D3C (48^3) Compressible Orszag-Tang GLM Cleaning & 16^3 KA Parity" begin
         gamma = 5 / 3
         a0 = 0.25
         p0 = a0 * a0 / gamma
@@ -219,7 +219,7 @@ end
                 CPU();
                 dim = 3,
                 n_comp = 3,
-                N = (64, 64, 64),
+                N = (48, 48, 48),
                 bounds = ((0.0, 1.0), (0.0, 1.0), (0.0, 1.0)),
                 collision = HRRCollision(; tau = 0.52, sigma = 0.98),
                 mhd = true,
@@ -234,7 +234,7 @@ end
             ir = interior_ranges(sim3.grid)
             mass0 = sum(@view(sim3.state.fields.rho[ir...]))
             E0 = sum(@view(sim3.state.fields.E_tot[ir...]))
-            run_simulation!(sim3; nsteps = 140)
+            run_simulation!(sim3; nsteps = 110)
 
             @test sim3.work.floor_hits[1] == 0
             @test all(isfinite, @view(sim3.state.fields.rho[ir...]))

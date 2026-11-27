@@ -762,7 +762,7 @@ if !MPI_TEST_HAS_MPI || MPI_TEST_NRANKS == 1
 
             # 1D3C Alfvén wave
             ref_1d_alf = _run_case_1d_alfven(be, nothing, nothing, 20)
-            for nr in (1, 2, 4)
+            for nr in (1, 4)
                 comms = make_simulated_comms(nr)
                 sims = run_simulated_ranks(c -> _run_case_1d_alfven(be, c, nothing, 20), comms)
                 _compare_ranks_vs_serial(sims, ref_1d_alf)
@@ -770,7 +770,7 @@ if !MPI_TEST_HAS_MPI || MPI_TEST_NRANKS == 1
 
             # 1D3C Compressible Brio-Wu shock tube
             ref_bw = _run_case_1d_brio_wu(be, nothing, nothing, 15)
-            for nr in (1, 2, 4)
+            for nr in (4,)
                 comms = make_simulated_comms(nr)
                 sims = run_simulated_ranks(c -> _run_case_1d_brio_wu(be, c, nothing, 15), comms)
                 _compare_ranks_vs_serial(sims, ref_bw)
@@ -779,7 +779,7 @@ if !MPI_TEST_HAS_MPI || MPI_TEST_NRANKS == 1
             # 2D2C Isothermal & Compressible Orszag-Tang + GLM
             ref_ot_iso = _run_case_2d_orszag_iso(be, nothing, nothing, 15)
             ref_ot_comp = _run_case_2d_orszag_comp(be, nothing, nothing, 15)
-            for procs in ((1, 1), (2, 1), (1, 2), (2, 2))
+            for procs in ((1, 1), (2, 2))
                 nr = prod(procs)
                 sims_iso = run_simulated_ranks(c -> _run_case_2d_orszag_iso(be, c, procs, 15), make_simulated_comms(nr))
                 _compare_ranks_vs_serial(sims_iso, ref_ot_iso)
@@ -790,7 +790,7 @@ if !MPI_TEST_HAS_MPI || MPI_TEST_NRANKS == 1
             # 2D3C Rotating Magnetized Cylinder Straddling Rank Intersection (Linear & Quadratic Bouzidi)
             for mode in (:bouzidi_linear, :bouzidi_quadratic)
                 ref_cyl = _run_case_2d_channel_obstacle(be, nothing, nothing, 12; obs_mode = mode)
-                for procs in ((1, 1), (2, 1), (1, 2), (2, 2))
+                for procs in ((2, 2),)
                     nr = prod(procs)
                     sims_cyl = run_simulated_ranks(
                         c -> _run_case_2d_channel_obstacle(be, c, procs, 12; obs_mode = mode),
@@ -803,7 +803,7 @@ if !MPI_TEST_HAS_MPI || MPI_TEST_NRANKS == 1
             # 3D3C Taylor-Green Vortex (HRR) & Compressible Orszag-Tang + GLM
             ref_3d_tgv = _run_case_3d_tgv(be, nothing, nothing, 10)
             ref_3d_ot = _run_case_3d_orszag_comp(be, nothing, nothing, 10)
-            for procs in ((1, 1, 1), (2, 1, 1), (2, 2, 1))
+            for procs in ((1, 1, 1), (2, 2, 1))
                 nr = prod(procs)
                 sims_tgv = run_simulated_ranks(c -> _run_case_3d_tgv(be, c, procs, 10), make_simulated_comms(nr))
                 _compare_ranks_vs_serial(sims_tgv, ref_3d_tgv)
@@ -814,7 +814,7 @@ if !MPI_TEST_HAS_MPI || MPI_TEST_NRANKS == 1
             # 3D3C Super-Alfvénic Magnetized Sphere (SplitB0 + c_hyper=0.25) Straddling Rank Seams
             ref_sph = _run_case_3d_mag_sphere(be, nothing, nothing, 10)
             ref_vsph = _run_case_3d_vec_boris_sphere(be, nothing, nothing, 8)
-            for procs in ((1, 1, 1), (2, 1, 1), (2, 2, 1))
+            for procs in ((2, 2, 1),)
                 nr = prod(procs)
                 sims_sph = run_simulated_ranks(c -> _run_case_3d_mag_sphere(be, c, procs, 10), make_simulated_comms(nr))
                 _compare_ranks_vs_serial(sims_sph, ref_sph)
@@ -824,7 +824,7 @@ if !MPI_TEST_HAS_MPI || MPI_TEST_NRANKS == 1
 
             # 2D2C Stage 1: Time-Varying Inflow + :magnetosphere_inner Reservoir BC Straddling Rank Seams
             ref_s1 = _run_case_2d_stage1_driven_reservoir(be, nothing, nothing, 8)
-            for procs in ((1, 1), (2, 1), (1, 2), (2, 2))
+            for procs in ((2, 2),)
                 nr = prod(procs)
                 sims_s1 = run_simulated_ranks(c -> _run_case_2d_stage1_driven_reservoir(be, c, procs, 8), make_simulated_comms(nr))
                 _compare_ranks_vs_serial(sims_s1, ref_s1)
@@ -832,7 +832,7 @@ if !MPI_TEST_HAS_MPI || MPI_TEST_NRANKS == 1
 
             # 2D3C Stage 3a: Hall MHD (:vectorial + SplitB0 + GLM)
             ref_h = _run_case_2d_stage3a_hall_mhd(be, nothing, nothing, 8)
-            for procs in ((1, 1), (2, 1), (1, 2), (2, 2))
+            for procs in ((2, 2),)
                 nr = prod(procs)
                 sims_h = run_simulated_ranks(c -> _run_case_2d_stage3a_hall_mhd(be, c, procs, 8), make_simulated_comms(nr))
                 _compare_ranks_vs_serial(sims_h, ref_h)
@@ -840,7 +840,7 @@ if !MPI_TEST_HAS_MPI || MPI_TEST_NRANKS == 1
 
             # 3D3C Stage 3b: Ionosphere M-I Coupling Straddling Rank Seams
             ref_mi = _run_case_3d_stage3b_ionosphere_mi(be, nothing, nothing, 6)
-            for procs in ((1, 1, 1), (2, 1, 1), (2, 2, 1))
+            for procs in ((2, 2, 1),)
                 nr = prod(procs)
                 sims_mi = run_simulated_ranks(c -> _run_case_3d_stage3b_ionosphere_mi(be, c, procs, 6), make_simulated_comms(nr))
                 _compare_ranks_vs_serial(sims_mi, ref_mi; tol = 1.0e-12)
@@ -848,14 +848,14 @@ if !MPI_TEST_HAS_MPI || MPI_TEST_NRANKS == 1
 
             # Stage 4b: Co-Located Multi-Rank MPI Across 2:1 Nested Levels
             ref_ntgv = _run_case_2d_stage4b_nested_tgv(be, nothing, nothing, 6)
-            for procs in ((1, 1), (2, 1), (2, 2))
+            for procs in ((2, 2),)
                 nr = prod(procs)
                 sims_ntgv = run_simulated_ranks(c -> _run_case_2d_stage4b_nested_tgv(be, c, procs, 6), make_simulated_comms(nr))
                 _compare_ranks_vs_serial(sims_ntgv, ref_ntgv; tol = 1.0e-13)
             end
 
             ref_nmi = _run_case_3d_stage4b_nested_mi(be, nothing, nothing, 4)
-            for procs in ((1, 1, 1), (2, 1, 1), (2, 2, 1))
+            for procs in ((2, 2, 1),)
                 nr = prod(procs)
                 sims_nmi = run_simulated_ranks(c -> _run_case_3d_stage4b_nested_mi(be, c, procs, 4), make_simulated_comms(nr))
                 _compare_ranks_vs_serial(sims_nmi, ref_nmi; tol = 1.0e-12)

@@ -158,13 +158,13 @@ function _apply_face_vec_bc!(
     k0 = side == 1 ? 0 : (h + N_ax)
     dv = bc.profile.dev_view
     if !use_ka && backend isa CPU && f_src isa Array
-        args = (f_src, B0_arr, dv, lat, cparams, h, k0, axis)
+        args = (f_src, B0_arr, dv.rho, dv.u, dv.p, dv.B, dv.psi, lat, cparams, h, k0, axis, vc, Val(HasMHD && SplitB0), zero(SVector{C, FT}))
         @_cpu_batch for kt in 1:Nt_tot
-            rho_in, u_in, p_in, B_in, _ = _inflow_at(args[3], kt, 1, vc)
-            for g in 1:args[6]
-                Ig = _make_ci_2d(args[8], args[7] + g, kt)
-                B0_vec = (HasMHD && SplitB0) ? _read_u_vec(args[2], Ig, vc) : zero(SVector{C, FT})
-                _write_mag_eq_cell!(args[1], Ig, _vec_eq_cell(args[4], rho_in, u_in, p_in, B_in, B0_vec, args[5]))
+            rho_in, u_in, p_in, B_in, _ = _inflow_at(args[3], args[4], args[5], args[6], args[7], kt, 1, args[13])
+            for g in 1:args[10]
+                Ig = _make_ci_2d(args[12], args[11] + g, kt)
+                B0_vec = args[14] isa Val{true} ? _read_u_vec(args[2], Ig, args[13]) : args[15]
+                _write_mag_eq_cell!(args[1], Ig, _vec_eq_cell(args[8], rho_in, u_in, p_in, B_in, B0_vec, args[9]))
             end
         end
     else
@@ -188,15 +188,15 @@ function _apply_face_vec_bc!(
     k0 = side == 1 ? 0 : (h + N_ax)
     dv = bc.profile.dev_view
     if !use_ka && backend isa CPU && f_src isa Array
-        args = (f_src, B0_arr, dv, lat, cparams, h, k0, axis, N1_tot)
+        args = (f_src, B0_arr, dv.rho, dv.u, dv.p, dv.B, dv.psi, lat, cparams, h, k0, axis, N1_tot, vc, Val(HasMHD && SplitB0), zero(SVector{C, FT}))
         @_cpu_batch for lin in 1:(N1_tot * N2_tot)
-            k1 = mod1(lin, args[9])
-            k2 = fld1(lin, args[9])
-            rho_in, u_in, p_in, B_in, _ = _inflow_at(args[3], k1, k2, vc)
-            for g in 1:args[6]
-                Ig = _make_ci_3d(args[8], args[7] + g, k1, k2)
-                B0_vec = (HasMHD && SplitB0) ? _read_u_vec(args[2], Ig, vc) : zero(SVector{C, FT})
-                _write_mag_eq_cell!(args[1], Ig, _vec_eq_cell(args[4], rho_in, u_in, p_in, B_in, B0_vec, args[5]))
+            k1 = mod1(lin, args[13])
+            k2 = fld1(lin, args[13])
+            rho_in, u_in, p_in, B_in, _ = _inflow_at(args[3], args[4], args[5], args[6], args[7], k1, k2, args[14])
+            for g in 1:args[10]
+                Ig = _make_ci_3d(args[12], args[11] + g, k1, k2)
+                B0_vec = args[15] isa Val{true} ? _read_u_vec(args[2], Ig, args[14]) : args[16]
+                _write_mag_eq_cell!(args[1], Ig, _vec_eq_cell(args[8], rho_in, u_in, p_in, B_in, B0_vec, args[9]))
             end
         end
     else
@@ -210,6 +210,11 @@ end
 @inline _tv_read_b0(::Nothing, ::CartesianIndex, ::Val{C}, ::Type{FT}) where {C, FT} = zero(SVector{C, FT})
 @inline _tv_read_b0(B0_arr, Ig::CartesianIndex, vc::Val{C}, ::Type{FT}) where {C, FT} =
     isempty(B0_arr) ? zero(SVector{C, FT}) : _read_u_vec(B0_arr, Ig, vc)
+@inline _tv_read_b0(::Nothing, ::CartesianIndex, ::Val{C}, z_vec::SVector{C, FT}) where {C, FT} = z_vec
+@inline _tv_read_b0(B0_arr, Ig::CartesianIndex, vc::Val{C}, z_vec::SVector{C, FT}) where {C, FT} =
+    isempty(B0_arr) ? z_vec : _read_u_vec(B0_arr, Ig, vc)
+@inline _tv_phi_eq_vec(lat_t::VelocitySet{D, Qt, FT}, rho_ua, flux_a) where {D, Qt, FT} =
+    SVector{Qt, FT}(ntuple(k -> equilibrium_transverse(lat_t, k, rho_ua, flux_a), Val(Qt)))
 
 @kernel function _tv_mag_1d_kernel!(
         g_src, @Const(B0_arr), dv::InflowDevView{1, C, FT}, lat_m::VelocitySet{1, Qm, FT},
@@ -284,13 +289,13 @@ function _apply_tv_mag_face!(
     Nt_tot = grid.N_tot[t_ax]
     k0 = side == 1 ? 0 : (h + N_ax)
     if !use_ka && backend isa CPU && g_src isa Array
-        args = (g_src, B0_arr, dv, lat_m, h, k0, axis, ch2, u_shift)
+        args = (g_src, B0_arr, dv.u, dv.B, dv.psi, lat_m, h, k0, axis, ch2, u_shift, vc, vc_mag, zero(SVector{C, FT}))
         @_cpu_batch for kt in 1:Nt_tot
-            _, u_in, _, B_in, psi_in = _inflow_at(args[3], kt, 1, vc)
-            for g in 1:args[5]
-                Ig = _make_ci_2d(args[7], args[6] + g, kt)
-                B0_vec = _tv_read_b0(args[2], Ig, vc, FT)
-                _write_mag_eq_cell!(args[1], Ig, _tv_mag_cell(args[4], u_in, B_in, psi_in, B0_vec, vc_mag, args[8], args[9]))
+            u_in, B_in, psi_in = _inflow_mag_at(args[3], args[4], args[5], kt, 1, args[12])
+            for g in 1:args[7]
+                Ig = _make_ci_2d(args[9], args[8] + g, kt)
+                B0_vec = _tv_read_b0(args[2], Ig, args[12], args[14])
+                _write_mag_eq_cell!(args[1], Ig, _tv_mag_cell(args[6], u_in, B_in, psi_in, B0_vec, args[13], args[10], args[11]))
             end
         end
     else
@@ -311,15 +316,15 @@ function _apply_tv_mag_face!(
     N1_tot, N2_tot = grid.N_tot[t1], grid.N_tot[t2]
     k0 = side == 1 ? 0 : (h + N_ax)
     if !use_ka && backend isa CPU && g_src isa Array
-        args = (g_src, B0_arr, dv, lat_m, h, k0, axis, N1_tot, ch2, u_shift)
+        args = (g_src, B0_arr, dv.u, dv.B, dv.psi, lat_m, h, k0, axis, N1_tot, ch2, u_shift, vc, vc_mag, zero(SVector{C, FT}))
         @_cpu_batch for lin in 1:(N1_tot * N2_tot)
-            k1 = mod1(lin, args[8])
-            k2 = fld1(lin, args[8])
-            _, u_in, _, B_in, psi_in = _inflow_at(args[3], k1, k2, vc)
-            for g in 1:args[5]
-                Ig = _make_ci_3d(args[7], args[6] + g, k1, k2)
-                B0_vec = _tv_read_b0(args[2], Ig, vc, FT)
-                _write_mag_eq_cell!(args[1], Ig, _tv_mag_cell(args[4], u_in, B_in, psi_in, B0_vec, vc_mag, args[9], args[10]))
+            k1 = mod1(lin, args[10])
+            k2 = fld1(lin, args[10])
+            u_in, B_in, psi_in = _inflow_mag_at(args[3], args[4], args[5], k1, k2, args[13])
+            for g in 1:args[7]
+                Ig = _make_ci_3d(args[9], args[8] + g, k1, k2)
+                B0_vec = _tv_read_b0(args[2], Ig, args[13], args[15])
+                _write_mag_eq_cell!(args[1], Ig, _tv_mag_cell(args[6], u_in, B_in, psi_in, B0_vec, args[14], args[11], args[12]))
             end
         end
     else
@@ -465,17 +470,17 @@ function _apply_face_comp_macro_bc!(
     k0 = side == 1 ? 0 : (h + N_ax)
     dv = bc.profile.dev_view
     if !use_ka && backend isa CPU && rho_arr isa Array
-        args = (rho_arr, u_arr, p_arr, T_arr, B_arr, dv, cparams, h, k0, axis)
+        args = (rho_arr, u_arr, p_arr, T_arr, B_arr, dv.rho, dv.u, dv.p, dv.B, dv.psi, cparams, h, k0, axis, vc, Val(HasMHD))
         @_cpu_batch for kt in 1:Nt_tot
-            rho_in, u_in, p_in, B_in, _ = _inflow_at(args[6], kt, 1, vc)
-            T_in = p_in / (rho_in * args[7].R_gas)
-            for g in 1:args[8]
-                Ig = _make_ci_2d(args[10], args[9] + g, kt)
+            rho_in, u_in, p_in, B_in, _ = _inflow_at(args[6], args[7], args[8], args[9], args[10], kt, 1, args[15])
+            T_in = p_in / (rho_in * args[11].R_gas)
+            for g in 1:args[12]
+                Ig = _make_ci_2d(args[14], args[13] + g, kt)
                 _set_scalar!(args[1], Ig, rho_in)
                 _set_scalar!(args[3], Ig, p_in)
                 _set_scalar!(args[4], Ig, T_in)
                 _write_vec_cell!(args[2], Ig, u_in)
-                HasMHD && _write_vec_cell!(args[5], Ig, B_in)
+                args[16] isa Val{true} && _write_vec_cell!(args[5], Ig, B_in)
             end
         end
     else
@@ -498,19 +503,19 @@ function _apply_face_comp_macro_bc!(
     k0 = side == 1 ? 0 : (h + N_ax)
     dv = bc.profile.dev_view
     if !use_ka && backend isa CPU && rho_arr isa Array
-        args = (rho_arr, u_arr, p_arr, T_arr, B_arr, dv, cparams, h, k0, axis, N1_tot)
+        args = (rho_arr, u_arr, p_arr, T_arr, B_arr, dv.rho, dv.u, dv.p, dv.B, dv.psi, cparams, h, k0, axis, N1_tot, vc, Val(HasMHD))
         @_cpu_batch for lin in 1:(N1_tot * N2_tot)
-            k1 = mod1(lin, args[11])
-            k2 = fld1(lin, args[11])
-            rho_in, u_in, p_in, B_in, _ = _inflow_at(args[6], k1, k2, vc)
-            T_in = p_in / (rho_in * args[7].R_gas)
-            for g in 1:args[8]
-                Ig = _make_ci_3d(args[10], args[9] + g, k1, k2)
+            k1 = mod1(lin, args[15])
+            k2 = fld1(lin, args[15])
+            rho_in, u_in, p_in, B_in, _ = _inflow_at(args[6], args[7], args[8], args[9], args[10], k1, k2, args[16])
+            T_in = p_in / (rho_in * args[11].R_gas)
+            for g in 1:args[12]
+                Ig = _make_ci_3d(args[14], args[13] + g, k1, k2)
                 _set_scalar!(args[1], Ig, rho_in)
                 _set_scalar!(args[3], Ig, p_in)
                 _set_scalar!(args[4], Ig, T_in)
                 _write_vec_cell!(args[2], Ig, u_in)
-                HasMHD && _write_vec_cell!(args[5], Ig, B_in)
+                args[17] isa Val{true} && _write_vec_cell!(args[5], Ig, B_in)
             end
         end
     else
@@ -574,9 +579,9 @@ function _apply_face_psi_bc!(
     k0 = side == 1 ? 0 : (h + N_ax)
     dv = bc.profile.dev_view
     if !use_ka && backend isa CPU && psi_arr isa Array
-        args = (psi_arr, dv, h, k0, axis)
+        args = (psi_arr, dv.psi, h, k0, axis)
         @_cpu_batch for kt in 1:Nt_tot
-            pv = @inbounds args[2].psi[kt]
+            pv = @inbounds args[2][kt]
             for g in 1:args[3]
                 _set_scalar!(args[1], _make_ci_2d(args[5], args[4] + g, kt), pv)
             end
@@ -599,11 +604,11 @@ function _apply_face_psi_bc!(
     k0 = side == 1 ? 0 : (h + N_ax)
     dv = bc.profile.dev_view
     if !use_ka && backend isa CPU && psi_arr isa Array
-        args = (psi_arr, dv, h, k0, axis, N1_tot)
+        args = (psi_arr, dv.psi, h, k0, axis, N1_tot)
         @_cpu_batch for lin in 1:(N1_tot * N2_tot)
             k1 = mod1(lin, args[6])
             k2 = fld1(lin, args[6])
-            pv = @inbounds args[2].psi[k1, k2]
+            pv = @inbounds args[2][k1, k2]
             for g in 1:args[3]
                 _set_scalar!(args[1], _make_ci_3d(args[5], args[4] + g, k1, k2), pv)
             end
@@ -670,9 +675,9 @@ function _apply_face_vel_bc!(
     k0 = side == 1 ? 0 : (h + N_ax)
     dv = bc.profile.dev_view
     if !use_ka && backend isa CPU && u isa Array
-        args = (u, dv, h, k0, axis)
+        args = (u, dv.u, h, k0, axis, vc)
         @_cpu_batch for kt in 1:Nt_tot
-            _, u_in, _, _, _ = _inflow_at(args[2], kt, 1, vc)
+            u_in = _inflow_u_at(args[2], kt, 1, args[6])
             for g in 1:args[3]
                 _write_vec_cell!(args[1], _make_ci_2d(args[5], args[4] + g, kt), u_in)
             end
@@ -695,11 +700,11 @@ function _apply_face_vel_bc!(
     k0 = side == 1 ? 0 : (h + N_ax)
     dv = bc.profile.dev_view
     if !use_ka && backend isa CPU && u isa Array
-        args = (u, dv, h, k0, axis, N1_tot)
+        args = (u, dv.u, h, k0, axis, N1_tot, vc)
         @_cpu_batch for lin in 1:(N1_tot * N2_tot)
             k1 = mod1(lin, args[6])
             k2 = fld1(lin, args[6])
-            _, u_in, _, _, _ = _inflow_at(args[2], k1, k2, vc)
+            u_in = _inflow_u_at(args[2], k1, k2, args[7])
             for g in 1:args[3]
                 _write_vec_cell!(args[1], _make_ci_3d(args[5], args[4] + g, k1, k2), u_in)
             end
@@ -785,12 +790,12 @@ function _apply_face_comp_pop_bc!(
     k0 = side == 1 ? 0 : (h + N_ax)
     dv = bc.profile.dev_view
     if !use_ka && backend isa CPU && pop_src isa Array
-        args = (pop_src, dv, lat, cparams, h, k0, axis)
+        args = (pop_src, dv.rho, dv.u, dv.p, dv.B, dv.psi, lat, cparams, h, k0, axis, vc, Val(HasMHD))
         @_cpu_batch for kt in 1:Nt_tot
-            rho_in, u_in, p_in, B_in, _ = _inflow_at(args[2], kt, 1, vc)
-            f_eq = _tv_hydro_eq_cell(args[3], rho_in, u_in - args[4].U0_ft, p_in, B_in, args[4].inv_mu0, Val(HasMHD), Val(true))
-            for g in 1:args[5]
-                _write_pop_vec_cell!(args[1], _make_ci_2d(args[7], args[6] + g, kt), f_eq)
+            rho_in, u_in, p_in, B_in, _ = _inflow_at(args[2], args[3], args[4], args[5], args[6], kt, 1, args[12])
+            f_eq = _tv_hydro_eq_cell(args[7], rho_in, u_in - args[8].U0_ft, p_in, B_in, args[8].inv_mu0, args[13], Val(true))
+            for g in 1:args[9]
+                _write_pop_vec_cell!(args[1], _make_ci_2d(args[11], args[10] + g, kt), f_eq)
             end
         end
     else
@@ -814,14 +819,14 @@ function _apply_face_comp_pop_bc!(
     k0 = side == 1 ? 0 : (h + N_ax)
     dv = bc.profile.dev_view
     if !use_ka && backend isa CPU && pop_src isa Array
-        args = (pop_src, dv, lat, cparams, h, k0, axis, N1_tot)
+        args = (pop_src, dv.rho, dv.u, dv.p, dv.B, dv.psi, lat, cparams, h, k0, axis, N1_tot, vc, Val(HasMHD))
         @_cpu_batch for lin in 1:(N1_tot * N2_tot)
-            k1 = mod1(lin, args[8])
-            k2 = fld1(lin, args[8])
-            rho_in, u_in, p_in, B_in, _ = _inflow_at(args[2], k1, k2, vc)
-            f_eq = _tv_hydro_eq_cell(args[3], rho_in, u_in - args[4].U0_ft, p_in, B_in, args[4].inv_mu0, Val(HasMHD), Val(true))
-            for g in 1:args[5]
-                _write_pop_vec_cell!(args[1], _make_ci_3d(args[7], args[6] + g, k1, k2), f_eq)
+            k1 = mod1(lin, args[12])
+            k2 = fld1(lin, args[12])
+            rho_in, u_in, p_in, B_in, _ = _inflow_at(args[2], args[3], args[4], args[5], args[6], k1, k2, args[13])
+            f_eq = _tv_hydro_eq_cell(args[7], rho_in, u_in - args[8].U0_ft, p_in, B_in, args[8].inv_mu0, args[14], Val(true))
+            for g in 1:args[9]
+                _write_pop_vec_cell!(args[1], _make_ci_3d(args[11], args[10] + g, k1, k2), f_eq)
             end
         end
     else
@@ -908,13 +913,13 @@ function _apply_face_energy_bc!(
     k0 = side == 1 ? 0 : (h + N_ax)
     dv = bc.profile.dev_view
     if !use_ka && backend isa CPU && h_src isa Array
-        args = (h_src, B0_arr, dv, lat, cparams, h, k0, axis)
+        args = (h_src, B0_arr, dv.rho, dv.u, dv.p, dv.B, dv.psi, lat, cparams, h, k0, axis, vc, Val(HasMHD && SplitB0), zero(SVector{C, FT}))
         @_cpu_batch for kt in 1:Nt_tot
-            rho_in, u_in, p_in, B_in, _ = _inflow_at(args[3], kt, 1, vc)
-            for g in 1:args[6]
-                Ig = _make_ci_2d(args[8], args[7] + g, kt)
-                B0_vec = (HasMHD && SplitB0) ? _read_u_vec(args[2], Ig, vc) : zero(SVector{C, FT})
-                _write_pop_vec_cell!(args[1], Ig, _tv_energy_cell(args[4], rho_in, u_in, p_in, B_in, B0_vec, args[5]))
+            rho_in, u_in, p_in, B_in, _ = _inflow_at(args[3], args[4], args[5], args[6], args[7], kt, 1, args[13])
+            for g in 1:args[10]
+                Ig = _make_ci_2d(args[12], args[11] + g, kt)
+                B0_vec = args[14] isa Val{true} ? _read_u_vec(args[2], Ig, args[13]) : args[15]
+                _write_pop_vec_cell!(args[1], Ig, _tv_energy_cell(args[8], rho_in, u_in, p_in, B_in, B0_vec, args[9]))
             end
         end
     else
@@ -938,15 +943,15 @@ function _apply_face_energy_bc!(
     k0 = side == 1 ? 0 : (h + N_ax)
     dv = bc.profile.dev_view
     if !use_ka && backend isa CPU && h_src isa Array
-        args = (h_src, B0_arr, dv, lat, cparams, h, k0, axis, N1_tot)
+        args = (h_src, B0_arr, dv.rho, dv.u, dv.p, dv.B, dv.psi, lat, cparams, h, k0, axis, N1_tot, vc, Val(HasMHD && SplitB0), zero(SVector{C, FT}))
         @_cpu_batch for lin in 1:(N1_tot * N2_tot)
-            k1 = mod1(lin, args[9])
-            k2 = fld1(lin, args[9])
-            rho_in, u_in, p_in, B_in, _ = _inflow_at(args[3], k1, k2, vc)
-            for g in 1:args[6]
-                Ig = _make_ci_3d(args[8], args[7] + g, k1, k2)
-                B0_vec = (HasMHD && SplitB0) ? _read_u_vec(args[2], Ig, vc) : zero(SVector{C, FT})
-                _write_pop_vec_cell!(args[1], Ig, _tv_energy_cell(args[4], rho_in, u_in, p_in, B_in, B0_vec, args[5]))
+            k1 = mod1(lin, args[13])
+            k2 = fld1(lin, args[13])
+            rho_in, u_in, p_in, B_in, _ = _inflow_at(args[3], args[4], args[5], args[6], args[7], k1, k2, args[14])
+            for g in 1:args[10]
+                Ig = _make_ci_3d(args[12], args[11] + g, k1, k2)
+                B0_vec = args[15] isa Val{true} ? _read_u_vec(args[2], Ig, args[14]) : args[16]
+                _write_pop_vec_cell!(args[1], Ig, _tv_energy_cell(args[8], rho_in, u_in, p_in, B_in, B0_vec, args[9]))
             end
         end
     else
@@ -1042,19 +1047,19 @@ function _apply_face_phi_bc!(
     k0 = side == 1 ? 0 : (h + N_ax)
     dv = bc.profile.dev_view
     if !use_ka && backend isa CPU && phi_src isa Array
-        args = (phi_src, B0_arr, dv, lat_t, inv_mu0, u_shift, h, k0, axis, a_comp)
+        args = (phi_src, B0_arr, dv.rho, dv.u, dv.p, dv.B, dv.psi, lat_t, inv_mu0, u_shift, h, k0, axis, a_comp, vc, vmhd, vsplit, Val(HasMHD && SplitB0), zero(SVector{C, FT}))
         @_cpu_batch for kt in 1:Nt_tot
-            rho_in, u_in, _, B_in, _ = _inflow_at(args[3], kt, 1, vc)
-            u_tilde = u_in - args[6]
-            rho_ua = rho_in * @inbounds(u_tilde[args[10]])
-            for g in 1:args[7]
-                Ig = _make_ci_2d(args[9], args[8] + g, kt)
-                B0_vec = (HasMHD && SplitB0) ? _tv_read_b0(args[2], Ig, vc, FT) : zero(SVector{C, FT})
+            rho_in, u_in, _, B_in, _ = _inflow_at(args[3], args[4], args[5], args[6], args[7], kt, 1, args[15])
+            u_tilde = u_in - args[10]
+            rho_ua = rho_in * @inbounds(u_tilde[args[14]])
+            for g in 1:args[11]
+                Ig = _make_ci_2d(args[13], args[12] + g, kt)
+                B0_vec = args[18] isa Val{true} ? _tv_read_b0(args[2], Ig, args[15], args[19]) : args[19]
                 flux_a = compute_transverse_flux(
-                    rho_in, @inbounds(u_tilde[args[10]]), u_tilde, @inbounds(B_in[args[10]]), B_in,
-                    @inbounds(B0_vec[args[10]]), B0_vec, args[5], Val(2), vmhd, vsplit,
+                    rho_in, @inbounds(u_tilde[args[14]]), u_tilde, @inbounds(B_in[args[14]]), B_in,
+                    @inbounds(B0_vec[args[14]]), B0_vec, args[9], Val(2), args[16], args[17],
                 )
-                phi_eq = SVector{Qt, FT}(ntuple(k -> equilibrium_transverse(args[4], k, rho_ua, flux_a), Val(Qt)))
+                phi_eq = _tv_phi_eq_vec(args[8], rho_ua, flux_a)
                 _write_pop_vec_cell!(args[1], Ig, phi_eq)
             end
         end

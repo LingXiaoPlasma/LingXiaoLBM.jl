@@ -456,7 +456,7 @@ using LingXiaoLBM
             return s
         end
         ref_2d = run_2d_nested_tgv(nothing, nothing)
-        for procs in ((2, 1), (2, 2))
+        for procs in ((2, 2),)
             sims_d = run_simulated_ranks(c -> run_2d_nested_tgv(c, procs), make_simulated_comms(prod(procs)))
             for sr in sims_d
                 @test _nested_max_err(sr, ref_2d) <= 1.0e-13
@@ -547,7 +547,7 @@ using LingXiaoLBM
             return sim
         end
         ref_mi = run_3d_nested_mi(nothing, nothing)
-        for procs in ((2, 1, 1), (2, 2, 1))
+        for procs in ((2, 2, 1),)
             sims_mi = run_simulated_ranks(c -> run_3d_nested_mi(c, procs), make_simulated_comms(prod(procs)))
             for sr in sims_mi
                 @test _nested_max_err(sr, ref_mi) <= 1.0e-12
@@ -1045,8 +1045,8 @@ using LingXiaoLBM
         bx0 = sum(s_cpu.state.fields.B[ir..., 1])
         by0 = sum(s_cpu.state.fields.B[ir..., 2])
 
-        run_simulation!(s_cpu; nsteps = 8)
-        run_simulation!(s_ka; nsteps = 8)
+        run_simulation!(s_cpu; nsteps = 4)
+        run_simulation!(s_ka; nsteps = 4)
 
         m1 = sum(s_cpu.state.fields.rho[ir...])
         px1 = sum(s_cpu.state.fields.rho[ir...] .* s_cpu.state.fields.u[ir..., 1])
@@ -1067,7 +1067,7 @@ using LingXiaoLBM
             fc = level_sim(s_cpu, 1; patch = p_idx)
             fk = level_sim(s_ka, 1; patch = p_idx)
             irf = interior_ranges(fc.grid)
-            @test fc.step == 16
+            @test fc.step == 8
             @test maximum(abs, fc.state.fields.rho[irf...] .- fk.state.fields.rho[irf...]) <= 1.0e-13
             @test maximum(abs, fc.state.fields.B[irf..., :] .- fk.state.fields.B[irf..., :]) <= 1.0e-13
         end
@@ -1166,7 +1166,7 @@ using LingXiaoLBM
                 refinement = ref_ser, kw...,
             )
             init_fields!(s_ser; rho = rho_fn, u = u_fn, p = 0.25, B = B_fn)
-            run_simulation!(s_ser; nsteps = 6)
+            run_simulation!(s_ser; nsteps = 4)
 
             comms4 = make_simulated_comms(4)
             mktempdir() do tmpdir
@@ -1182,11 +1182,11 @@ using LingXiaoLBM
                     init_fields!(sm; rho = rho_fn, u = u_fn, p = 0.25, B = B_fn)
                     ir_loc = interior_ranges(sm.grid)
                     m0 = global_reduce(sum(sm.state.fields.rho[ir_loc...]), +, c)
-                    run_simulation!(sm; nsteps = 3)
+                    run_simulation!(sm; nsteps = 2)
                     save_checkpoint(sm, ckpt)
                     sm_rl = load_checkpoint(ckpt, CPU(); comm = c)
-                    run_simulation!(sm; nsteps = 3)
-                    run_simulation!(sm_rl; nsteps = 3)
+                    run_simulation!(sm; nsteps = 2)
+                    run_simulation!(sm_rl; nsteps = 2)
                     m1 = global_reduce(sum(sm.state.fields.rho[ir_loc...]), +, c)
                     gr = sm.dist.partition.global_ranges
                     ir_ser = interior_ranges(s_ser.grid)

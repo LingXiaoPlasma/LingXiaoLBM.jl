@@ -2,11 +2,11 @@ using Test
 using LinearAlgebra
 using LingXiaoLBM
 
-function _check_isotropy_order4(lat::VelocitySet{D, Q, FT}) where {D, Q, FT}
+function _check_isotropy_order4(
+        D::Int, Q::Int, c::Matrix{Int}, w::Vector{FT}, opp::Vector{Int}, cs2::FT,
+        M::Matrix{FT}, M_inv::Matrix{FT}
+    ) where {FT}
     tol = 10 * eps(FT)
-    w = lat.w
-    c = lat.c
-    cs2 = lat.cs2
 
     # 0th order
     @test abs(sum(w) - one(FT)) <= tol
@@ -38,16 +38,16 @@ function _check_isotropy_order4(lat::VelocitySet{D, Q, FT}) where {D, Q, FT}
 
     # Opposite map & MRT invertibility
     for i in 1:Q
-        @test c[:, lat.opp[i]] == -c[:, i]
+        @test c[:, opp[i]] == -c[:, i]
     end
-    return @test maximum(abs, Matrix(lat.M) * Matrix(lat.M_inv) - I) <= 10 * eps(FT)
+    return @test maximum(abs, M * M_inv - I) <= 10 * eps(FT)
 end
 
-function _check_isotropy_order2(lat::VelocitySet{D, Q, FT}) where {D, Q, FT}
+function _check_isotropy_order2(
+        D::Int, Q::Int, c::Matrix{Int}, w::Vector{FT}, opp::Vector{Int}, cs2::FT,
+        M::Matrix{FT}, M_inv::Matrix{FT}
+    ) where {FT}
     tol = 10 * eps(FT)
-    w = lat.w
-    c = lat.c
-    cs2 = lat.cs2
     @test abs(sum(w) - one(FT)) <= tol
     for α in 1:D
         @test abs(sum(i -> w[i] * FT(c[α, i]), 1:Q)) <= tol
@@ -57,21 +57,29 @@ function _check_isotropy_order2(lat::VelocitySet{D, Q, FT}) where {D, Q, FT}
         end
     end
     for i in 1:Q
-        @test c[:, lat.opp[i]] == -c[:, i]
+        @test c[:, opp[i]] == -c[:, i]
     end
-    return @test maximum(abs, Matrix(lat.M) * Matrix(lat.M_inv) - I) <= 10 * eps(FT)
+    return @test maximum(abs, M * M_inv - I) <= 10 * eps(FT)
 end
 
 @testset "Hydro & Magnetic Lattices" begin
     for FT in (Float64, Float32)
         for ctor in (D1Q3, D1Q5, D2Q9, D3Q19, D3Q27, D3Q15)
             lat = ctor(FT)
-            _check_isotropy_order4(lat)
+            _check_isotropy_order4(
+                spatial_dim(lat), n_velocities(lat),
+                Matrix{Int}(lat.c), Vector{FT}(lat.w), Vector{Int}(lat.opp),
+                lat.cs2, Matrix{FT}(lat.M), Matrix{FT}(lat.M_inv)
+            )
         end
 
         for ctor in (D1Q3_mag, D2Q5, D2Q9_mag, D3Q7)
             lat = ctor(FT)
-            _check_isotropy_order2(lat)
+            _check_isotropy_order2(
+                spatial_dim(lat), n_velocities(lat),
+                Matrix{Int}(lat.c), Vector{FT}(lat.w), Vector{Int}(lat.opp),
+                lat.cs2, Matrix{FT}(lat.M), Matrix{FT}(lat.M_inv)
+            )
         end
 
         lat27 = D3Q27(FT)

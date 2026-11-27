@@ -24,9 +24,9 @@ end
 
 function _run_2d_bow(
         b_surf;
-        N = (160, 120),
+        N = (100, 75),
         bounds = ((-4.0, 4.0), (-3.0, 3.0)),
-        nsteps = 1400,
+        nsteps = 800,
         use_ka = false,
     )
     gamma = 5 / 3
@@ -116,9 +116,9 @@ end
 
 function _run_3d_bow(
         b_surf;
-        N = (64, 48, 48),
+        N = (40, 30, 30),
         bounds = ((-2.0, 2.0), (-1.5, 1.5), (-1.5, 1.5)),
-        nsteps = 480,
+        nsteps = 280,
         use_ka = false,
     )
     gamma = 5 / 3

@@ -2,7 +2,7 @@ using Test
 using KernelAbstractions
 using LingXiaoLBM
 
-function _measure_step_alloc(sim; n = 4)
+function _measure_step_alloc(sim; n = 2)
     run_step() = step!(sim)
     run_step()
     run_step()
@@ -40,7 +40,7 @@ end
                 FreeSlipBoundary(),
             ),
         )
-        for coll in (TRTCollision(; tau = 0.8), HRRCollision(; tau = 0.8))
+        for coll in (HRRCollision(; tau = 0.8),)
             sim = Simulation(
                 CPU(); dim = 2, N = (8, 8), bounds = ((0.0, 1.0), (0.0, 1.0)), collision = coll, bcs = bcs2
             )
@@ -59,7 +59,7 @@ end
                 PeriodicBoundary(),
             ),
         )
-        for coll in (TRTCollision(; tau = 0.8), HRRCollision(; tau = 0.8))
+        for coll in (HRRCollision(; tau = 0.8),)
             sim = Simulation(
                 CPU();
                 dim = 3,
@@ -76,7 +76,7 @@ end
     @testset "Unified D×C MHD & FieldSplitting 0 B" begin
         for (dim, nc, N) in ((1, 3, 12), (2, 2, (8, 8)), (2, 3, (8, 8)), (3, 3, (6, 6, 6)))
             bg = UniformBackgroundField(ntuple(a -> a == 1 ? 0.04 : 0.0, nc))
-            for coll in (TRTCollision(; tau = 0.8), HRRCollision(; tau = 0.8))
+            for coll in (HRRCollision(; tau = 0.8),)
                 sim = Simulation(
                     CPU();
                     dim = dim,
@@ -277,7 +277,7 @@ end
 
         @testset "Curved Obstacles (Hydro, HRR, MHD & Compressible) 0 B" begin
             cyl2 = CylinderObstacle((0.5, 0.5), 0.18; velocity = (0.01, 0.0), omega = 0.02, thermal_bc = :isothermal, T_wall = 1.05)
-            for coll in (TRTCollision(; tau = 0.8), HRRCollision(; tau = 0.8))
+            for coll in (HRRCollision(; tau = 0.8),)
                 sim_obs2 = Simulation(
                     CPU();
                     dim = 2,

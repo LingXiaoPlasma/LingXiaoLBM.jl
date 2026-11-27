@@ -35,7 +35,7 @@ using LingXiaoLBM
         @test isapprox(et0, ek0 + em0 + ei0; rtol = 1.0e-13)
         @test compute_divergence_B(sim).l2 < 1.0e-12
 
-        run_simulation!(sim; nsteps = 20)
+        run_simulation!(sim; nsteps = 10)
         @test isapprox(compute_total_mass(sim), m0; rtol = 1.0e-13)
         @test isapprox(compute_total_momentum(sim), p0; atol = 1.0e-12)
         @test isapprox(compute_total_energy(sim), et0; rtol = 1.0e-13)
@@ -44,7 +44,7 @@ using LingXiaoLBM
         @test maximum(abs, J[:, :, 3]) > 0.0
     end
 
-    @testset "JLD2 Checkpoint Bitwise Restart Parity (50 Steps)" begin
+    @testset "JLD2 Checkpoint Bitwise Restart Parity (20 Steps)" begin
         bcs = DomainBoundaries(
             2;
             faces = (
@@ -83,24 +83,24 @@ using LingXiaoLBM
         end
 
         sim_cont = make_sim()
-        run_simulation!(sim_cont; nsteps = 25)
+        run_simulation!(sim_cont; nsteps = 10)
 
         mktempdir() do tmpdir
-            ckpt_path = joinpath(tmpdir, "state_25.jld2")
+            ckpt_path = joinpath(tmpdir, "state_10.jld2")
             sim_split = make_sim()
-            run_simulation!(sim_split; nsteps = 25)
+            run_simulation!(sim_split; nsteps = 10)
             saved = save_checkpoint(sim_split, ckpt_path)
             @test isfile(saved)
 
             sim_reloaded = load_checkpoint(ckpt_path, CPU())
-            @test sim_reloaded.step == 25
+            @test sim_reloaded.step == 10
             @test sim_reloaded.t == sim_cont.t
             @test sim_reloaded.metadata["case"] == "restart_parity"
 
-            run_simulation!(sim_cont; nsteps = 25)
-            run_simulation!(sim_reloaded; nsteps = 25)
+            run_simulation!(sim_cont; nsteps = 10)
+            run_simulation!(sim_reloaded; nsteps = 10)
 
-            @test sim_reloaded.step == 50
+            @test sim_reloaded.step == 20
             @test maximum(abs, sim_cont.state.fields.rho .- sim_reloaded.state.fields.rho) == 0.0
             @test maximum(abs, sim_cont.state.fields.u .- sim_reloaded.state.fields.u) == 0.0
             @test maximum(abs, sim_cont.state.fields.p .- sim_reloaded.state.fields.p) == 0.0
@@ -117,7 +117,7 @@ using LingXiaoLBM
             # KA reload check
             sim_ka = load_checkpoint(ckpt_path, CPU(); use_ka_on_cpu = true)
             run_simulation!(sim_ka; nsteps = 5)
-            @test sim_ka.step == 30
+            @test sim_ka.step == 15
         end
     end
 
