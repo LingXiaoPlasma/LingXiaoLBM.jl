@@ -1,5 +1,8 @@
 module Obstacles
 
+using LingXiaoBase: LingXiaoBase, BoxShape, CylinderShape, EllipsoidShape, SphereShape,
+    surface_normal
+import LingXiaoBase: signed_distance
 using StaticArrays: SVector
 
 export AbstractObstacle,
@@ -26,7 +29,7 @@ Abstract supertype for immersed solid geometries in `D` dimensions (`CylinderObs
 `SphereObstacle`, `BoxObstacle`, `EllipsoidObstacle`, `MaskObstacle`,
 `CustomSDFObstacle`, `UnionObstacle`).
 """
-abstract type AbstractObstacle{D, FT <: AbstractFloat} end
+abstract type AbstractObstacle{D, FT <: AbstractFloat} <: LingXiaoBase.AbstractObstacle end
 
 @inline function _obs_to_svec3(::Nothing, ::Type{FT}) where {FT <: AbstractFloat}
     return zero(SVector{3, FT})
@@ -192,10 +195,8 @@ Setting `hydro_bc=:magnetosphere_inner` (alias `:reservoir`) enforces an absorbi
 equilibrium reservoir `(rho_wall, u_wall, p_wall)` instead of solid bounce-back.
 """
 struct CylinderObstacle{D, FT <: AbstractFloat, VT, BT} <: AbstractObstacle{D, FT}
-    center::SVector{D, FT}
-    radius::FT
+    shape::CylinderShape{FT}
     axis::Int
-    height::FT
     velocity::VT
     omega::FT
     hydro_bc::Symbol
@@ -207,6 +208,23 @@ struct CylinderObstacle{D, FT <: AbstractFloat, VT, BT} <: AbstractObstacle{D, F
     B_wall::BT
     invert::Bool
 end
+
+@inline function Base.getproperty(obs::CylinderObstacle{D, FT}, s::Symbol) where {D, FT}
+    if s === :center
+        c = getfield(obs, :shape).center
+        return D == 2 ? SVector{2, FT}(c[1], c[2]) : c
+    elseif s === :radius
+        return getfield(obs, :shape).radius
+    elseif s === :height
+        return FT(2) * getfield(obs, :shape).half_height
+    end
+    return getfield(obs, s)
+end
+
+Base.propertynames(::CylinderObstacle) = (
+    :center, :radius, :axis, :height, :shape, :velocity, :omega, :hydro_bc,
+    :rho_wall, :p_wall, :thermal_bc, :T_wall, :magnetic_bc, :B_wall, :invert,
+)
 
 function CylinderObstacle(
         center::Union{Tuple{Vararg{Real}}, AbstractVector{<:Real}},
@@ -242,12 +260,15 @@ function CylinderObstacle(
     else
         throw(ArgumentError("axis must be :x, :y, or :z, got $axis"))
     end
+    ax_sym = ax_int == 1 ? :x : (ax_int == 2 ? :y : :z)
     vel_p = _coerce_obs_prop(velocity, FT)
     b_p = _coerce_obs_prop(B_wall, FT)
-    c_vec = SVector{D_int, FT}(ntuple(d -> FT(center[d]), D_int))
+    c3 = SVector{3, FT}(ntuple(d -> d <= D_int ? FT(center[d]) : zero(FT), Val(3)))
+    half_h = D_int == 2 ? FT(Inf) : FT(0.5) * FT(height)
+    shape = CylinderShape(c3, FT(radius), half_h; axis = ax_sym)
     p_val = p_wall === nothing ? zero(FT) : FT(p_wall)
     return CylinderObstacle{D_int, FT, typeof(vel_p), typeof(b_p)}(
-        c_vec, FT(radius), ax_int, FT(height), vel_p, FT(omega),
+        shape, ax_int, vel_p, FT(omega),
         hbc, FT(rho_wall), p_val,
         thermal_bc, FT(T_wall), magnetic_bc, b_p, invert,
     )
@@ -263,67 +284,24 @@ end
     return ax == 1 ? (2, 3) : (ax == 2 ? (3, 1) : (1, 2))
 end
 
-@inline function signed_distance(obs::CylinderObstacle{2, FT}, x::SVector{2, FT}) where {FT}
-    dx = x[1] - obs.center[1]
-    dy = x[2] - obs.center[2]
-    d = hypot(dx, dy) - obs.radius
+@inline function LingXiaoBase.signed_distance(obs::CylinderObstacle{2, FT}, x::SVector{2, FT}) where {FT}
+    d = signed_distance(getfield(obs, :shape), x[1], x[2], zero(FT))
     return obs.invert ? -d : d
 end
 
-@inline function signed_distance(obs::CylinderObstacle{3, FT}, x::SVector{3, FT}) where {FT}
-    d1, d2 = _cyl_radial_axes(obs.axis)
-    @inbounds begin
-        r1 = x[d1] - obs.center[d1]
-        r2 = x[d2] - obs.center[d2]
-        dr = hypot(r1, r2) - obs.radius
-        d = if isinf(obs.height)
-            dr
-        else
-            da = abs(x[obs.axis] - obs.center[obs.axis]) - FT(0.5) * obs.height
-            hypot(max(dr, zero(FT)), max(da, zero(FT))) + min(max(dr, da), zero(FT))
-        end
-    end
+@inline function LingXiaoBase.signed_distance(obs::CylinderObstacle{3, FT}, x::SVector{3, FT}) where {FT}
+    d = signed_distance(getfield(obs, :shape), x[1], x[2], x[3])
     return obs.invert ? -d : d
 end
 
 @inline function obstacle_normal(obs::CylinderObstacle{2, FT}, x::SVector{2, FT}) where {FT}
-    dx = x[1] - obs.center[1]
-    dy = x[2] - obs.center[2]
-    r = hypot(dx, dy)
-    n = r > zero(FT) ? SVector{2, FT}(dx / r, dy / r) : SVector{2, FT}(one(FT), zero(FT))
+    n3 = surface_normal(getfield(obs, :shape), x[1], x[2], zero(FT))
+    n = SVector{2, FT}(n3[1], n3[2])
     return obs.invert ? -n : n
 end
 
 @inline function obstacle_normal(obs::CylinderObstacle{3, FT}, x::SVector{3, FT}) where {FT}
-    ax = obs.axis
-    d1, d2 = _cyl_radial_axes(ax)
-    @inbounds begin
-        r1 = x[d1] - obs.center[d1]
-        r2 = x[d2] - obs.center[d2]
-        r = hypot(r1, r2)
-        n1 = r > zero(FT) ? (r1 / r) : one(FT)
-        n2 = r > zero(FT) ? (r2 / r) : zero(FT)
-        ra = x[ax] - obs.center[ax]
-        dr = r - obs.radius
-        sa = ra >= zero(FT) ? one(FT) : -one(FT)
-        n = if isinf(obs.height)
-            SVector{3, FT}(ntuple(d -> d == d1 ? n1 : (d == d2 ? n2 : zero(FT)), Val(3)))
-        else
-            da = abs(ra) - FT(0.5) * obs.height
-            if dr > zero(FT) && da > zero(FT)
-                len = hypot(dr, da)
-                c_rad = dr / len
-                c_ax = (da / len) * sa
-                SVector{3, FT}(
-                    ntuple(d -> d == d1 ? c_rad * n1 : (d == d2 ? c_rad * n2 : c_ax), Val(3)),
-                )
-            elseif da > dr
-                SVector{3, FT}(ntuple(d -> d == ax ? sa : zero(FT), Val(3)))
-            else
-                SVector{3, FT}(ntuple(d -> d == d1 ? n1 : (d == d2 ? n2 : zero(FT)), Val(3)))
-            end
-        end
-    end
+    n = surface_normal(getfield(obs, :shape), x[1], x[2], x[3])
     return obs.invert ? -n : n
 end
 
@@ -359,8 +337,7 @@ end
 and optional `:magnetosphere_inner` (alias `:reservoir`) absorbing inner-shell boundary mode.
 """
 struct SphereObstacle{FT <: AbstractFloat, VT, BT} <: AbstractObstacle{3, FT}
-    center::SVector{3, FT}
-    radius::FT
+    shape::SphereShape{FT}
     velocity::VT
     omega::SVector{3, FT}
     hydro_bc::Symbol
@@ -372,6 +349,17 @@ struct SphereObstacle{FT <: AbstractFloat, VT, BT} <: AbstractObstacle{3, FT}
     B_wall::BT
     invert::Bool
 end
+
+@inline function Base.getproperty(obs::SphereObstacle, s::Symbol)
+    s === :center && return getfield(obs, :shape).center
+    s === :radius && return getfield(obs, :shape).radius
+    return getfield(obs, s)
+end
+
+Base.propertynames(::SphereObstacle) = (
+    :center, :radius, :shape, :velocity, :omega, :hydro_bc,
+    :rho_wall, :p_wall, :thermal_bc, :T_wall, :magnetic_bc, :B_wall, :invert,
+)
 
 function SphereObstacle(
         center::Union{NTuple{3, Real}, SVector{3, <:Real}, AbstractVector{<:Real}},
@@ -403,9 +391,9 @@ function SphereObstacle(
     vel_p = _coerce_obs_prop(velocity, FT)
     b_p = _coerce_obs_prop(B_wall, FT)
     p_val = p_wall === nothing ? zero(FT) : FT(p_wall)
+    shape = SphereShape{FT}(SVector{3, FT}(FT(center[1]), FT(center[2]), FT(center[3])), FT(radius))
     return SphereObstacle{FT, typeof(vel_p), typeof(b_p)}(
-        SVector{3, FT}(FT(center[1]), FT(center[2]), FT(center[3])),
-        FT(radius),
+        shape,
         vel_p,
         omega_vec,
         hbc,
@@ -425,16 +413,13 @@ end
     return (obs.hydro_bc, obs.rho_wall, obs.p_wall)
 end
 
-@inline function signed_distance(obs::SphereObstacle{FT}, x::SVector{3, FT}) where {FT}
-    r = x - obs.center
-    d = sqrt(r[1] * r[1] + r[2] * r[2] + r[3] * r[3]) - obs.radius
+@inline function LingXiaoBase.signed_distance(obs::SphereObstacle{FT}, x::SVector{3, FT}) where {FT}
+    d = signed_distance(getfield(obs, :shape), x[1], x[2], x[3])
     return obs.invert ? -d : d
 end
 
 @inline function obstacle_normal(obs::SphereObstacle{FT}, x::SVector{3, FT}) where {FT}
-    r = x - obs.center
-    len = sqrt(r[1] * r[1] + r[2] * r[2] + r[3] * r[3])
-    n = len > zero(FT) ? (r / len) : SVector{3, FT}(one(FT), zero(FT), zero(FT))
+    n = surface_normal(getfield(obs, :shape), x[1], x[2], x[3])
     return obs.invert ? -n : n
 end
 
@@ -465,8 +450,7 @@ end
 Axis-aligned box obstacle in `D ∈ {1, 2, 3}` with exact Euclidean signed distance.
 """
 struct BoxObstacle{D, FT <: AbstractFloat, VT, BT} <: AbstractObstacle{D, FT}
-    center::SVector{D, FT}
-    half_widths::SVector{D, FT}
+    shape::BoxShape{FT}
     velocity::VT
     thermal_bc::Symbol
     T_wall::FT
@@ -474,6 +458,22 @@ struct BoxObstacle{D, FT <: AbstractFloat, VT, BT} <: AbstractObstacle{D, FT}
     B_wall::BT
     invert::Bool
 end
+
+@inline function Base.getproperty(obs::BoxObstacle{D, FT}, s::Symbol) where {D, FT}
+    if s === :center
+        c = getfield(obs, :shape).center
+        return SVector{D, FT}(ntuple(d -> c[d], Val(D)))
+    elseif s === :half_widths
+        h = getfield(obs, :shape).half_extents
+        return SVector{D, FT}(ntuple(d -> h[d], Val(D)))
+    end
+    return getfield(obs, s)
+end
+
+Base.propertynames(::BoxObstacle) = (
+    :center, :half_widths, :shape, :velocity, :thermal_bc, :T_wall,
+    :magnetic_bc, :B_wall, :invert,
+)
 
 function BoxObstacle(
         center::Union{Tuple{Vararg{Real}}, AbstractVector{<:Real}},
@@ -493,9 +493,11 @@ function BoxObstacle(
     all(>(0), half_widths) || throw(ArgumentError("half_widths must be strictly positive"))
     vel_p = _coerce_obs_prop(velocity, FT)
     b_p = _coerce_obs_prop(B_wall, FT)
+    c3 = SVector{3, FT}(ntuple(d -> d <= D_int ? FT(center[d]) : zero(FT), Val(3)))
+    h3 = SVector{3, FT}(ntuple(d -> d <= D_int ? FT(half_widths[d]) : one(FT), Val(3)))
+    shape = BoxShape{FT}(c3, h3)
     return BoxObstacle{D_int, FT, typeof(vel_p), typeof(b_p)}(
-        SVector{D_int, FT}(ntuple(d -> FT(center[d]), D_int)),
-        SVector{D_int, FT}(ntuple(d -> FT(half_widths[d]), D_int)),
+        shape,
         vel_p,
         thermal_bc,
         FT(T_wall),
@@ -505,51 +507,18 @@ function BoxObstacle(
     )
 end
 
-@inline function signed_distance(obs::BoxObstacle{D, FT}, x::SVector{D, FT}) where {D, FT}
-    q = SVector{D, FT}(ntuple(d -> @inbounds(abs(x[d] - obs.center[d]) - obs.half_widths[d]), Val(D)))
-    out_sq = zero(FT)
-    max_q = -FT(Inf)
-    @inbounds for d in 1:D
-        qd = q[d]
-        if qd > zero(FT)
-            out_sq += qd * qd
-        end
-        if qd > max_q
-            max_q = qd
-        end
-    end
-    d_raw = sqrt(out_sq) + min(max_q, zero(FT))
-    return obs.invert ? -d_raw : d_raw
+@inline function LingXiaoBase.signed_distance(obs::BoxObstacle{D, FT}, x::SVector{D, FT}) where {D, FT}
+    x2 = D >= 2 ? x[2] : zero(FT)
+    x3 = D >= 3 ? x[3] : zero(FT)
+    d = signed_distance(getfield(obs, :shape), x[1], x2, x3, D)
+    return obs.invert ? -d : d
 end
 
 @inline function obstacle_normal(obs::BoxObstacle{D, FT}, x::SVector{D, FT}) where {D, FT}
-    p = x - obs.center
-    q = SVector{D, FT}(ntuple(d -> @inbounds(abs(p[d]) - obs.half_widths[d]), Val(D)))
-    out_sq = zero(FT)
-    max_q = -FT(Inf)
-    max_d = 1
-    @inbounds for d in 1:D
-        qd = q[d]
-        if qd > zero(FT)
-            out_sq += qd * qd
-        end
-        if qd > max_q
-            max_q = qd
-            max_d = d
-        end
-    end
-    n = if out_sq > zero(FT)
-        inv_l = one(FT) / sqrt(out_sq)
-        SVector{D, FT}(
-            ntuple(
-                d -> @inbounds(q[d] > zero(FT) ? copysign(q[d] * inv_l, p[d]) : zero(FT)),
-                Val(D),
-            ),
-        )
-    else
-        @inbounds s = p[max_d] >= zero(FT) ? one(FT) : -one(FT)
-        SVector{D, FT}(ntuple(d -> d == max_d ? s : zero(FT), Val(D)))
-    end
+    x2 = D >= 2 ? x[2] : zero(FT)
+    x3 = D >= 3 ? x[3] : zero(FT)
+    n3 = surface_normal(getfield(obs, :shape), x[1], x2, x3, D)
+    n = SVector{D, FT}(ntuple(d -> n3[d], Val(D)))
     return obs.invert ? -n : n
 end
 
@@ -563,8 +532,7 @@ end
 Smooth axis-aligned ellipse (`D=2`) or ellipsoid (`D=3`) with exact zero level set.
 """
 struct EllipsoidObstacle{D, FT <: AbstractFloat, VT, BT} <: AbstractObstacle{D, FT}
-    center::SVector{D, FT}
-    radii::SVector{D, FT}
+    shape::EllipsoidShape{FT}
     velocity::VT
     thermal_bc::Symbol
     T_wall::FT
@@ -572,6 +540,22 @@ struct EllipsoidObstacle{D, FT <: AbstractFloat, VT, BT} <: AbstractObstacle{D, 
     B_wall::BT
     invert::Bool
 end
+
+@inline function Base.getproperty(obs::EllipsoidObstacle{D, FT}, s::Symbol) where {D, FT}
+    if s === :center
+        c = getfield(obs, :shape).center
+        return SVector{D, FT}(ntuple(d -> c[d], Val(D)))
+    elseif s === :radii
+        r = getfield(obs, :shape).radii
+        return SVector{D, FT}(ntuple(d -> r[d], Val(D)))
+    end
+    return getfield(obs, s)
+end
+
+Base.propertynames(::EllipsoidObstacle) = (
+    :center, :radii, :shape, :velocity, :thermal_bc, :T_wall,
+    :magnetic_bc, :B_wall, :invert,
+)
 
 function EllipsoidObstacle(
         center::Union{Tuple{Vararg{Real}}, AbstractVector{<:Real}},
@@ -591,9 +575,11 @@ function EllipsoidObstacle(
     all(>(0), radii) || throw(ArgumentError("radii must be strictly positive"))
     vel_p = _coerce_obs_prop(velocity, FT)
     b_p = _coerce_obs_prop(B_wall, FT)
+    c3 = SVector{3, FT}(ntuple(d -> d <= D_int ? FT(center[d]) : zero(FT), Val(3)))
+    r3 = SVector{3, FT}(ntuple(d -> d <= D_int ? FT(radii[d]) : one(FT), Val(3)))
+    shape = EllipsoidShape{FT}(c3, r3)
     return EllipsoidObstacle{D_int, FT, typeof(vel_p), typeof(b_p)}(
-        SVector{D_int, FT}(ntuple(d -> FT(center[d]), D_int)),
-        SVector{D_int, FT}(ntuple(d -> FT(radii[d]), D_int)),
+        shape,
         vel_p,
         thermal_bc,
         FT(T_wall),
@@ -603,39 +589,23 @@ function EllipsoidObstacle(
     )
 end
 
-@inline function signed_distance(obs::EllipsoidObstacle{D, FT}, x::SVector{D, FT}) where {D, FT}
-    k0_sq = zero(FT)
-    k1_sq = zero(FT)
-    min_r = FT(Inf)
-    @inbounds for d in 1:D
-        pd = x[d] - obs.center[d]
-        rd = obs.radii[d]
-        min_r = min(min_r, rd)
-        s0 = pd / rd
-        s1 = s0 / rd
-        k0_sq += s0 * s0
-        k1_sq += s1 * s1
-    end
-    d_raw = if k1_sq == zero(FT)
-        -min_r
-    else
-        k0 = sqrt(k0_sq)
-        k1 = sqrt(k1_sq)
-        k0 * (k0 - one(FT)) / k1
-    end
-    return obs.invert ? -d_raw : d_raw
+@inline function LingXiaoBase.signed_distance(obs::EllipsoidObstacle{D, FT}, x::SVector{D, FT}) where {D, FT}
+    x2 = D >= 2 ? x[2] : zero(FT)
+    x3 = D >= 3 ? x[3] : zero(FT)
+    d = signed_distance(getfield(obs, :shape), x[1], x2, x3, D)
+    return obs.invert ? -d : d
 end
 
 @inline function obstacle_normal(obs::EllipsoidObstacle{D, FT}, x::SVector{D, FT}) where {D, FT}
-    g = SVector{D, FT}(ntuple(d -> @inbounds((x[d] - obs.center[d]) / (obs.radii[d]^2)), Val(D)))
-    len_sq = zero(FT)
-    @inbounds for d in 1:D
-        len_sq += g[d] * g[d]
-    end
-    n = len_sq > zero(FT) ? (g / sqrt(len_sq)) :
-        SVector{D, FT}(ntuple(d -> d == 1 ? one(FT) : zero(FT), Val(D)))
+    x2 = D >= 2 ? x[2] : zero(FT)
+    x3 = D >= 3 ? x[3] : zero(FT)
+    n3 = surface_normal(getfield(obs, :shape), x[1], x2, x3, D)
+    n = SVector{D, FT}(ntuple(d -> n3[d], Val(D)))
     return obs.invert ? -n : n
 end
+
+@inline LingXiaoBase.geo_shape(obs::Union{CylinderObstacle, SphereObstacle, BoxObstacle, EllipsoidObstacle}) =
+    getfield(obs, :shape)
 
 # ------------------------------------------------------------------------------
 # MaskObstacle (arbitrary voxelized Boolean mask -> exact halfway q = 0.5 cuts)
