@@ -1,15 +1,15 @@
 # Distributed MPI & GPU Execution
 
-`LingXiaoLBM.jl` executes on NVIDIA GPUs via `ext/LingXiaoLBMCUDAExt.jl` (`CUDA.jl`) and across distributed memory ranks via `ext/LingXiaoLBMMPIExt.jl` (`MPI.jl`) using the Plimpton sequential ghost-inclusive halo sweep.
+`LingXiaoLBM.jl` executes on NVIDIA GPUs via `LingXiaoBaseCUDAExt` (`CUDA.jl`) and across distributed memory ranks via `ext/LingXiaoLBMMPIExt.jl` (`MPI.jl`) using the Plimpton sequential ghost-inclusive halo sweep.
 
-## 1. GPU Acceleration (`LingXiaoLBMCUDAExt`)
+## 1. GPU Acceleration (`LingXiaoBaseCUDAExt`)
 
 Every core array buffer, grid, boundary, obstacle link list, and workspace implements `Adapt.@adapt_structure` so `Simulation(CUDABackend(); ...)` promotes state arrays onto device memory and launches portable `KernelAbstractions` kernels:
 
 - **SoA Warp Coalescing:** Spatial index `x` is stride-1 across `(N_tot..., Q)` and `(N_tot..., Qm, C_mag)`, aligning adjacent CUDA thread reads/writes within contiguous cache lines.
 - **No Scalar Device Indexing:** Production kernels operate strictly under `CUDA.allowscalar(false)`.
 - **`Float32` vs `Float64` Precision:** Parameterizing `FT = Float32` halves device VRAM footprint and population memory traffic (for instance `152 B/LU` vs `304 B/LU` on `D3Q19`) while preserving parity within single-precision tolerances ($\sim 10^{-5}$ relative to `CPU()` `Float64`).
-- **Async Host Staging:** `BackendServices.jl` provides [`stage_to_host!`](@ref), [`pinned_buffer`](@ref), and [`device_synchronize`](@ref) so `Diagnostics`, `VTKCallback`, and checkpoints transfer snapshots cleanly without unnecessary kernel blocking.
+- **Async Host Staging:** `BackendServices.jl` provides [`stage_to_host!`](@ref), [`pinned_buffer`](@ref), and [`sync_backend`](@ref) so `Diagnostics`, `VTKCallback`, and checkpoints transfer snapshots cleanly without unnecessary kernel blocking.
 
 ```julia
 using CUDA, LingXiaoLBM

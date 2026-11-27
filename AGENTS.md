@@ -33,7 +33,7 @@ Every table row in `docs/src/support_matrix.md` §§1–4 strictly requires **`(
   - `kernels/*` (`Equilibrium`, `Collisions`, `Moments`, `KernelsHydroCPU`, `KernelsHydroKA`, `KernelsMHDCPU`, `KernelsMHDKA`, `KernelsCompressible`, `KernelsVectorial`),
   - `numerics/*` (`Forcing`, `TurbulenceLES`, `CompressibleConfig`, `LatticeGLM`, `CubicDefect`, `ShockSensor`, `NestedRefinement`),
   - `physics/*` (`FieldSplitting`, `Boundaries` + `boundaries/*`, `Obstacles`, `Bouzidi`, `Ionosphere`),
-  - `parallel/DistributedDomain.jl` (`CartesianPartition`, Plimpton `GhostExchange` with reusable `MPI.MultiRequest` slots, and the deterministic `SimulatedMPIComm` lockstep test harness sharing the exact `pack_halo_axis!` / `unpack_halo_axis!` path with `ext/LingXiaoLBMMPIExt.jl`) + `ext/LingXiaoLBMCUDAExt.jl`,
+  - `parallel/DistributedDomain.jl` (`CartesianPartition`, Plimpton `GhostExchange` with reusable `MPI.MultiRequest` slots, and the deterministic `SimulatedMPIComm` lockstep test harness sharing the exact `pack_halo_axis!` / `unpack_halo_axis!` path with `ext/LingXiaoLBMMPIExt.jl`) + `LingXiaoBaseCUDAExt`,
   - `simulation/*` (`Simulation`, `Diagnostics`, `IO`, `Callbacks`, `PrecompileWorkload`).
   - *Known wiring notes*:
     - `LatticeGLM` (`glm = true`) is wired into `init_fields!` and `step!` across isothermal MHD (`KernelsMHDCPU`/`KernelsMHDKA`), compressible `:hermite` (`KernelsCompressible`), and compressible `:vectorial` (`KernelsVectorial`).
@@ -61,7 +61,7 @@ Every feature or fix must meet outcome-based criteria:
   - Run smooth convergence, viscous/resistive decay, and linear Alfvén dispersion fits without shock-sensor artificial dissipation (`shock_sensor = false`, `c_hyper = 0`, `c_filter = 0`) and assert `sim.work.floor_hits[1] == 0`. Positivity floors (`rho_floor`, `p_floor`) and shock-capturing filters/hyperviscosity clip unstable or under-resolved runs into bounded wrong answers and degrade smooth accuracy.
 - **Zero-allocation & GPU/MPI parity preserved**: Steady-state CPU `step!(sim)` must maintain `0 B` heap allocations after warmup (`test/test_alloc_scaling.jl`), GPU kernels must pass under `CUDA.allowscalar(false)` (`test/test_gpu_backend.jl`), and Plimpton halo sweeps must preserve multi-rank vs serial parity (`test/test_mpi_distributed.jl`).
 - **Superseded code deleted**: Remove replaced functions, types, exports, tests, and docs in the same PR.
-- **Dependency discipline**: Do not add a package to `[deps]` in `Project.toml` without measuring and reporting `using LingXiaoLBM` load time and precompile time before and after. Put optional hardware/MPI integrations in `[weakdeps]` + `ext/` (`LingXiaoLBMCUDAExt`, `LingXiaoLBMMPIExt`), plotting (`CairoMakie`) in `docs/`, and test-only packages in `[extras]` / `[targets]`.
+- **Dependency discipline**: Do not add a package to `[deps]` in `Project.toml` without measuring and reporting `using LingXiaoLBM` load time and precompile time before and after. Put optional hardware/MPI integrations in `[weakdeps]` + `ext/` (`LingXiaoLBMMPIExt`, and `LingXiaoBaseCUDAExt` via `LingXiaoBase`), plotting (`CairoMakie`) in `docs/`, and test-only packages in `[extras]` / `[targets]`.
 
 ---
 

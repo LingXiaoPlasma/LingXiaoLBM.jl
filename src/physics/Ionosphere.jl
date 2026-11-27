@@ -1,8 +1,8 @@
 module Ionosphere
 
 using KernelAbstractions: @Const, @index, @kernel, CPU, KernelAbstractions, synchronize
-import Ionosphere as _Ionosphere
-using Ionosphere:
+using IonosphereElectrodynamics:
+    IonosphereElectrodynamics,
     AbstractConductanceModel,
     AuroralConductance,
     CustomConductance,
@@ -47,7 +47,7 @@ export AbstractConductanceModel,
 """
     IonosphereCoupler{FT, C, DevMat}
 
-LBM adapter owning an [`Ionosphere.IonosphereSolver`](@ref) and pre-allocated
+LBM adapter owning an [`IonosphereElectrodynamics.IonosphereSolver`](@ref) and pre-allocated
 host/device staging buffers for zero-allocation 3D magnetosphere–ionosphere coupling.
 """
 mutable struct IonosphereCoupler{
@@ -89,7 +89,7 @@ end
     ) -> IonosphereCoupler
 
 Construct a pre-allocated [`IonosphereCoupler`](@ref) backed by
-[`Ionosphere.IonosphereSolver`](@ref) for a coupled 3D `Simulation` or a
+[`IonosphereElectrodynamics.IonosphereSolver`](@ref) for a coupled 3D `Simulation` or a
 standalone test (`obs = nothing, grid = nothing`).
 """
 function build_ionosphere_coupler(
@@ -364,7 +364,7 @@ Execute one magnetosphere–ionosphere coupling cycle:
    on `r_sample` and map `J_r^{outward}` onto the dipole-aligned ionosphere grid (`CPU` or `KA`/`CUDA`).
 2. Globally reduce `jr_outward` across MPI ranks (`global_reduce!`).
 3. Solve ``\\nabla_h \\cdot (\\boldsymbol{\\Sigma} \\cdot \\nabla_h \\Phi) = J_r^{\\text{outward}}``
-   via [`Ionosphere.solve_ionosphere!`](@ref).
+   via [`IonosphereElectrodynamics.solve_ionosphere!`](@ref).
 4. Map ``\\mathbf{u} = (\\mathbf{E}_{\\text{conv}} \\times \\mathbf{B}_0) / |\\mathbf{B}_0|^2 + \\boldsymbol{\\Omega}_{\\text{corot}} \\times \\Delta\\mathbf{r}``
    onto `:magnetosphere_inner` `wall_u` buffers (`links_f`, `links_m`, and `solid_bmap`).
 """
@@ -414,7 +414,7 @@ function update_ionosphere!(
     return nothing
 end
 
-function _Ionosphere.reset_ionosphere!(
+function IonosphereElectrodynamics.reset_ionosphere!(
         c::IonosphereCoupler{FT},
         obs::ObstacleBundle{3, 3, FT},
         dip::DipoleField{FT},
@@ -434,7 +434,7 @@ function _Ionosphere.reset_ionosphere!(
     return nothing
 end
 
-_Ionosphere.cross_polar_cap_potential(c::IonosphereCoupler) =
+IonosphereElectrodynamics.cross_polar_cap_potential(c::IonosphereCoupler) =
     cross_polar_cap_potential(c.solver)
 
 end # module Ionosphere

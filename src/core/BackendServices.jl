@@ -1,12 +1,12 @@
 module BackendServices
 
-using LingXiaoCompute.BackendServices:
+using LingXiaoBase:
     device_kind,
-    device_synchronize,
     device_workspace,
     pinned_buffer,
-    stage_to_host!
+    stage_to_host!,
+    sync_backend
 
-export device_workspace, pinned_buffer, stage_to_host!, device_synchronize, device_kind
+export device_workspace, pinned_buffer, stage_to_host!, sync_backend, device_kind
 
 end # module BackendServices

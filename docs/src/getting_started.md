@@ -9,7 +9,7 @@ using Pkg
 Pkg.develop(url = "https://github.com/henry2004y/LingXiaoLBM.jl")
 ```
 
-To enable NVIDIA GPU execution or multi-rank distributed MPI, also add `CUDA` and/or `MPI` to your active environment so Julia automatically loads `LingXiaoLBMCUDAExt` and `LingXiaoLBMMPIExt`:
+To enable NVIDIA GPU execution or multi-rank distributed MPI, also add `CUDA` and/or `MPI` to your active environment so Julia automatically loads `LingXiaoBaseCUDAExt` and `LingXiaoLBMMPIExt`:
 
 ```julia
 using CUDA, MPI, LingXiaoLBM

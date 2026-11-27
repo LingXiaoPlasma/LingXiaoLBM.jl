@@ -1,6 +1,6 @@
 module TimerUtils
 
-using LingXiaoCompute.TimerUtils:
+using LingXiaoBase:
     @optional_timeit,
     @_cpu_batch,
     @_fast_bcast!,

@@ -6,8 +6,8 @@ export @optional_timeit
 
 include("core/BackendServices.jl")
 using .BackendServices:
-    device_workspace, pinned_buffer, stage_to_host!, device_synchronize, device_kind
-export device_workspace, pinned_buffer, stage_to_host!, device_synchronize, device_kind
+    device_workspace, pinned_buffer, stage_to_host!, sync_backend, device_kind
+export device_workspace, pinned_buffer, stage_to_host!, sync_backend, device_kind
 
 include("core/Units.jl")
 using .Units:

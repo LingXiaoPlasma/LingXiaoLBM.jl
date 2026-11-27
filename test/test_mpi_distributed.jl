@@ -885,7 +885,7 @@ if !MPI_TEST_HAS_MPI || MPI_TEST_NRANKS == 1
                     c -> _run_case_2d_orszag_comp(gpu, c, (2, 1), 10),
                     make_simulated_comms(2),
                 )
-                LingXiaoLBM.device_synchronize(gpu)
+                sync_backend(gpu)
                 _compare_ranks_vs_serial(sims_gpu, ref_ot; tol = 1.0e-12)
             end
         end

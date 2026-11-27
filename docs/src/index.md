@@ -23,7 +23,7 @@ features:
   - title: Compressible & Dellar Vector MHD
     details: Double-distribution total-energy and vectorial Jin–Xin (:vectorial + boris_cA) closures, cubic Mach-defect correction, Ducros/pressure shock sensor, B₀ + B₁ splitting, and Lattice-Dedner GLM.
   - title: CPU · CUDA · Plimpton MPI
-    details: Allocation-free Polyester CPU loops, GPU kernels via KernelAbstractions & LingXiaoLBMCUDAExt, and 2D-message Plimpton halo sweeps via LingXiaoLBMMPIExt.
+    details: Allocation-free Polyester CPU loops, GPU kernels via KernelAbstractions & LingXiaoBaseCUDAExt, and 2D-message Plimpton halo sweeps via LingXiaoLBMMPIExt.
 ---
 ```
 
@@ -56,7 +56,7 @@ flowchart TB
 
     subgraph BACKENDS["Hardware Extensions"]
         CPU["CPU<br/>Polyester (0 B alloc) & KA"]
-        CUDA["GPU<br/>LingXiaoLBMCUDAExt (FP32/FP64)"]
+        CUDA["GPU<br/>LingXiaoBaseCUDAExt (FP32/FP64)"]
         MPI["Distributed<br/>LingXiaoLBMMPIExt Plimpton 2D Sweep"]
         CPU ~~~ CUDA ~~~ MPI
     end
@@ -174,7 +174,7 @@ run_simulation!(sim; nsteps = 100)
 | **Ionosphere M–I Coupling** | 2nd-order spherical elliptic solver ($Y_1^1$, Hall rotation), 3D dipole tilt, corotation, auroral conductance & 3D3C CPCP | `test/test_ionosphere_mi.jl` |
 | **Static `2:1` Nested Refinement** | Acoustic-scaling Berger–Oliger sub-cycling, Berger–Colella refluxing, co-located & partial-overlap nested MPI, 3D3C nested M–I | `test/test_nested_refinement.jl` |
 | **Harris Sheet Reconnection** | $X$-point $J_z$ peak, flux growth $\Phi(t)$, `2D2C` & `2D3C` guide field | `test/test_harris_reconnection.jl` |
-| **CUDA GPU Parity (`LingXiaoLBMCUDAExt`)** | `Float64` ($<10^{-12}$) & `Float32` ($<10^{-5}$), `allowscalar(false)` | `test/test_gpu_backend.jl` |
+| **CUDA GPU Parity (`LingXiaoBaseCUDAExt`)** | `Float64` ($<10^{-12}$) & `Float32` ($<10^{-5}$), `allowscalar(false)` | `test/test_gpu_backend.jl` |
 | **MPI Plimpton Sweep & Parallel I/O** | 1-, 2-, 4-rank parity $L_\infty \le 10^{-14}$ (`89.8%`–`93.6%` eff.), parallel `.pvtr` & sharded JLD2 restart | `test/test_mpi_distributed.jl` |
 | **Steady-State Allocations & Locks** | `0 B` CPU heap allocations (`test_alloc_scaling.jl`) & SHA fingerprints | `test/test_alloc_scaling.jl`, `test/reference_fingerprints.jl` |
 | **Docs & Provenance** | 100% exported docstrings (`237/237`), SHA-256 figure manifest | `test/test_docs.jl`, `docs/check_figures.jl` |
