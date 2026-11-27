@@ -1,8 +1,15 @@
 module FieldSplitting
 
-using LingXiaoPhysics: AbstractBackgroundField
 using StaticArrays: SVector
 using ..Grids: UniformGrid
+
+# TODO: replace with MagnetostaticsCore.AbstractMagneticField once tagged
+"""
+    AbstractBackgroundField
+
+Abstract supertype for static background magnetic field splitting models ``\\mathbf{B}_0``.
+"""
+abstract type AbstractBackgroundField end
 
 export AbstractBackgroundField,
     NoBackgroundField,
