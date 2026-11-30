@@ -78,4 +78,31 @@ using LingXiaoLBM
         @test maximum(abs, @view(sim_split.state.fields.u[ir..., :])) < 1.0e-13
         @test maximum(abs, @view(sim_split.state.fields.B[ir..., :])) < 1.0e-13
     end
+
+    @testset "M1C: SplitB0 Compressible :hermite SupersonicInflow + ShockSensor" begin
+        bg = UniformBackgroundField((0.0, 0.15))
+        bcs = DomainBoundaries(
+            2;
+            faces = (
+                SupersonicInflowBoundary(1.0, (0.2, 0.0), 0.15; B_in = (0.0, 0.0), dim = 2),
+                ExtrapolationOutflowBoundary(),
+                PeriodicBoundary(),
+                PeriodicBoundary(),
+            ),
+        )
+        sim = Simulation(
+            CPU();
+            dim = 2, n_comp = 2, N = (16, 8), bounds = ((0.0, 1.0), (0.0, 0.5)),
+            collision = HRRCollision(; tau = 0.7),
+            bcs = bcs,
+            compressible = true, compressible_scheme = :hermite,
+            mhd = true, field_splitting = bg, tau_g = 0.7,
+            shock_sensor = true,
+        )
+        init_fields!(sim; rho = 1.0, u = (0.2, 0.0), p = 0.15, B = (0.0, 0.0))
+        run_simulation!(sim; nsteps = 8)
+        ir = interior_ranges(sim.grid)
+        @test maximum(abs, @view(sim.state.fields.B[ir..., :])) < 1.0e-12
+        @test maximum(abs, @view(sim.state.fields.u[ir..., 2])) < 1.0e-12
+    end
 end

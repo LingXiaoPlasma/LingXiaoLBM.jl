@@ -401,19 +401,33 @@ end
 end
 
 """
-    ExtrapolationOutflowBoundary(; sponge_width=0, sigma_sponge=0.0, FT=Float64)
+    ExtrapolationOutflowBoundary(; sponge_width=0, sigma_sponge=0.0, rho_ref=1.0, FT=Float64)
 
 Zero-gradient extrapolation boundary across all ghost layers on open outflow faces.
+For isothermal runs with `sponge_width > 0` and `sigma_sponge > 0`, `rho_ref` anchors the
+sponge target density (defaults to `1.0`; pass `nothing` to float at local `rho`).
 """
 struct ExtrapolationOutflowBoundary{FT <: AbstractFloat} <: AbstractDomainBC
     sponge_width::Int
     sigma_sponge::FT
+    rho_ref::FT
+    function ExtrapolationOutflowBoundary{FT}(w::Int, s::FT, rho_ref::FT) where {FT <: AbstractFloat}
+        return new{FT}(w, s, rho_ref)
+    end
+    function ExtrapolationOutflowBoundary{FT}(w::Int, s::FT) where {FT <: AbstractFloat}
+        return new{FT}(w, s, one(FT))
+    end
 end
 
 function ExtrapolationOutflowBoundary(;
-        sponge_width::Integer = 0, sigma_sponge::Real = 0.0, FT::Type{<:AbstractFloat} = Float64
+        sponge_width::Integer = 0,
+        sigma_sponge::Real = 0.0,
+        rho_ref::Union{Nothing, Real} = 1.0,
+        FT::Type{<:AbstractFloat} = Float64,
     )
-    return ExtrapolationOutflowBoundary{FT}(Int(sponge_width), FT(sigma_sponge))
+    rho_ref === nothing || rho_ref > 0 || throw(ArgumentError("rho_ref must be positive or nothing, got $rho_ref"))
+    rr = rho_ref === nothing ? zero(FT) : FT(rho_ref)
+    return ExtrapolationOutflowBoundary{FT}(Int(sponge_width), FT(sigma_sponge), rr)
 end
 
 """
@@ -843,7 +857,7 @@ end
 function _materialize_face(
         bc::ExtrapolationOutflowBoundary{FT0}, ::UniformGrid{D, FT}, ::Int, ::Int, ::Val{C}, backend
     ) where {FT0, D, FT, C}
-    return ExtrapolationOutflowBoundary{FT}(bc.sponge_width, FT(bc.sigma_sponge))
+    return ExtrapolationOutflowBoundary{FT}(bc.sponge_width, FT(bc.sigma_sponge), FT(bc.rho_ref))
 end
 
 function _materialize_face(

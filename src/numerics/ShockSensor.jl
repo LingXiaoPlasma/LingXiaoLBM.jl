@@ -116,6 +116,7 @@ background field curvature does not falsely trigger the shock sensor.
         B_pert_c::SVector{C, FT},
         I::CartesianIndex{D},
         cparams::CompressibleParams{D, C, FT, HasMHD, SplitB0},
+        B_tot_c::SVector{C, FT} = B_pert_c,
     ) where {D, C, FT <: AbstractFloat, HasMHD, SplitB0}
     vc = Val(C)
     vmhd = Val(HasMHD)
@@ -148,7 +149,7 @@ background field curvature does not falsely trigger the shock sensor.
     s_shock = ramp_p * theta_ducros
     s_disc = max(s_shock, ramp_rho, ramp_B)
 
-    va_raw = HasMHD ? (cparams.inv_mu0 * b_sq_c / rho_c) : zero(FT)
+    va_raw = HasMHD ? (cparams.inv_mu0 * sum(abs2, B_tot_c) / rho_c) : zero(FT)
     va_sq = (HasMHD && cparams.boris_inv_cA2 > zero(FT)) ?
         (va_raw / (one(FT) + va_raw * cparams.boris_inv_cA2)) : va_raw
     c_fast = sqrt(cparams.gamma * p_c / rho_c + va_sq)
@@ -254,9 +255,10 @@ with compressive Ducros vorticity shielding in `D >= 2`.
         B_pert_c::SVector{C, FT},
         I::CartesianIndex{D},
         cparams::CompressibleParams{D, C, FT, HasMHD},
+        B_tot_c::SVector{C, FT} = B_pert_c,
     ) where {D, C, FT <: AbstractFloat, HasMHD}
     cparams.c_filter <= zero(FT) && return zero(FT)
-    va_raw_c = HasMHD ? cparams.inv_mu0 * sum(abs2, B_pert_c) / rho_c : zero(FT)
+    va_raw_c = HasMHD ? cparams.inv_mu0 * sum(abs2, B_tot_c) / rho_c : zero(FT)
     va_sq_c = va_raw_c / (one(FT) + va_raw_c * cparams.boris_inv_cA2)
     c_fast = sqrt(cparams.gamma * p_c / rho_c + va_sq_c)
 

@@ -9,11 +9,12 @@
         inv_mu0::FT,
         ::Val{HasMHD},
         ::Val{IsComp},
-    ) where {D, Q, C, FT, HasMHD, IsComp}
-    z_vec = zero(SVector{C, FT})
+        B0_vec::SVector{C, FT} = zero(SVector{C, FT}),
+        ::Val{SplitB0} = Val(false),
+    ) where {D, Q, C, FT, HasMHD, IsComp, SplitB0}
     pi_dev = compute_stress_deviator(
-        bc.rho_in, u_tilde, p_val, bc.B_in, z_vec, inv_mu0, lat.cs2,
-        Val(D), Val(HasMHD), Val(false),
+        bc.rho_in, u_tilde, p_val, bc.B_in, B0_vec, inv_mu0, lat.cs2,
+        Val(D), Val(HasMHD), Val(SplitB0),
     )
     return SVector{Q, FT}(
         ntuple(Val(Q)) do q
@@ -257,14 +258,18 @@ end
 
 @inline function _sponge_cell!(
         pop_src,
+        rho_arr,
         u_arr,
         I::CartesianIndex{D},
         lat::VelocitySet{D, Q, FT},
         axis::Int,
         outward_sign::Int,
         s::FT,
+        rho_ref::FT,
         vc::Val{C},
     ) where {D, Q, FT, C}
+    rho_target = rho_ref > zero(FT) ? rho_ref : _get_rho(rho_arr, I)
+    p_loc = rho_target * lat.cs2
     u_loc = _read_u_vec(u_arr, I, vc)
     u_clamped = SVector{C, FT}(
         ntuple(Val(C)) do a
@@ -277,11 +282,52 @@ end
     )
     z_vec = zero(SVector{C, FT})
     pi_dev = compute_stress_deviator(
-        one(FT), u_clamped, lat.cs2, z_vec, z_vec, one(FT), lat.cs2, Val(D), Val(false), Val(false),
+        rho_target, u_clamped, p_loc, z_vec, z_vec, one(FT), lat.cs2, Val(D), Val(false), Val(false),
     )
     one_m_s = one(FT) - s
     @inbounds for q in 1:Q
-        f_eq_q = equilibrium_hydro(lat, q, one(FT), u_clamped, pi_dev, Val(false))
+        f_eq_q = equilibrium_hydro(lat, q, rho_target, u_clamped, pi_dev, Val(false))
+        f_cur = _get_pop(pop_src, I, q)
+        _set_pop!(pop_src, I, q, @_fma(one_m_s, f_cur, s * f_eq_q))
+    end
+    return nothing
+end
+
+@inline function _sponge_comp_cell!(
+        pop_src,
+        rho_arr,
+        u_arr,
+        p_arr,
+        I::CartesianIndex{D},
+        lat::VelocitySet{D, Q, FT},
+        cparams::CompressibleParams{D, C, FT},
+        axis::Int,
+        outward_sign::Int,
+        s::FT,
+        vc::Val{C},
+    ) where {D, Q, FT, C}
+    rho_loc = max(_get_rho(rho_arr, I), cparams.rho_floor)
+    p_loc = max(_get_rho(p_arr, I), cparams.p_floor)
+    u_loc = _read_u_vec(u_arr, I, vc)
+    u_clamped = SVector{C, FT}(
+        ntuple(Val(C)) do a
+            if a == axis
+                FT(outward_sign) * max(FT(outward_sign) * @inbounds(u_loc[a]), zero(FT))
+            else
+                @inbounds u_loc[a]
+            end
+        end,
+    ) - cparams.U0_ft
+    z_vec = zero(SVector{C, FT})
+    pi_dev = compute_stress_deviator(
+        rho_loc, u_clamped, p_loc, z_vec, z_vec, one(FT), lat.cs2, Val(D), Val(false), Val(false),
+    )
+    one_m_s = one(FT) - s
+    @inbounds for q in 1:Q
+        base = equilibrium_hydro(lat, q, rho_loc, u_clamped, pi_dev, Val(false))
+        f_eq_q = D > 1 ?
+            (base + lat.w[q] * hermite3_compressible_equilibrium_term(lat, q, rho_loc, u_clamped, p_loc)) :
+            base
         f_cur = _get_pop(pop_src, I, q)
         _set_pop!(pop_src, I, q, @_fma(one_m_s, f_cur, s * f_eq_q))
     end
@@ -290,9 +336,11 @@ end
 
 @kernel function _sponge_pop_2d_kernel!(
         pop_src,
+        @Const(rho_arr),
         @Const(u_arr),
         lat::VelocitySet{2, Q, FT},
         sigma::FT,
+        rho_ref::FT,
         cfg::NTuple{6, Int},
         vc::Val{C},
     ) where {Q, FT, C}
@@ -303,15 +351,17 @@ end
     for dist in 0:(W - 1)
         s = sigma * ((FT(W - dist) * inv_W)^2)
         I = _make_ci_2d(axis, k_edge + step_in * dist, h + kt)
-        _sponge_cell!(pop_src, u_arr, I, lat, axis, outward_sign, s, vc)
+        _sponge_cell!(pop_src, rho_arr, u_arr, I, lat, axis, outward_sign, s, rho_ref, vc)
     end
 end
 
 @kernel function _sponge_pop_3d_kernel!(
         pop_src,
+        @Const(rho_arr),
         @Const(u_arr),
         lat::VelocitySet{3, Q, FT},
         sigma::FT,
+        rho_ref::FT,
         cfg::NTuple{6, Int},
         vc::Val{C},
     ) where {Q, FT, C}
@@ -321,12 +371,13 @@ end
     for dist in 0:(W - 1)
         s = sigma * ((FT(W - dist) * inv_W)^2)
         I = _make_ci_3d(axis, k_edge + step_in * dist, h + k1, h + k2)
-        _sponge_cell!(pop_src, u_arr, I, lat, axis, outward_sign, s, vc)
+        _sponge_cell!(pop_src, rho_arr, u_arr, I, lat, axis, outward_sign, s, rho_ref, vc)
     end
 end
 
 @kernel function _sponge_pop_1d_kernel!(
         pop_src,
+        @Const(rho_arr),
         @Const(u_arr),
         lat::VelocitySet{1, Q, FT},
         k_edge::Int,
@@ -334,17 +385,19 @@ end
         outward_sign::Int,
         W::Int,
         sigma::FT,
+        rho_ref::FT,
         vc::Val{C},
     ) where {Q, FT, C}
     idx = @index(Global, Linear)
     dist = idx - 1
     inv_W = one(FT) / FT(W)
     s = sigma * ((FT(W - dist) * inv_W)^2)
-    _sponge_cell!(pop_src, u_arr, CartesianIndex(k_edge + step_in * dist), lat, 1, outward_sign, s, vc)
+    _sponge_cell!(pop_src, rho_arr, u_arr, CartesianIndex(k_edge + step_in * dist), lat, 1, outward_sign, s, rho_ref, vc)
 end
 
 function _sponge_pop_face!(
         pop_src,
+        rho_arr,
         u_arr,
         grid::UniformGrid{1, FT},
         lat::VelocitySet{1, Q, FT},
@@ -352,6 +405,7 @@ function _sponge_pop_face!(
         side::Int,
         sponge_width::Int,
         sigma::FT,
+        rho_ref::FT,
         vc::Val{C},
         backend,
         use_ka::Bool,
@@ -366,17 +420,18 @@ function _sponge_pop_face!(
         inv_W = one(FT) / FT(W)
         for dist in 0:(W - 1)
             s = sigma * ((FT(W - dist) * inv_W)^2)
-            _sponge_cell!(pop_src, u_arr, CartesianIndex(k_edge + step_in * dist), lat, 1, outward_sign, s, vc)
+            _sponge_cell!(pop_src, rho_arr, u_arr, CartesianIndex(k_edge + step_in * dist), lat, 1, outward_sign, s, rho_ref, vc)
         end
     else
         k = _sponge_pop_1d_kernel!(backend)
-        k(pop_src, u_arr, lat, k_edge, step_in, outward_sign, W, sigma, vc; ndrange = (W,))
+        k(pop_src, rho_arr, u_arr, lat, k_edge, step_in, outward_sign, W, sigma, rho_ref, vc; ndrange = (W,))
     end
     return nothing
 end
 
 function _sponge_pop_face!(
         pop_src,
+        rho_arr,
         u_arr,
         grid::UniformGrid{2, FT},
         lat::VelocitySet{2, Q, FT},
@@ -384,6 +439,7 @@ function _sponge_pop_face!(
         side::Int,
         sponge_width::Int,
         sigma::FT,
+        rho_ref::FT,
         vc::Val{C},
         backend,
         use_ka::Bool,
@@ -405,18 +461,19 @@ function _sponge_pop_face!(
             for dist in 0:(w_l - 1)
                 s = sigma * ((FT(w_l - dist) * inv_W)^2)
                 I = _make_ci_2d(ax_l, ke_l + st_l * dist, h_l + kt)
-                _sponge_cell!(pop_src, u_arr, I, lat, ax_l, out_l, s, vc)
+                _sponge_cell!(pop_src, rho_arr, u_arr, I, lat, ax_l, out_l, s, rho_ref, vc)
             end
         end
     else
         k = _sponge_pop_2d_kernel!(backend)
-        k(pop_src, u_arr, lat, sigma, cfg, vc; ndrange = (Nt,))
+        k(pop_src, rho_arr, u_arr, lat, sigma, rho_ref, cfg, vc; ndrange = (Nt,))
     end
     return nothing
 end
 
 function _sponge_pop_face!(
         pop_src,
+        rho_arr,
         u_arr,
         grid::UniformGrid{3, FT},
         lat::VelocitySet{3, Q, FT},
@@ -424,6 +481,7 @@ function _sponge_pop_face!(
         side::Int,
         sponge_width::Int,
         sigma::FT,
+        rho_ref::FT,
         vc::Val{C},
         backend,
         use_ka::Bool,
@@ -447,12 +505,144 @@ function _sponge_pop_face!(
             for dist in 0:(w_l - 1)
                 s = sigma * ((FT(w_l - dist) * inv_W)^2)
                 I = _make_ci_3d(ax_l, ke_l + st_l * dist, h_l + k1, h_l + k2)
-                _sponge_cell!(pop_src, u_arr, I, lat, ax_l, out_l, s, vc)
+                _sponge_cell!(pop_src, rho_arr, u_arr, I, lat, ax_l, out_l, s, rho_ref, vc)
             end
         end
     else
         k = _sponge_pop_3d_kernel!(backend)
-        k(pop_src, u_arr, lat, sigma, cfg, vc; ndrange = (N1, N2))
+        k(pop_src, rho_arr, u_arr, lat, sigma, rho_ref, cfg, vc; ndrange = (N1, N2))
+    end
+    return nothing
+end
+
+@kernel function _sponge_comp_pop_1d_kernel!(
+        pop_src, @Const(rho_arr), @Const(u_arr), @Const(p_arr),
+        lat::VelocitySet{1, Q, FT}, cparams::CompressibleParams{1, C, FT},
+        k_edge::Int, step_in::Int, outward_sign::Int, W::Int, sigma::FT, vc::Val{C},
+    ) where {Q, FT, C}
+    idx = @index(Global, Linear)
+    dist = idx - 1
+    inv_W = one(FT) / FT(W)
+    s = sigma * ((FT(W - dist) * inv_W)^2)
+    _sponge_comp_cell!(pop_src, rho_arr, u_arr, p_arr, CartesianIndex(k_edge + step_in * dist), lat, cparams, 1, outward_sign, s, vc)
+end
+
+@kernel function _sponge_comp_pop_2d_kernel!(
+        pop_src, @Const(rho_arr), @Const(u_arr), @Const(p_arr),
+        lat::VelocitySet{2, Q, FT}, cparams::CompressibleParams{2, C, FT},
+        sigma::FT, cfg::NTuple{6, Int}, vc::Val{C},
+    ) where {Q, FT, C}
+    kt = @index(Global, Linear)
+    h, axis, outward_sign, k_edge, step_in, W = cfg
+    inv_W = one(FT) / FT(W)
+    for dist in 0:(W - 1)
+        s = sigma * ((FT(W - dist) * inv_W)^2)
+        I = _make_ci_2d(axis, k_edge + step_in * dist, h + kt)
+        _sponge_comp_cell!(pop_src, rho_arr, u_arr, p_arr, I, lat, cparams, axis, outward_sign, s, vc)
+    end
+end
+
+@kernel function _sponge_comp_pop_3d_kernel!(
+        pop_src, @Const(rho_arr), @Const(u_arr), @Const(p_arr),
+        lat::VelocitySet{3, Q, FT}, cparams::CompressibleParams{3, C, FT},
+        sigma::FT, cfg::NTuple{6, Int}, vc::Val{C},
+    ) where {Q, FT, C}
+    k1, k2 = @index(Global, NTuple)
+    h, axis, outward_sign, k_edge, step_in, W = cfg
+    inv_W = one(FT) / FT(W)
+    for dist in 0:(W - 1)
+        s = sigma * ((FT(W - dist) * inv_W)^2)
+        I = _make_ci_3d(axis, k_edge + step_in * dist, h + k1, h + k2)
+        _sponge_comp_cell!(pop_src, rho_arr, u_arr, p_arr, I, lat, cparams, axis, outward_sign, s, vc)
+    end
+end
+
+function _sponge_comp_pop_face!(
+        pop_src, rho_arr, u_arr, p_arr,
+        grid::UniformGrid{1, FT}, lat::VelocitySet{1, Q, FT}, cparams::CompressibleParams{1, C, FT},
+        axis::Int, side::Int, sponge_width::Int, sigma::FT, vc::Val{C}, backend, use_ka::Bool,
+    ) where {Q, FT, C}
+    W = min(sponge_width, grid.N[1])
+    W <= 0 && return nothing
+    h = grid.halo
+    k_edge = side == 1 ? (h + 1) : (h + grid.N[1])
+    step_in = side == 1 ? 1 : -1
+    outward_sign = side == 1 ? -1 : 1
+    if !use_ka && backend isa CPU && pop_src isa Array
+        inv_W = one(FT) / FT(W)
+        for dist in 0:(W - 1)
+            s = sigma * ((FT(W - dist) * inv_W)^2)
+            _sponge_comp_cell!(pop_src, rho_arr, u_arr, p_arr, CartesianIndex(k_edge + step_in * dist), lat, cparams, 1, outward_sign, s, vc)
+        end
+    else
+        k = _sponge_comp_pop_1d_kernel!(backend)
+        k(pop_src, rho_arr, u_arr, p_arr, lat, cparams, k_edge, step_in, outward_sign, W, sigma, vc; ndrange = (W,))
+    end
+    return nothing
+end
+
+function _sponge_comp_pop_face!(
+        pop_src, rho_arr, u_arr, p_arr,
+        grid::UniformGrid{2, FT}, lat::VelocitySet{2, Q, FT}, cparams::CompressibleParams{2, C, FT},
+        axis::Int, side::Int, sponge_width::Int, sigma::FT, vc::Val{C}, backend, use_ka::Bool,
+    ) where {Q, FT, C}
+    W = min(sponge_width, grid.N[axis])
+    W <= 0 && return nothing
+    h = grid.halo
+    N_ax = grid.N[axis]
+    t_ax = axis == 1 ? 2 : 1
+    Nt = grid.N[t_ax]
+    k_edge = side == 1 ? (h + 1) : (h + N_ax)
+    step_in = side == 1 ? 1 : -1
+    outward_sign = side == 1 ? -1 : 1
+    cfg = (h, axis, outward_sign, k_edge, step_in, W)
+    if !use_ka && backend isa CPU && pop_src isa Array
+        inv_W = one(FT) / FT(W)
+        @_cpu_batch for kt in 1:Nt
+            h_l, ax_l, out_l, ke_l, st_l, w_l = cfg
+            for dist in 0:(w_l - 1)
+                s = sigma * ((FT(w_l - dist) * inv_W)^2)
+                I = _make_ci_2d(ax_l, ke_l + st_l * dist, h_l + kt)
+                _sponge_comp_cell!(pop_src, rho_arr, u_arr, p_arr, I, lat, cparams, ax_l, out_l, s, vc)
+            end
+        end
+    else
+        k = _sponge_comp_pop_2d_kernel!(backend)
+        k(pop_src, rho_arr, u_arr, p_arr, lat, cparams, sigma, cfg, vc; ndrange = (Nt,))
+    end
+    return nothing
+end
+
+function _sponge_comp_pop_face!(
+        pop_src, rho_arr, u_arr, p_arr,
+        grid::UniformGrid{3, FT}, lat::VelocitySet{3, Q, FT}, cparams::CompressibleParams{3, C, FT},
+        axis::Int, side::Int, sponge_width::Int, sigma::FT, vc::Val{C}, backend, use_ka::Bool,
+    ) where {Q, FT, C}
+    W = min(sponge_width, grid.N[axis])
+    W <= 0 && return nothing
+    h = grid.halo
+    N_ax = grid.N[axis]
+    t1, t2 = axis == 1 ? (2, 3) : (axis == 2 ? (1, 3) : (1, 2))
+    N1, N2 = grid.N[t1], grid.N[t2]
+    k_edge = side == 1 ? (h + 1) : (h + N_ax)
+    step_in = side == 1 ? 1 : -1
+    outward_sign = side == 1 ? -1 : 1
+    cfg = (h, axis, outward_sign, k_edge, step_in, W)
+    if !use_ka && backend isa CPU && pop_src isa Array
+        inv_W = one(FT) / FT(W)
+        @_cpu_batch for lin in 1:(N1 * N2)
+            h_l, ax_l, out_l, ke_l, st_l, w_l = cfg
+            k1 = mod1(lin, N1)
+            k2 = fld1(lin, N1)
+            for dist in 0:(w_l - 1)
+                s = sigma * ((FT(w_l - dist) * inv_W)^2)
+                I = _make_ci_3d(ax_l, ke_l + st_l * dist, h_l + k1, h_l + k2)
+                _sponge_comp_cell!(pop_src, rho_arr, u_arr, p_arr, I, lat, cparams, ax_l, out_l, s, vc)
+            end
+        end
+    else
+        k = _sponge_comp_pop_3d_kernel!(backend)
+        k(pop_src, rho_arr, u_arr, p_arr, lat, cparams, sigma, cfg, vc; ndrange = (N1, N2))
     end
     return nothing
 end
@@ -464,7 +654,8 @@ function _apply_face_pop_bc!(
     ) where {D, Q, FT, C}
     if bc.sponge_width > 0 && bc.sigma_sponge > zero(FT)
         _sponge_pop_face!(
-            pop_src, u_arr, grid, lat, axis, side, bc.sponge_width, FT(bc.sigma_sponge), vc, backend, use_ka,
+            pop_src, rho_arr, u_arr, grid, lat, axis, side, bc.sponge_width, FT(bc.sigma_sponge),
+            FT(bc.rho_ref), vc, backend, use_ka,
         )
     end
     _extrap_pop_face!(pop_src, grid, Q, axis, side, backend, use_ka)
@@ -484,22 +675,159 @@ end
 function _apply_face_comp_pop_bc!(
         bc::ExtrapolationOutflowBoundary, pop_src, rho_arr, u_arr, p_arr,
         grid::UniformGrid{D, FT}, lat::VelocitySet{D, Q, FT}, cparams::CompressibleParams{D, C, FT},
-        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
+        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool;
+        B0_arr = nothing,
     ) where {D, Q, FT, C}
+    if bc.sponge_width > 0 && bc.sigma_sponge > zero(FT)
+        _sponge_comp_pop_face!(
+            pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams,
+            axis, side, bc.sponge_width, FT(bc.sigma_sponge), vc, backend, use_ka,
+        )
+    end
     _extrap_pop_face!(pop_src, grid, Q, axis, side, backend, use_ka)
+    return nothing
+end
+
+@kernel function _supersonic_split_comp_pop_1d_kernel!(
+        pop_src, @Const(B0_arr), bc::SupersonicInflowBoundary{C, FT},
+        lat::VelocitySet{1, Q, FT}, cparams::CompressibleParams{1, C, FT}, k0::Int, vc::Val{C}
+    ) where {Q, C, FT}
+    g = @index(Global, Linear)
+    Ig = CartesianIndex(k0 + g)
+    B0_vec = _read_u_vec(B0_arr, Ig, vc)
+    f_eq = _supersonic_hydro_eq(lat, bc, bc.p_in, bc.u_in - cparams.U0_ft, cparams.inv_mu0, Val(true), Val(true), B0_vec, Val(true))
+    _write_pop_vec_cell!(pop_src, Ig, f_eq)
+end
+
+@kernel function _supersonic_split_comp_pop_2d_kernel!(
+        pop_src, @Const(B0_arr), bc::SupersonicInflowBoundary{C, FT},
+        lat::VelocitySet{2, Q, FT}, cparams::CompressibleParams{2, C, FT},
+        h::Int, N_ax::Int, axis::Int, side::Int, vc::Val{C},
+    ) where {Q, C, FT}
+    kt = @index(Global, Linear)
+    k0 = side == 1 ? 0 : (h + N_ax)
+    u_t = bc.u_in - cparams.U0_ft
+    @inbounds for g in 1:h
+        Ig = _make_ci_2d(axis, k0 + g, kt)
+        B0_vec = _read_u_vec(B0_arr, Ig, vc)
+        f_eq = _supersonic_hydro_eq(lat, bc, bc.p_in, u_t, cparams.inv_mu0, Val(true), Val(true), B0_vec, Val(true))
+        _write_pop_vec_cell!(pop_src, Ig, f_eq)
+    end
+end
+
+@kernel function _supersonic_split_comp_pop_3d_kernel!(
+        pop_src, @Const(B0_arr), bc::SupersonicInflowBoundary{C, FT},
+        lat::VelocitySet{3, Q, FT}, cparams::CompressibleParams{3, C, FT},
+        h::Int, N_ax::Int, axis::Int, side::Int, vc::Val{C},
+    ) where {Q, C, FT}
+    k1, k2 = @index(Global, NTuple)
+    k0 = side == 1 ? 0 : (h + N_ax)
+    u_t = bc.u_in - cparams.U0_ft
+    @inbounds for g in 1:h
+        Ig = _make_ci_3d(axis, k0 + g, k1, k2)
+        B0_vec = _read_u_vec(B0_arr, Ig, vc)
+        f_eq = _supersonic_hydro_eq(lat, bc, bc.p_in, u_t, cparams.inv_mu0, Val(true), Val(true), B0_vec, Val(true))
+        _write_pop_vec_cell!(pop_src, Ig, f_eq)
+    end
+end
+
+function _apply_split_supersonic_comp_pop_face!(
+        bc::SupersonicInflowBoundary{C, FT}, pop_src, B0_arr,
+        grid::UniformGrid{1, FT}, lat::VelocitySet{1, Q, FT},
+        cparams::CompressibleParams{1, C, FT}, axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
+    ) where {Q, C, FT}
+    h = grid.halo
+    k0 = side == 1 ? 0 : (h + grid.N[1])
+    u_t = bc.u_in - cparams.U0_ft
+    if !use_ka && backend isa CPU && pop_src isa Array
+        for g in 1:h
+            Ig = CartesianIndex(k0 + g)
+            B0_vec = _read_u_vec(B0_arr, Ig, vc)
+            f_eq = _supersonic_hydro_eq(lat, bc, bc.p_in, u_t, cparams.inv_mu0, Val(true), Val(true), B0_vec, Val(true))
+            _write_pop_vec_cell!(pop_src, Ig, f_eq)
+        end
+    else
+        k = _supersonic_split_comp_pop_1d_kernel!(backend)
+        k(pop_src, B0_arr, bc, lat, cparams, k0, vc; ndrange = (h,))
+    end
+    return nothing
+end
+
+function _apply_split_supersonic_comp_pop_face!(
+        bc::SupersonicInflowBoundary{C, FT}, pop_src, B0_arr,
+        grid::UniformGrid{2, FT}, lat::VelocitySet{2, Q, FT},
+        cparams::CompressibleParams{2, C, FT}, axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
+    ) where {Q, C, FT}
+    h = grid.halo
+    N_ax = grid.N[axis]
+    t_ax = axis == 1 ? 2 : 1
+    Nt_tot = grid.N_tot[t_ax]
+    k0 = side == 1 ? 0 : (h + N_ax)
+    u_t = bc.u_in - cparams.U0_ft
+    if !use_ka && backend isa CPU && pop_src isa Array
+        args = (pop_src, B0_arr, bc, lat, cparams, h, k0, axis, u_t)
+        @_cpu_batch for kt in 1:Nt_tot
+            for g in 1:args[6]
+                Ig = _make_ci_2d(args[8], args[7] + g, kt)
+                B0_vec = _read_u_vec(args[2], Ig, vc)
+                f_eq = _supersonic_hydro_eq(args[4], args[3], args[3].p_in, args[9], args[5].inv_mu0, Val(true), Val(true), B0_vec, Val(true))
+                _write_pop_vec_cell!(args[1], Ig, f_eq)
+            end
+        end
+    else
+        k = _supersonic_split_comp_pop_2d_kernel!(backend)
+        k(pop_src, B0_arr, bc, lat, cparams, h, N_ax, axis, side, vc; ndrange = (Nt_tot,))
+    end
+    return nothing
+end
+
+function _apply_split_supersonic_comp_pop_face!(
+        bc::SupersonicInflowBoundary{C, FT}, pop_src, B0_arr,
+        grid::UniformGrid{3, FT}, lat::VelocitySet{3, Q, FT},
+        cparams::CompressibleParams{3, C, FT}, axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
+    ) where {Q, C, FT}
+    h = grid.halo
+    N_ax = grid.N[axis]
+    t1, t2 = axis == 1 ? (2, 3) : (axis == 2 ? (1, 3) : (1, 2))
+    N1_tot, N2_tot = grid.N_tot[t1], grid.N_tot[t2]
+    k0 = side == 1 ? 0 : (h + N_ax)
+    u_t = bc.u_in - cparams.U0_ft
+    if !use_ka && backend isa CPU && pop_src isa Array
+        args = (pop_src, B0_arr, bc, lat, cparams, h, k0, axis, N1_tot, u_t)
+        @_cpu_batch for lin in 1:(N1_tot * N2_tot)
+            k1 = mod1(lin, args[9])
+            k2 = fld1(lin, args[9])
+            for g in 1:args[6]
+                Ig = _make_ci_3d(args[8], args[7] + g, k1, k2)
+                B0_vec = _read_u_vec(args[2], Ig, vc)
+                f_eq = _supersonic_hydro_eq(args[4], args[3], args[3].p_in, args[10], args[5].inv_mu0, Val(true), Val(true), B0_vec, Val(true))
+                _write_pop_vec_cell!(args[1], Ig, f_eq)
+            end
+        end
+    else
+        k = _supersonic_split_comp_pop_3d_kernel!(backend)
+        k(pop_src, B0_arr, bc, lat, cparams, h, N_ax, axis, side, vc; ndrange = (N1_tot, N2_tot))
+    end
     return nothing
 end
 
 function _apply_face_comp_pop_bc!(
         bc::SupersonicInflowBoundary{C, FT}, pop_src, rho_arr, u_arr, p_arr,
         grid::UniformGrid{D, FT}, lat::VelocitySet{D, Q, FT},
-        cparams::CompressibleParams{D, C, FT, HasMHD}, axis::Int, side::Int,
-        vc::Val{C}, backend, use_ka::Bool,
-    ) where {D, Q, FT, C, HasMHD}
-    f_eq = _supersonic_hydro_eq(
-        lat, bc, bc.p_in, bc.u_in - cparams.U0_ft, cparams.inv_mu0, Val(HasMHD), Val(true),
-    )
-    _fill_const_pop_face!(pop_src, f_eq, grid, axis, side, backend, use_ka)
+        cparams::CompressibleParams{D, C, FT, HasMHD, SplitB0}, axis::Int, side::Int,
+        vc::Val{C}, backend, use_ka::Bool;
+        B0_arr = nothing,
+    ) where {D, Q, FT, C, HasMHD, SplitB0}
+    if HasMHD && SplitB0 && B0_arr !== nothing
+        _apply_split_supersonic_comp_pop_face!(
+            bc, pop_src, B0_arr, grid, lat, cparams, axis, side, vc, backend, use_ka,
+        )
+    else
+        f_eq = _supersonic_hydro_eq(
+            lat, bc, bc.p_in, bc.u_in - cparams.U0_ft, cparams.inv_mu0, Val(HasMHD), Val(true),
+        )
+        _fill_const_pop_face!(pop_src, f_eq, grid, axis, side, backend, use_ka)
+    end
     return nothing
 end
 

@@ -295,7 +295,7 @@ function init_fields!(
     elseif is_comp
         apply_compressible_population_bcs!(
             f_src, fields.rho, fields.u, fields.p, grid, lat, sim.bcs, cparams, Val(C), sim.backend;
-            use_ka = sim.use_ka_on_cpu,
+            use_ka = sim.use_ka_on_cpu, B0_arr = (HasMHD && SplitB0) ? fields.B0 : nothing,
         )
     else
         apply_population_bcs!(

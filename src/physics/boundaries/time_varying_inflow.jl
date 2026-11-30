@@ -10,11 +10,12 @@
         inv_mu0::FT,
         ::Val{HasMHD},
         ::Val{IsComp},
-    ) where {D, Q, C, FT, HasMHD, IsComp}
-    z_vec = zero(SVector{C, FT})
+        B0_vec::SVector{C, FT} = zero(SVector{C, FT}),
+        ::Val{SplitB0} = Val(false),
+    ) where {D, Q, C, FT, HasMHD, IsComp, SplitB0}
     pi_dev = compute_stress_deviator(
-        rho_in, u_tilde, p_val, B_in, z_vec, inv_mu0, lat.cs2,
-        Val(D), Val(HasMHD), Val(false),
+        rho_in, u_tilde, p_val, B_in, B0_vec, inv_mu0, lat.cs2,
+        Val(D), Val(HasMHD), Val(SplitB0),
     )
     return SVector{Q, FT}(
         ntuple(Val(Q)) do q
@@ -753,25 +754,86 @@ end
     end
 end
 
+@kernel function _tv_split_comp_pop_1d_kernel!(
+        pop_src, @Const(B0_arr), dv::InflowDevView{1, C, FT}, lat::VelocitySet{1, Q, FT},
+        cparams::CompressibleParams{1, C, FT, HasMHD}, k0::Int, vc::Val{C},
+    ) where {Q, C, FT, HasMHD}
+    g = @index(Global, Linear)
+    Ig = CartesianIndex(k0 + g)
+    rho_in, u_in, p_in, B_in, _ = _inflow_at(dv, 1, 1, vc)
+    B0_vec = _tv_read_b0(B0_arr, Ig, vc, FT)
+    f_eq = _tv_hydro_eq_cell(lat, rho_in, u_in - cparams.U0_ft, p_in, B_in, cparams.inv_mu0, Val(HasMHD), Val(true), B0_vec, Val(true))
+    _write_pop_vec_cell!(pop_src, Ig, f_eq)
+end
+
+@kernel function _tv_split_comp_pop_2d_kernel!(
+        pop_src, @Const(B0_arr), dv::InflowDevView{2, C, FT}, lat::VelocitySet{2, Q, FT},
+        cparams::CompressibleParams{2, C, FT, HasMHD}, h::Int, N_ax::Int, axis::Int, side::Int, vc::Val{C},
+    ) where {Q, C, FT, HasMHD}
+    kt = @index(Global, Linear)
+    k0 = side == 1 ? 0 : (h + N_ax)
+    rho_in, u_in, p_in, B_in, _ = _inflow_at(dv, kt, 1, vc)
+    u_t = u_in - cparams.U0_ft
+    @inbounds for g in 1:h
+        Ig = _make_ci_2d(axis, k0 + g, kt)
+        B0_vec = _tv_read_b0(B0_arr, Ig, vc, FT)
+        f_eq = _tv_hydro_eq_cell(lat, rho_in, u_t, p_in, B_in, cparams.inv_mu0, Val(HasMHD), Val(true), B0_vec, Val(true))
+        _write_pop_vec_cell!(pop_src, Ig, f_eq)
+    end
+end
+
+@kernel function _tv_split_comp_pop_3d_kernel!(
+        pop_src, @Const(B0_arr), dv::InflowDevView{3, C, FT}, lat::VelocitySet{3, Q, FT},
+        cparams::CompressibleParams{3, C, FT, HasMHD}, h::Int, N_ax::Int, axis::Int, side::Int, vc::Val{C},
+    ) where {Q, C, FT, HasMHD}
+    k1, k2 = @index(Global, NTuple)
+    k0 = side == 1 ? 0 : (h + N_ax)
+    rho_in, u_in, p_in, B_in, _ = _inflow_at(dv, k1, k2, vc)
+    u_t = u_in - cparams.U0_ft
+    @inbounds for g in 1:h
+        Ig = _make_ci_3d(axis, k0 + g, k1, k2)
+        B0_vec = _tv_read_b0(B0_arr, Ig, vc, FT)
+        f_eq = _tv_hydro_eq_cell(lat, rho_in, u_t, p_in, B_in, cparams.inv_mu0, Val(HasMHD), Val(true), B0_vec, Val(true))
+        _write_pop_vec_cell!(pop_src, Ig, f_eq)
+    end
+end
+
 function _apply_face_comp_pop_bc!(
         bc::SupersonicInflowBoundary{C, FT, <:InflowFaceBuffer{1, C, FT}},
         pop_src, rho_arr, u_arr, p_arr,
         grid::UniformGrid{1, FT}, lat::VelocitySet{1, Q, FT},
-        cparams::CompressibleParams{1, C, FT, HasMHD}, axis::Int, side::Int,
-        vc::Val{C}, backend, use_ka::Bool,
-    ) where {Q, FT, C, HasMHD}
+        cparams::CompressibleParams{1, C, FT, HasMHD, SplitB0}, axis::Int, side::Int,
+        vc::Val{C}, backend, use_ka::Bool;
+        B0_arr = nothing,
+    ) where {Q, FT, C, HasMHD, SplitB0}
     h = grid.halo
     k0 = side == 1 ? 0 : (h + grid.N[1])
     dv = bc.profile.dev_view
-    if !use_ka && backend isa CPU && pop_src isa Array
-        rho_in, u_in, p_in, B_in, _ = _inflow_at(dv, 1, 1, vc)
-        f_eq = _tv_hydro_eq_cell(lat, rho_in, u_in - cparams.U0_ft, p_in, B_in, cparams.inv_mu0, Val(HasMHD), Val(true))
-        for g in 1:h
-            _write_pop_vec_cell!(pop_src, CartesianIndex(k0 + g), f_eq)
+    if HasMHD && SplitB0 && B0_arr !== nothing && !isempty(B0_arr)
+        if !use_ka && backend isa CPU && pop_src isa Array
+            rho_in, u_in, p_in, B_in, _ = _inflow_at(dv, 1, 1, vc)
+            u_t = u_in - cparams.U0_ft
+            for g in 1:h
+                Ig = CartesianIndex(k0 + g)
+                B0_vec = _tv_read_b0(B0_arr, Ig, vc, FT)
+                f_eq = _tv_hydro_eq_cell(lat, rho_in, u_t, p_in, B_in, cparams.inv_mu0, Val(HasMHD), Val(true), B0_vec, Val(true))
+                _write_pop_vec_cell!(pop_src, Ig, f_eq)
+            end
+        else
+            k = _tv_split_comp_pop_1d_kernel!(backend)
+            k(pop_src, B0_arr, dv, lat, cparams, k0, vc; ndrange = (h,))
         end
     else
-        k = _tv_comp_pop_1d_kernel!(backend)
-        k(pop_src, dv, lat, cparams, k0, vc; ndrange = (h,))
+        if !use_ka && backend isa CPU && pop_src isa Array
+            rho_in, u_in, p_in, B_in, _ = _inflow_at(dv, 1, 1, vc)
+            f_eq = _tv_hydro_eq_cell(lat, rho_in, u_in - cparams.U0_ft, p_in, B_in, cparams.inv_mu0, Val(HasMHD), Val(true))
+            for g in 1:h
+                _write_pop_vec_cell!(pop_src, CartesianIndex(k0 + g), f_eq)
+            end
+        else
+            k = _tv_comp_pop_1d_kernel!(backend)
+            k(pop_src, dv, lat, cparams, k0, vc; ndrange = (h,))
+        end
     end
     return nothing
 end
@@ -780,27 +842,47 @@ function _apply_face_comp_pop_bc!(
         bc::SupersonicInflowBoundary{C, FT, <:InflowFaceBuffer{2, C, FT}},
         pop_src, rho_arr, u_arr, p_arr,
         grid::UniformGrid{2, FT}, lat::VelocitySet{2, Q, FT},
-        cparams::CompressibleParams{2, C, FT, HasMHD}, axis::Int, side::Int,
-        vc::Val{C}, backend, use_ka::Bool,
-    ) where {Q, FT, C, HasMHD}
+        cparams::CompressibleParams{2, C, FT, HasMHD, SplitB0}, axis::Int, side::Int,
+        vc::Val{C}, backend, use_ka::Bool;
+        B0_arr = nothing,
+    ) where {Q, FT, C, HasMHD, SplitB0}
     h = grid.halo
     N_ax = grid.N[axis]
     t_ax = axis == 1 ? 2 : 1
     Nt_tot = grid.N_tot[t_ax]
     k0 = side == 1 ? 0 : (h + N_ax)
     dv = bc.profile.dev_view
-    if !use_ka && backend isa CPU && pop_src isa Array
-        args = (pop_src, dv.rho, dv.u, dv.p, dv.B, dv.psi, lat, cparams, h, k0, axis, vc, Val(HasMHD))
-        @_cpu_batch for kt in 1:Nt_tot
-            rho_in, u_in, p_in, B_in, _ = _inflow_at(args[2], args[3], args[4], args[5], args[6], kt, 1, args[12])
-            f_eq = _tv_hydro_eq_cell(args[7], rho_in, u_in - args[8].U0_ft, p_in, B_in, args[8].inv_mu0, args[13], Val(true))
-            for g in 1:args[9]
-                _write_pop_vec_cell!(args[1], _make_ci_2d(args[11], args[10] + g, kt), f_eq)
+    if HasMHD && SplitB0 && B0_arr !== nothing && !isempty(B0_arr)
+        if !use_ka && backend isa CPU && pop_src isa Array
+            args = (pop_src, B0_arr, dv.rho, dv.u, dv.p, dv.B, dv.psi, lat, cparams, h, k0, axis, vc, Val(HasMHD), zero(SVector{C, FT}))
+            @_cpu_batch for kt in 1:Nt_tot
+                rho_in, u_in, p_in, B_in, _ = _inflow_at(args[3], args[4], args[5], args[6], args[7], kt, 1, args[13])
+                u_t = u_in - args[9].U0_ft
+                for g in 1:args[10]
+                    Ig = _make_ci_2d(args[12], args[11] + g, kt)
+                    B0_vec = _tv_read_b0(args[2], Ig, args[13], args[15])
+                    f_eq = _tv_hydro_eq_cell(args[8], rho_in, u_t, p_in, B_in, args[9].inv_mu0, args[14], Val(true), B0_vec, Val(true))
+                    _write_pop_vec_cell!(args[1], Ig, f_eq)
+                end
             end
+        else
+            k = _tv_split_comp_pop_2d_kernel!(backend)
+            k(pop_src, B0_arr, dv, lat, cparams, h, N_ax, axis, side, vc; ndrange = (Nt_tot,))
         end
     else
-        k = _tv_comp_pop_2d_kernel!(backend)
-        k(pop_src, dv, lat, cparams, h, N_ax, axis, side, vc; ndrange = (Nt_tot,))
+        if !use_ka && backend isa CPU && pop_src isa Array
+            args = (pop_src, dv.rho, dv.u, dv.p, dv.B, dv.psi, lat, cparams, h, k0, axis, vc, Val(HasMHD))
+            @_cpu_batch for kt in 1:Nt_tot
+                rho_in, u_in, p_in, B_in, _ = _inflow_at(args[2], args[3], args[4], args[5], args[6], kt, 1, args[12])
+                f_eq = _tv_hydro_eq_cell(args[7], rho_in, u_in - args[8].U0_ft, p_in, B_in, args[8].inv_mu0, args[13], Val(true))
+                for g in 1:args[9]
+                    _write_pop_vec_cell!(args[1], _make_ci_2d(args[11], args[10] + g, kt), f_eq)
+                end
+            end
+        else
+            k = _tv_comp_pop_2d_kernel!(backend)
+            k(pop_src, dv, lat, cparams, h, N_ax, axis, side, vc; ndrange = (Nt_tot,))
+        end
     end
     return nothing
 end
@@ -809,29 +891,51 @@ function _apply_face_comp_pop_bc!(
         bc::SupersonicInflowBoundary{C, FT, <:InflowFaceBuffer{3, C, FT}},
         pop_src, rho_arr, u_arr, p_arr,
         grid::UniformGrid{3, FT}, lat::VelocitySet{3, Q, FT},
-        cparams::CompressibleParams{3, C, FT, HasMHD}, axis::Int, side::Int,
-        vc::Val{C}, backend, use_ka::Bool,
-    ) where {Q, FT, C, HasMHD}
+        cparams::CompressibleParams{3, C, FT, HasMHD, SplitB0}, axis::Int, side::Int,
+        vc::Val{C}, backend, use_ka::Bool;
+        B0_arr = nothing,
+    ) where {Q, FT, C, HasMHD, SplitB0}
     h = grid.halo
     N_ax = grid.N[axis]
     t1, t2 = axis == 1 ? (2, 3) : (axis == 2 ? (1, 3) : (1, 2))
     N1_tot, N2_tot = grid.N_tot[t1], grid.N_tot[t2]
     k0 = side == 1 ? 0 : (h + N_ax)
     dv = bc.profile.dev_view
-    if !use_ka && backend isa CPU && pop_src isa Array
-        args = (pop_src, dv.rho, dv.u, dv.p, dv.B, dv.psi, lat, cparams, h, k0, axis, N1_tot, vc, Val(HasMHD))
-        @_cpu_batch for lin in 1:(N1_tot * N2_tot)
-            k1 = mod1(lin, args[12])
-            k2 = fld1(lin, args[12])
-            rho_in, u_in, p_in, B_in, _ = _inflow_at(args[2], args[3], args[4], args[5], args[6], k1, k2, args[13])
-            f_eq = _tv_hydro_eq_cell(args[7], rho_in, u_in - args[8].U0_ft, p_in, B_in, args[8].inv_mu0, args[14], Val(true))
-            for g in 1:args[9]
-                _write_pop_vec_cell!(args[1], _make_ci_3d(args[11], args[10] + g, k1, k2), f_eq)
+    if HasMHD && SplitB0 && B0_arr !== nothing && !isempty(B0_arr)
+        if !use_ka && backend isa CPU && pop_src isa Array
+            args = (pop_src, B0_arr, dv.rho, dv.u, dv.p, dv.B, dv.psi, lat, cparams, h, k0, axis, N1_tot, vc, Val(HasMHD), zero(SVector{C, FT}))
+            @_cpu_batch for lin in 1:(N1_tot * N2_tot)
+                k1 = mod1(lin, args[13])
+                k2 = fld1(lin, args[13])
+                rho_in, u_in, p_in, B_in, _ = _inflow_at(args[3], args[4], args[5], args[6], args[7], k1, k2, args[14])
+                u_t = u_in - args[9].U0_ft
+                for g in 1:args[10]
+                    Ig = _make_ci_3d(args[12], args[11] + g, k1, k2)
+                    B0_vec = _tv_read_b0(args[2], Ig, args[14], args[16])
+                    f_eq = _tv_hydro_eq_cell(args[8], rho_in, u_t, p_in, B_in, args[9].inv_mu0, args[15], Val(true), B0_vec, Val(true))
+                    _write_pop_vec_cell!(args[1], Ig, f_eq)
+                end
             end
+        else
+            k = _tv_split_comp_pop_3d_kernel!(backend)
+            k(pop_src, B0_arr, dv, lat, cparams, h, N_ax, axis, side, vc; ndrange = (N1_tot, N2_tot))
         end
     else
-        k = _tv_comp_pop_3d_kernel!(backend)
-        k(pop_src, dv, lat, cparams, h, N_ax, axis, side, vc; ndrange = (N1_tot, N2_tot))
+        if !use_ka && backend isa CPU && pop_src isa Array
+            args = (pop_src, dv.rho, dv.u, dv.p, dv.B, dv.psi, lat, cparams, h, k0, axis, N1_tot, vc, Val(HasMHD))
+            @_cpu_batch for lin in 1:(N1_tot * N2_tot)
+                k1 = mod1(lin, args[12])
+                k2 = fld1(lin, args[12])
+                rho_in, u_in, p_in, B_in, _ = _inflow_at(args[2], args[3], args[4], args[5], args[6], k1, k2, args[13])
+                f_eq = _tv_hydro_eq_cell(args[7], rho_in, u_in - args[8].U0_ft, p_in, B_in, args[8].inv_mu0, args[14], Val(true))
+                for g in 1:args[9]
+                    _write_pop_vec_cell!(args[1], _make_ci_3d(args[11], args[10] + g, k1, k2), f_eq)
+                end
+            end
+        else
+            k = _tv_comp_pop_3d_kernel!(backend)
+            k(pop_src, dv, lat, cparams, h, N_ax, axis, side, vc; ndrange = (N1_tot, N2_tot))
+        end
     end
     return nothing
 end

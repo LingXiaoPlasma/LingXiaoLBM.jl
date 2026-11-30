@@ -4,7 +4,7 @@ using StaticArrays: SVector
 using ..Boundaries: InternalRankBoundary, PeriodicBoundary
 using ..Bouzidi: compute_obstacle_force, compute_obstacle_torque
 using ..DistributedDomain: exchange_halos!, global_reduce
-using ..Grids: UniformGrid, cell_coord, interior_ranges
+using ..Grids: UniformGrid, interior_ranges
 using ..SimulationModule: Simulation
 
 export compute_total_mass,
@@ -457,13 +457,19 @@ function compute_reconnection_rate(
     B0 = SplitB0 ? _as_host(sim.state.fields.B0) : nothing
     J = compute_current_density_field(sim)
 
-    xp = x_point === nothing ? ntuple(d -> FT(0.5) * (grid.bounds[d][1] + grid.bounds[d][2]), Val(D)) :
+    gbounds = sim.dist === nothing ? grid.bounds : sim.dist.partition.global_bounds
+    gorigin = sim.dist === nothing ? grid.origin : sim.dist.partition.global_origin
+    gN = sim.dist === nothing ? grid.N : sim.dist.partition.global_N
+    gr = sim.dist === nothing ? ntuple(d -> 1:grid.N[d], Val(D)) : sim.dist.partition.global_ranges
+
+    xp = x_point === nothing ? ntuple(d -> FT(0.5) * (gbounds[d][1] + gbounds[d][2]), Val(D)) :
         ntuple(d -> FT(x_point[d]), Val(D))
-    idx_x = ntuple(Val(D)) do d
+    gidx_x = ntuple(Val(D)) do d
         best_k = 1
         best_dist = FT(Inf)
-        for k in 1:grid.N[d]
-            dist = abs(cell_coord(grid, d, k) - xp[d])
+        for k in 1:gN[d]
+            xc = gorigin[d] + (FT(k) - FT(0.5)) * grid.dx
+            dist = abs(xc - xp[d])
             if dist < best_dist
                 best_dist = dist
                 best_k = k
@@ -473,28 +479,49 @@ function compute_reconnection_rate(
     end
 
     h = grid.halo
-    iy_mid_tot = h + idx_x[2]
-    iz_mid_tot = D == 3 ? (h + idx_x[3]) : 1
-
-    flux_acc = zero(FT)
-    @inbounds for ix in 1:grid.N[1]
-        by = D == 2 ? B[h + ix, iy_mid_tot, 2] + (B0 === nothing ? zero(FT) : B0[h + ix, iy_mid_tot, 2]) :
-            B[h + ix, iy_mid_tot, iz_mid_tot, 2] + (B0 === nothing ? zero(FT) : B0[h + ix, iy_mid_tot, iz_mid_tot, 2])
-        flux_acc += abs(by)
+    flux_acc = 0.0
+    owns_y = gidx_x[2] in gr[2]
+    owns_z = D < 3 || (gidx_x[3] in gr[3])
+    if owns_y && owns_z
+        iy_mid_tot = h + (gidx_x[2] - first(gr[2]) + 1)
+        iz_mid_tot = D == 3 ? (h + (gidx_x[3] - first(gr[3]) + 1)) : 1
+        @inbounds for ix in 1:grid.N[1]
+            by = D == 2 ? B[h + ix, iy_mid_tot, 2] + (B0 === nothing ? zero(FT) : B0[h + ix, iy_mid_tot, 2]) :
+                B[h + ix, iy_mid_tot, iz_mid_tot, 2] + (B0 === nothing ? zero(FT) : B0[h + ix, iy_mid_tot, iz_mid_tot, 2])
+            flux_acc += Float64(abs(by))
+        end
     end
-    reconnected_flux = FT(0.5) * flux_acc * grid.dx
 
-    Jz_x = D == 2 ? @inbounds(J[idx_x[1], idx_x[2], 3]) : @inbounds(J[idx_x[1], idx_x[2], idx_x[3], 3])
-    max_Jz = zero(FT)
+    owns_xpoint = all(d -> gidx_x[d] in gr[d], 1:D)
+    Jz_x_loc = if owns_xpoint
+        ixl = gidx_x[1] - first(gr[1]) + 1
+        iyl = gidx_x[2] - first(gr[2]) + 1
+        D == 2 ? Float64(@inbounds(J[ixl, iyl, 3])) : Float64(@inbounds(J[ixl, iyl, gidx_x[3] - first(gr[3]) + 1, 3]))
+    else
+        0.0
+    end
+
+    max_Jz_loc = 0.0
     if D == 2
         @inbounds for j in 1:grid.N[2], i in 1:grid.N[1]
-            max_Jz = max(max_Jz, abs(J[i, j, 3]))
+            max_Jz_loc = max(max_Jz_loc, Float64(abs(J[i, j, 3])))
         end
     else
         @inbounds for k in 1:grid.N[3], j in 1:grid.N[2], i in 1:grid.N[1]
-            max_Jz = max(max_Jz, abs(J[i, j, k, 3]))
+            max_Jz_loc = max(max_Jz_loc, Float64(abs(J[i, j, k, 3])))
         end
     end
+
+    if sim.dist !== nothing
+        comm = sim.dist.comm
+        flux_acc = global_reduce(flux_acc, +, comm)
+        Jz_x_loc = global_reduce(Jz_x_loc, +, comm)
+        max_Jz_loc = global_reduce(max_Jz_loc, max, comm)
+    end
+
+    reconnected_flux = FT(0.5) * FT(flux_acc) * grid.dx
+    Jz_x = FT(Jz_x_loc)
+    max_Jz = FT(max_Jz_loc)
 
     eta_lat = sim.magnetic_lattice.cs2 * (sim.tau_g - FT(0.5))
     eta_phys = eta_lat * (grid.dx^2) / sim.dt

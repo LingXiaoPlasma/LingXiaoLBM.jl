@@ -41,7 +41,7 @@ sources_hash = "5c0580d05737c3f5d0f25b2ea0c00e9222f8a22f987b72db18d5ca7a04e15214
 
 [figures.fig_magnetized_bow_shock]
 params = "generate_magnetized_bow_shock()"
-png_sha = "0ccdea2629b3becd12d50cf1654e0bb84006dc4a4e2f20a720dab67cf514bef2"
+png_sha = "b3cee6e3f717833b194560ba2ba7a5527bd198eec07501c4e3ff3eb08063272b"
 sources = ["docs/generate_figures.jl", "examples/magnetized_obstacle_bow_shock.jl"]
 sources_hash = "56c22fd39c60716d8ebfe83cde8531e6fd07e6077e7fcace941de38cf25cdb81"
 
@@ -51,7 +51,7 @@ sources_hash = "56c22fd39c60716d8ebfe83cde8531e6fd07e6077e7fcace941de38cf25cdb81
 
 [figures.fig_magnetosphere_mi_coupling_3d]
 params = "generate_magnetosphere_mi_coupling_3d()"
-png_sha = "39a18a0f18ff15fd293e71a3619b70eb0f91ecacf31f500ec9bf860e5749b513"
+png_sha = "d3c2b58bbe0af8e9c4b8e3feb6601db42c7adcb3fb01e87a675c42da57e5e909"
 sources = ["docs/generate_figures.jl", "examples/magnetosphere_mi_coupling_3d.jl"]
 sources_hash = "0ee62574240ba89e078e2725ff4cb64b82c1dcebc4c22ab7bacbc87e1e69642c"
 
@@ -73,7 +73,7 @@ sources_hash = "3b63279cd726ba567e8ae94561c5547253b6e494f8300b497aa34a97400c42e8
 
 [figures.fig_nested_magnetosphere_3d]
 params = "generate_nested_magnetosphere_3d()"
-png_sha = "b9c99119497896b5194d8eb1ca12bf3ac5ac35061d8618fd1352744141f9bc2c"
+png_sha = "3a8a4ee453bba62e16c0565fab7c2ab4cbcbdabdb71f2719c2f6565e0f6d2a04"
 sources = ["docs/generate_figures.jl", "examples/nested_magnetosphere_3d.jl"]
 sources_hash = "37e38b540101729ca753b1879d7562d9570640704e4f93bd732d7579ed62e7bf"
 
@@ -113,7 +113,7 @@ sources_hash = "085ea20c4c0b13ac6d482bad415904969ade177f70997597fc82c916119d3ad1
 
 [figures.fig_vectorial_high_mach_bow_shock]
 params = "generate_vectorial_high_mach_bow_shock()"
-png_sha = "7294b71be25e7b75dc9b9fe208c2508b1a281701a792a68974a491d6715f8cac"
+png_sha = "35a820391b54294d822bbef001b302aafd7e42b552f971604237b9197bc78b19"
 sources = ["docs/generate_figures.jl", "examples/vectorial_high_mach_bow_shock.jl"]
 sources_hash = "58d9d773f30719e07461eae404af058bdfe88ffc420dc9961c66871b9445a485"
 
@@ -121,6 +121,6 @@ sources_hash = "58d9d773f30719e07461eae404af058bdfe88ffc420dc9961c66871b9445a485
     "docs/generate_figures.jl" = "75e96f04761f80b779fd1fe5cf69caba32190f717a879d6d5bb3615349bd4b3c"
     "examples/vectorial_high_mach_bow_shock.jl" = "33ae42fb8c0bafb24ade8fb3be0f4161c7fc07a71db20000212c58ed1aab150b"
 [meta]
-fingerprints_sha = "739765159576be8276ef33975c8d64db7090b5f47338e9a01368748a3df2a4b7"
+fingerprints_sha = "49d934d03b55ff79cdc820bc1ead0f1211e3ee9c4dcfdc50032105d6d091d011"
 generated_by = "docs/generate_figures.jl"
 julia = "1.13.4"

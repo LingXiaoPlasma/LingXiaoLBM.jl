@@ -59,7 +59,7 @@ function _step_compressible!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
         end
         apply_compressible_population_bcs!(
             f_src, fields.rho, fields.u, fields.p, grid, lat, sim.bcs, cparams, vc, sim.backend;
-            use_ka = sim.use_ka_on_cpu,
+            use_ka = sim.use_ka_on_cpu, B0_arr = SplitB0 ? fields.B0 : nothing,
         )
         if C - D >= 1 && phi1_src !== nothing
             apply_transverse_bcs!(
@@ -83,6 +83,7 @@ function _step_compressible!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
             apply_magnetic_bcs!(
                 g_src, grid, lat_m, sim.bcs, vc, sim.backend;
                 use_ka = sim.use_ka_on_cpu, ch2 = cparams.glm_ch2, u_shift = cparams.U0_ft,
+                B0_arr = SplitB0 ? fields.B0 : nothing,
             )
         end
         if obs !== nothing

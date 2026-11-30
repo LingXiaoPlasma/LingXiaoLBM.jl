@@ -475,10 +475,10 @@ end
             run_simulation!(sim; nsteps = 20)
             rs, ul2, es, bl2 = _collect_comp_fingerprint(sim)
             @test sim.work.floor_hits[1] == 0
-            @test isapprox(rs, 772.1358928427277; rtol = 1.0e-12)
-            @test isapprox(ul2, 6.861009662473169; rtol = 1.0e-12)
-            @test isapprox(es, 50.41389707642078; rtol = 1.0e-12)
-            @test isapprox(bl2, 0.553802083683127; rtol = 1.0e-12)
+            @test isapprox(rs, 772.1473884212036; rtol = 1.0e-12)
+            @test isapprox(ul2, 6.8570687825675645; rtol = 1.0e-12)
+            @test isapprox(es, 50.41550643860232; rtol = 1.0e-12)
+            @test isapprox(bl2, 0.5572884832131924; rtol = 1.0e-12)
         end
 
         @testset "3D3C Supersonic Magnetized Sphere (use_ka=$use_ka)" begin
@@ -540,10 +540,10 @@ end
             run_simulation!(sim; nsteps = 12)
             rs, ul2, es, bl2 = _collect_comp_fingerprint(sim)
             @test sim.work.floor_hits[1] == 0
-            @test isapprox(rs, 5131.3038815799; rtol = 1.0e-12)
-            @test isapprox(ul2, 18.530365017219044; rtol = 1.0e-12)
-            @test isapprox(es, 337.7269709913957; rtol = 1.0e-12)
-            @test isapprox(bl2, 1.5623521580557291; rtol = 1.0e-12)
+            @test isapprox(rs, 5131.499694051242; rtol = 1.0e-12)
+            @test isapprox(ul2, 18.526495678366043; rtol = 1.0e-12)
+            @test isapprox(es, 337.72285698919194; rtol = 1.0e-12)
+            @test isapprox(bl2, 1.5678137166031183; rtol = 1.0e-12)
             GC.gc(true)
         end
     end

@@ -35,7 +35,7 @@ using ..Moments:
     extract_magnetic_moment,
     extract_transverse_moment
 using ..TimerUtils: @_cpu_batch, @_fma
-using ..TurbulenceLES: AbstractTurbulenceModel
+using ..TurbulenceLES: AbstractTurbulenceModel, NoTurbulenceModel, SmagorinskyLES
 
 export _pull_pop_shifted,
     _pull_mag_shifted,

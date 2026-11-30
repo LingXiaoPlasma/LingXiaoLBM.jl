@@ -225,6 +225,27 @@ end
 # ------------------------------------------------------------------------------
 # Cell-level Pass 2 (Gradients + Transport + Collide)
 # ------------------------------------------------------------------------------
+@inline _les_eddy_viscosity(::NoTurbulenceModel, ::FT, ::SMatrix{D, C, FT}) where {D, C, FT} = zero(FT)
+
+@inline function _les_eddy_viscosity(
+        les::SmagorinskyLES{FT0}, rho::FT, grad_u::SMatrix{D, C, FT},
+    ) where {FT0, D, C, FT}
+    s2 = zero(FT)
+    @inbounds for β in 1:D, α in 1:D
+        s_ab = FT(0.5) * (grad_u[α, β] + grad_u[β, α])
+        s2 = @_fma(s_ab, s_ab, s2)
+    end
+    if C > D
+        @inbounds for c in (D + 1):C, α in 1:D
+            g = grad_u[α, c]
+            s2 = @_fma(FT(0.5) * g, g, s2)
+        end
+    end
+    abs_S = sqrt(FT(2) * s2)
+    cs = FT(les.Cs)
+    return rho * (cs * cs) * abs_S
+end
+
 @inline function _effective_transport_hydro_energy(
         rho_arr,
         p_arr,
@@ -235,22 +256,24 @@ end
         lat_m::VelocitySet{D, Qm, FT},
         rho::FT,
         p::FT,
+        B_pert::SVector{C, FT},
         B_tot::SVector{C, FT},
         grad_u::SMatrix{D, C, FT},
-        ::AbstractTurbulenceModel,
+        les::AbstractTurbulenceModel,
     ) where {D, Qm, C, FT, HasMHD, SplitB0, HasGLM, HasSensor}
     tau_min = FT(0.500001)
     tau_max = cparams.tau_max
-    mu_base = cparams.constant_transport ? cparams.mu_0_visc : p * (cparams.tau_f - FT(0.5))
-    kappa_base = cparams.constant_transport ?
+    mu_les = _les_eddy_viscosity(les, rho, grad_u)
+    mu_base = (cparams.constant_transport ? cparams.mu_0_visc : p * (cparams.tau_f - FT(0.5))) + mu_les
+    kappa_base = (cparams.constant_transport ?
         (cparams.cp * cparams.mu_0_visc / cparams.prandtl) :
-        (cparams.cp * p * (cparams.tau_h - FT(0.5)))
+        (cparams.cp * p * (cparams.tau_h - FT(0.5)))) + cparams.cp * mu_les / cparams.prandtl
     zeta_base = cparams.zeta_0_visc
     eta_base = HasMHD ? lat_m.cs2 * (cparams.tau_g - FT(0.5)) : zero(FT)
 
     if HasSensor
         s_shock, s_disc, zeta_art, mu_art, kappa_art, eta_art = evaluate_shock_sensor(
-            rho_arr, p_arr, B_arr, B0_arr, grad_u, rho, p, B_tot, I, cparams,
+            rho_arr, p_arr, B_arr, B0_arr, grad_u, rho, p, B_pert, I, cparams, B_tot,
         )
         mu_eff = mu_base + mu_art
         zeta_eff = zeta_base + zeta_art
@@ -399,7 +422,8 @@ end
 
     B_evol = HasMHD ? _read_vec(B_arr, I, vc, FT) : zero(SVector{C, FT})
     B0_vec = (HasMHD && SplitB0) ? _read_vec(B0_arr, I, vc, FT) : zero(SVector{C, FT})
-    B_sensor = SplitB0 ? B_evol : B_evol + B0_vec
+    B_pert = B_evol
+    B_tot = (HasMHD && SplitB0) ? (B_evol + B0_vec) : B_evol
 
     grad_u = _fd_grad_u(u_arr, I, vc, FT)
     grad_T = _fd_grad_scalar(T_arr, I, Val(D), FT)
@@ -407,14 +431,14 @@ end
 
     s_shock, s_disc, tau_f_eff, tau_h_eff, _tau_g_eff, mu_eff, zeta_eff, kappa_eff, eta_eff, sigma_f, sigma_h =
         _effective_transport_hydro_energy(
-        rho_arr, p_arr, B_arr, B0_arr, I, cparams, lat_m, rho, p, B_sensor, grad_u, les,
+        rho_arr, p_arr, B_arr, B0_arr, I, cparams, lat_m, rho, p, B_pert, B_tot, grad_u, les,
     )
     if HasSensor
         _write_scalar!(sensor_arr, I, cparams.c_hyper > zero(FT) ? s_disc : s_shock)
     end
     if filt_arr !== nothing && cparams.c_filter > zero(FT)
         fw = evaluate_filter_weight(
-            rho_arr, u_arr, p_arr, B_arr, solid_mask, grad_u, rho, p, B_sensor, I, cparams,
+            rho_arr, u_arr, p_arr, B_arr, solid_mask, grad_u, rho, p, B_pert, I, cparams, B_tot,
         )
         _write_scalar!(filt_arr, I, fw)
     end
@@ -452,7 +476,7 @@ end
     if cparams.c_hyper > zero(FT)
         f_star, h_star = _apply_hyper2_dissipation(
             lat, f_star, h_star, rho_arr, u_arr, p_arr, B_arr, solid_mask,
-            I, rho, u_tilde, p, E_tot_tilde, B_sensor, cparams, vc,
+            I, rho, u_tilde, p, E_tot_tilde, B_pert, cparams, vc,
         )
     end
 

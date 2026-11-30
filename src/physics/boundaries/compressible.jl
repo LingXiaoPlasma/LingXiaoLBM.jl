@@ -1189,20 +1189,21 @@ end
 
 @inline _apply_comp_open_only!(
     bc::Union{RegularizedInflowBoundary, RegularizedOutflowBoundary},
-    pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, ax, side, vc, backend, use_ka
+    pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, ax, side, vc, backend, use_ka, B0_arr,
 ) = _apply_face_pop_bc!(bc, pop_src, rho_arr, u_arr, grid, lat, ax, side, vc, backend, use_ka)
 @inline _apply_comp_open_only!(
     bc::Union{SupersonicInflowBoundary, ExtrapolationOutflowBoundary},
-    pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, ax, side, vc, backend, use_ka
-) = _apply_face_comp_pop_bc!(bc, pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, ax, side, vc, backend, use_ka)
-@inline _apply_comp_open_only!(::AbstractDomainBC, pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, ax, side, vc, backend, use_ka) = nothing
+    pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, ax, side, vc, backend, use_ka, B0_arr,
+) = _apply_face_comp_pop_bc!(bc, pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, ax, side, vc, backend, use_ka; B0_arr = B0_arr)
+@inline _apply_comp_open_only!(::AbstractDomainBC, pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, ax, side, vc, backend, use_ka, B0_arr) = nothing
 
 """
     apply_compressible_population_bcs!(pop_src, rho_arr, u_arr, p_arr, grid, lat, bcs,
-                                       cparams, vc, backend; use_ka=false)
+                                       cparams, vc, backend; use_ka=false, B0_arr=nothing)
 
 Compressible analogue of `apply_population_bcs!` using exact variable-temperature
-equilibrium odd differences (`p != rho * cs2`) on moving bounce-back walls.
+equilibrium odd differences (`p != rho * cs2`) on moving bounce-back walls, and
+perturbation-MHD stress deviators under `SplitB0` when `B0_arr` is provided.
 """
 function apply_compressible_population_bcs!(
         pop_src::AbstractArray{FT},
@@ -1216,13 +1217,16 @@ function apply_compressible_population_bcs!(
         vc::Val{C},
         backend;
         use_ka::Bool = false,
+        B0_arr = nothing,
     ) where {Q, FT, C}
     _validate_periodic_pairs(bcs)
     if bcs.faces[1] isa PeriodicBoundary
         _apply_periodic_sweep!(pop_src, grid, Q, backend, use_ka)
     else
-        _apply_face_comp_pop_bc!(bcs.faces[1], pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, 1, 1, vc, backend, use_ka)
-        _apply_face_comp_pop_bc!(bcs.faces[2], pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, 1, 2, vc, backend, use_ka)
+        _apply_comp_wall_only!(bcs.faces[1], pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, 1, 1, vc, backend, use_ka)
+        _apply_comp_wall_only!(bcs.faces[2], pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, 1, 2, vc, backend, use_ka)
+        _apply_comp_open_only!(bcs.faces[1], pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, 1, 1, vc, backend, use_ka, B0_arr)
+        _apply_comp_open_only!(bcs.faces[2], pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, 1, 2, vc, backend, use_ka, B0_arr)
     end
     if use_ka || !(backend isa CPU)
         synchronize(backend)
@@ -1242,6 +1246,7 @@ function apply_compressible_population_bcs!(
         vc::Val{C},
         backend;
         use_ka::Bool = false,
+        B0_arr = nothing,
     ) where {Q, FT, C}
     _validate_periodic_pairs(bcs)
     per_x = bcs.faces[1] isa PeriodicBoundary
@@ -1253,10 +1258,10 @@ function apply_compressible_population_bcs!(
     _apply_comp_wall_only!(bcs.faces[2], pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, 1, 2, vc, backend, use_ka)
     _apply_comp_wall_only!(bcs.faces[3], pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, 2, 1, vc, backend, use_ka)
     _apply_comp_wall_only!(bcs.faces[4], pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, 2, 2, vc, backend, use_ka)
-    _apply_comp_open_only!(bcs.faces[1], pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, 1, 1, vc, backend, use_ka)
-    _apply_comp_open_only!(bcs.faces[2], pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, 1, 2, vc, backend, use_ka)
-    _apply_comp_open_only!(bcs.faces[3], pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, 2, 1, vc, backend, use_ka)
-    _apply_comp_open_only!(bcs.faces[4], pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, 2, 2, vc, backend, use_ka)
+    _apply_comp_open_only!(bcs.faces[1], pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, 1, 1, vc, backend, use_ka, B0_arr)
+    _apply_comp_open_only!(bcs.faces[2], pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, 1, 2, vc, backend, use_ka, B0_arr)
+    _apply_comp_open_only!(bcs.faces[3], pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, 2, 1, vc, backend, use_ka, B0_arr)
+    _apply_comp_open_only!(bcs.faces[4], pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, 2, 2, vc, backend, use_ka, B0_arr)
     if use_ka || !(backend isa CPU)
         synchronize(backend)
     end
@@ -1275,6 +1280,7 @@ function apply_compressible_population_bcs!(
         vc::Val{C},
         backend;
         use_ka::Bool = false,
+        B0_arr = nothing,
     ) where {Q, FT, C}
     _validate_periodic_pairs(bcs)
     per_x = bcs.faces[1] isa PeriodicBoundary
@@ -1291,12 +1297,12 @@ function apply_compressible_population_bcs!(
     _apply_comp_wall_only!(bcs.faces[4], pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, 2, 2, vc, backend, use_ka)
     _apply_comp_wall_only!(bcs.faces[5], pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, 3, 1, vc, backend, use_ka)
     _apply_comp_wall_only!(bcs.faces[6], pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, 3, 2, vc, backend, use_ka)
-    _apply_comp_open_only!(bcs.faces[1], pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, 1, 1, vc, backend, use_ka)
-    _apply_comp_open_only!(bcs.faces[2], pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, 1, 2, vc, backend, use_ka)
-    _apply_comp_open_only!(bcs.faces[3], pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, 2, 1, vc, backend, use_ka)
-    _apply_comp_open_only!(bcs.faces[4], pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, 2, 2, vc, backend, use_ka)
-    _apply_comp_open_only!(bcs.faces[5], pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, 3, 1, vc, backend, use_ka)
-    _apply_comp_open_only!(bcs.faces[6], pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, 3, 2, vc, backend, use_ka)
+    _apply_comp_open_only!(bcs.faces[1], pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, 1, 1, vc, backend, use_ka, B0_arr)
+    _apply_comp_open_only!(bcs.faces[2], pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, 1, 2, vc, backend, use_ka, B0_arr)
+    _apply_comp_open_only!(bcs.faces[3], pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, 2, 1, vc, backend, use_ka, B0_arr)
+    _apply_comp_open_only!(bcs.faces[4], pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, 2, 2, vc, backend, use_ka, B0_arr)
+    _apply_comp_open_only!(bcs.faces[5], pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, 3, 1, vc, backend, use_ka, B0_arr)
+    _apply_comp_open_only!(bcs.faces[6], pop_src, rho_arr, u_arr, p_arr, grid, lat, cparams, 3, 2, vc, backend, use_ka, B0_arr)
     if use_ka || !(backend isa CPU)
         synchronize(backend)
     end

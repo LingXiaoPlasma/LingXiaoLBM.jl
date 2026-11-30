@@ -1063,6 +1063,34 @@ else
                 @test global_reduce(loc_err, max, comm) <= 1.0e-13
             end
         end
+
+        @testset "Real Multi-Process compute_reconnection_rate Parity ($(nr) Ranks)" begin
+            s_ref = Simulation(
+                be;
+                dim = 2, n_comp = 2, N = (16, 16), bounds = ((-1.0, 1.0), (-1.0, 1.0)),
+                collision = HRRCollision(; tau = 0.7), mhd = true, tau_g = 0.7,
+            )
+            s_mpi = Simulation(
+                be;
+                dim = 2, n_comp = 2, N = (16, 16), bounds = ((-1.0, 1.0), (-1.0, 1.0)),
+                collision = HRRCollision(; tau = 0.7), mhd = true, tau_g = 0.7,
+                comm = comm, procs = (nr, 1),
+            )
+            for s in (s_ref, s_mpi)
+                init_fields!(
+                    s;
+                    rho = 1.0,
+                    u = (0.0, 0.0),
+                    B = x -> (tanh(x[2] / 0.25), 0.05 * cos(pi * x[1])),
+                )
+            end
+            rec_ref = compute_reconnection_rate(s_ref; x_point = (0.0, 0.0))
+            rec_mpi = compute_reconnection_rate(s_mpi; x_point = (0.0, 0.0))
+            @test abs(rec_mpi.reconnected_flux - rec_ref.reconnected_flux) < 1.0e-13
+            @test abs(rec_mpi.Jz_xpoint - rec_ref.Jz_xpoint) < 1.0e-13
+            @test abs(rec_mpi.max_Jz - rec_ref.max_Jz) < 1.0e-13
+            @test abs(rec_mpi.E_rec - rec_ref.E_rec) < 1.0e-13
+        end
         mpi_barrier(comm)
     end
 end

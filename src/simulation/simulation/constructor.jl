@@ -345,6 +345,9 @@ function Simulation(
     grid = part !== nothing ? part.local_grid : UniformGrid(N_tup; halo = halo_req, bounds = bounds, dx = dx, FT = FT)
 
     coll = collision === nothing ? HRRCollision(; tau = 0.8, FT = FT) : collision
+    if compressible && !is_vec && !(coll isa HRRCollision)
+        @warn "compressible=true with compressible_scheme=:hermite uses the compressible HRR operator (using tau=$(collision_tau(coll)) and sigma_hrr=0.98; $(typeof(coll)) details beyond tau are ignored)"
+    end
     bcs_resolved = if part !== nothing
         rank_faces_bcs = ntuple(2 * D) do f
             d = (f + 1) ÷ 2
@@ -845,14 +848,17 @@ function Simulation(
             tau_psi_fine = tau_psi === nothing ? nothing : (FT(0.5) + FT(2) * (FT(tau_psi) - FT(0.5)))
             tau_max_fine = max(FT(tau_max), tau_f_fine + one(FT))
             units_fine = units === nothing ? nothing : LBMUnits{FT}(
-                    units.L_ref,
-                    units.u_ref,
-                    units.rho_ref,
-                    units.B_ref,
-                    units.p_ref,
+                    units.L_phys,
+                    units.U_phys,
+                    units.rho_phys,
+                    units.B_phys,
+                    units.mu0_phys,
                     FT(0.5) * units.dx,
                     FT(0.5) * units.dt,
+                    units.c_lat,
                     units.mu0_lat,
+                    units.u_lat,
+                    units.B_lat,
                     FT(2) * units.nu_lat,
                     FT(2) * units.eta_lat,
                     tau_f_fine,

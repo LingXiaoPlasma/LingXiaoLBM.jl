@@ -44,7 +44,9 @@ function (cb::SummaryCallback)(sim::Simulation)
     t_str = round(Float64(sim.t); sigdigits = 6)
     m_str = round(Float64(m); sigdigits = 8)
     e_str = round(Float64(etot); sigdigits = 8)
-    println(cb.io, "step=$(sim.step) t=$t_str mass=$m_str E_tot=$e_str floor_hits=$hits")
+    if sim.dist === nothing || sim.dist.partition.rank == 0
+        println(cb.io, "step=$(sim.step) t=$t_str mass=$m_str E_tot=$e_str floor_hits=$hits")
+    end
     return nothing
 end
 

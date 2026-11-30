@@ -283,4 +283,68 @@ end
         @test abs((p3_num / p1) - (p3 / p1)) / (p3 / p1) < 0.06
         @test abs(uy3_num) < 0.02
     end
+
+    @testset "M1C: Non-unit density sponge, compressible outflow sponge, and SmagorinskyLES" begin
+        # 1) Isothermal ExtrapolationOutflowBoundary sponge at rho = 3.5 preserves rho with rho_ref=3.5 or rho_ref=nothing
+        for rr in (3.5, nothing)
+            bcs_iso = DomainBoundaries(
+                1;
+                faces = (
+                    RegularizedOutflowBoundary(; rho_out = 3.5),
+                    ExtrapolationOutflowBoundary(; sponge_width = 4, sigma_sponge = 0.8, rho_ref = rr),
+                ),
+            )
+            s_iso = Simulation(
+                CPU();
+                dim = 1, n_comp = 1, N = 24, bounds = ((0.0, 1.0),),
+                collision = BGKCollision(; tau = 0.8), bcs = bcs_iso, compressible = false,
+            )
+            init_fields!(s_iso; rho = 3.5, u = (0.02,))
+            run_simulation!(s_iso; nsteps = 6)
+            ir1 = interior_ranges(s_iso.grid)
+            @test maximum(abs, @view(s_iso.state.fields.rho[ir1...]) .- 3.5) < 0.05
+        end
+
+        # 2) Compressible :hermite ExtrapolationOutflowBoundary sponge damps outward pulse
+        bcs_comp = DomainBoundaries(
+            1;
+            faces = (
+                SupersonicInflowBoundary(2.0, (0.25,), 0.4; dim = 1),
+                ExtrapolationOutflowBoundary(; sponge_width = 5, sigma_sponge = 0.6),
+            ),
+        )
+        s_comp = Simulation(
+            CPU();
+            dim = 1, n_comp = 1, N = 32, bounds = ((0.0, 1.0),),
+            collision = HRRCollision(; tau = 0.7), bcs = bcs_comp, compressible = true, gamma = 5 / 3,
+        )
+        init_fields!(s_comp; rho = 2.0, u = x -> (0.25 + 0.03 * exp(-((x[1] - 0.8) / 0.08)^2),), p = 0.4)
+        run_simulation!(s_comp; nsteps = 8)
+        ir_c = interior_ranges(s_comp.grid)
+        @test all(isfinite, @view(s_comp.state.fields.rho[ir_c...]))
+        @test maximum(abs, @view(s_comp.state.fields.rho[ir_c...]) .- 2.0) < 0.3
+
+        # 3) SmagorinskyLES alters compressible :hermite dissipation compared to NoTurbulenceModel
+        s_no_les = Simulation(
+            CPU();
+            dim = 2, n_comp = 2, N = (16, 16), bounds = ((0.0, 1.0), (0.0, 1.0)),
+            collision = HRRCollision(; tau = 0.65), compressible = true, les = NoTurbulenceModel(),
+        )
+        s_les = Simulation(
+            CPU();
+            dim = 2, n_comp = 2, N = (16, 16), bounds = ((0.0, 1.0), (0.0, 1.0)),
+            collision = HRRCollision(; tau = 0.65), compressible = true, les = SmagorinskyLES(; Cs = 0.2),
+        )
+        for s in (s_no_les, s_les)
+            init_fields!(
+                s;
+                rho = 1.0,
+                u = x -> (0.15 * sin(2 * pi * x[2]), 0.1 * sin(2 * pi * x[1])),
+                p = 0.3,
+            )
+            run_simulation!(s; nsteps = 5)
+        end
+        ir2 = interior_ranges(s_no_les.grid)
+        @test maximum(abs, @view(s_les.state.fields.u[ir2..., :]) .- @view(s_no_les.state.fields.u[ir2..., :])) > 1.0e-7
+    end
 end
