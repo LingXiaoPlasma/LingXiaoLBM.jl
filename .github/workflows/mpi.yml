@@ -51,7 +51,7 @@ jobs:
       - uses: julia-actions/cache@v2
 
       - name: Add LingXiaoRegistry
-        run: julia -e 'using Pkg; Pkg.Registry.add(RegistrySpec(url = "https://github.com/henry2004y/LingXiaoRegistry.git"))'
+        run: julia -e 'using Pkg; isempty(Pkg.Registry.reachable_registries()) && Pkg.Registry.add("General"); Pkg.Registry.add(RegistrySpec(url = "https://github.com/henry2004y/LingXiaoRegistry.git"))'
 
       - name: Configure MPI.jl with System OpenMPI
         run: |
@@ -60,16 +60,16 @@ jobs:
 
       - name: Run In-Process SimulatedMPIComm & Plimpton Tests (1 rank)
         run: |
-          julia --project test/test_mpi_distributed.jl
+          OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 julia --project test/test_mpi_distributed.jl
 
       - name: Run Multi-Process MPI Parity Tests (1 rank)
         run: |
-          mpirun --oversubscribe -n 1 julia --project test/test_mpi_distributed.jl
+          OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 mpirun --oversubscribe -n 1 julia --project test/test_mpi_distributed.jl
 
       - name: Run Multi-Process MPI Parity Tests (2 ranks)
         run: |
-          mpirun --oversubscribe -n 2 julia --project test/test_mpi_distributed.jl
+          OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 mpirun --oversubscribe -n 2 julia --project test/test_mpi_distributed.jl
 
       - name: Run Multi-Process MPI Parity Tests (4 ranks)
         run: |
-          mpirun --oversubscribe -n 4 julia --project test/test_mpi_distributed.jl
+          OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 mpirun --oversubscribe -n 4 julia --project test/test_mpi_distributed.jl
