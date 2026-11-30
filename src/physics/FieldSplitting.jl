@@ -1,15 +1,16 @@
 module FieldSplitting
 
+using MagnetostaticsCore: AbstractMagneticField, NullField
 using StaticArrays: SVector
 using ..Grids: UniformGrid
 
-# TODO: replace with MagnetostaticsCore.AbstractMagneticField once tagged
 """
     AbstractBackgroundField
 
-Abstract supertype for static background magnetic field splitting models ``\\mathbf{B}_0``.
+Alias for [`MagnetostaticsCore.AbstractMagneticField`](@ref) for static background magnetic
+field splitting ``\\mathbf{B}_0``.
 """
-abstract type AbstractBackgroundField end
+const AbstractBackgroundField = AbstractMagneticField
 
 export AbstractBackgroundField,
     NoBackgroundField,
@@ -118,6 +119,7 @@ end
 Return `true` when magnetic field splitting (`B = B₀ + B₁`) is active (`!(bg isa NoBackgroundField)`).
 """
 @inline has_field_splitting(::NoBackgroundField) = false
+@inline has_field_splitting(::NullField) = false
 @inline has_field_splitting(::AbstractBackgroundField) = true
 
 """
@@ -127,7 +129,7 @@ Evaluate the static analytic background magnetic field `B₀(x)` at spatial coor
 an `SVector{C, FT}`.
 """
 @inline function evaluate_B0(
-        ::NoBackgroundField, ::SVector{D, FT}, ::Val{C}
+        ::Union{NoBackgroundField, NullField}, ::SVector{D, FT}, ::Val{C}
     ) where {D, C, FT <: AbstractFloat}
     return zero(SVector{C, FT})
 end
@@ -175,6 +177,36 @@ end
     return SVector{C, FT}(bx, by, bz)
 end
 
+@inline function evaluate_B0(
+        bg::AbstractBackgroundField, x::SVector{D, FT}, ::Val{C}
+    ) where {D, C, FT <: AbstractFloat}
+    x1 = D >= 1 ? x[1] : zero(FT)
+    x2 = D >= 2 ? x[2] : zero(FT)
+    x3 = D >= 3 ? x[3] : zero(FT)
+    b = bg(x1, x2, x3)
+    return SVector{C, FT}(ntuple(a -> a <= 3 ? FT(@inbounds(b[a])) : zero(FT), Val(C)))
+end
+
+@inline function (::NoBackgroundField)(x::Real, y::Real = 0.0, z::Real = 0.0)
+    FT = promote_type(typeof(float(x)), typeof(float(y)), typeof(float(z)))
+    return zero(SVector{3, FT})
+end
+
+@inline function (bg::UniformBackgroundField)(x::Real, y::Real = 0.0, z::Real = 0.0)
+    FT = promote_type(eltype(bg.B0), typeof(float(x)), typeof(float(y)), typeof(float(z)))
+    return evaluate_B0(bg, SVector{3, FT}(FT(x), FT(y), FT(z)), Val(3))
+end
+
+@inline function (bg::LineDipole2D)(x::Real, y::Real = 0.0, z::Real = 0.0)
+    FT = promote_type(eltype(bg.moment), typeof(float(x)), typeof(float(y)), typeof(float(z)))
+    return evaluate_B0(bg, SVector{2, FT}(FT(x), FT(y)), Val(3))
+end
+
+@inline function (bg::DipoleField)(x::Real, y::Real = 0.0, z::Real = 0.0)
+    FT = promote_type(eltype(bg.moment), typeof(float(x)), typeof(float(y)), typeof(float(z)))
+    return evaluate_B0(bg, SVector{3, FT}(FT(x), FT(y), FT(z)), Val(3))
+end
+
 @inline function _write_b0_cell!(arr, I::CartesianIndex{1}, v::SVector{C}) where {C}
     @inbounds for a in 1:C
         arr[I[1], a] = v[a]
@@ -200,7 +232,7 @@ end
 Populate `B0_arr` across the full grid (including ghost halos) with analytical `evaluate_B0`.
 """
 function populate_B0!(
-        ::AbstractArray, ::UniformGrid, ::NoBackgroundField, ::Val; kwargs...
+        ::AbstractArray, ::UniformGrid, ::Union{NoBackgroundField, NullField}, ::Val; kwargs...
     )
     return nothing
 end
