@@ -2,7 +2,13 @@ module KernelsHydroCPU
 
 using StaticArrays: SMatrix, SVector
 using ..Collisions: AbstractCollisionModel, collide_cell
-using ..Forcing: AbstractForcing, AbstractForcingScheme, _resolve_force
+using ..Forcing:
+    AbstractForcing,
+    AbstractForcingScheme,
+    _forcing_array,
+    _forcing_proxy,
+    _reconstruct_forcing,
+    _resolve_force
 using ..Grids: UniformGrid, interior_range
 using ..Lattices: VelocitySet
 using ..Moments: extract_hydro_moments
@@ -10,12 +16,15 @@ using ..TimerUtils: @_cpu_batch
 using ..TurbulenceLES: AbstractTurbulenceModel
 
 export _pull_pop,
+    _read_at,
     _read_pop,
     _write_pop!,
+    _write_pop_at!,
     _read_scalar,
     _write_scalar!,
     _read_vec,
     _write_vec!,
+    _write_vec_at!,
     _read_grad_u,
     _write_grad_u!,
     _fd_grad_u,
@@ -39,7 +48,7 @@ export _pull_pop,
     @inbounds src[I[1] - lat.c[1, i], I[2] - lat.c[2, i], I[3] - lat.c[3, i], i]
 
 @inline function _pull_pop(src, lat::VelocitySet{D, Q, FT}, I::CartesianIndex{D}) where {D, Q, FT}
-    return SVector{Q, FT}(ntuple(i -> _pull_at(src, lat, I, i), Val(Q)))
+    return SVector{Q, FT}(ntuple(@inline(i -> _pull_at(src, lat, I, i)), Val(Q)))
 end
 
 @inline _read_at(arr, I::CartesianIndex{1}, i::Int) = @inbounds arr[I[1], i]
@@ -47,7 +56,7 @@ end
 @inline _read_at(arr, I::CartesianIndex{3}, i::Int) = @inbounds arr[I[1], I[2], I[3], i]
 
 @inline function _read_pop(arr, I::CartesianIndex{D}, ::Val{Q}, ::Type{FT}) where {D, Q, FT}
-    return SVector{Q, FT}(ntuple(i -> _read_at(arr, I, i), Val(Q)))
+    return SVector{Q, FT}(ntuple(@inline(i -> _read_at(arr, I, i)), Val(Q)))
 end
 
 @inline function _write_pop!(dst, I::CartesianIndex{1}, v::SVector{Q}) where {Q}
@@ -71,6 +80,10 @@ end
     return nothing
 end
 
+@inline _write_pop_at!(dst, I::CartesianIndex{1}, i::Int, v) = (@inbounds dst[I[1], i] = v; nothing)
+@inline _write_pop_at!(dst, I::CartesianIndex{2}, i::Int, v) = (@inbounds dst[I[1], I[2], i] = v; nothing)
+@inline _write_pop_at!(dst, I::CartesianIndex{3}, i::Int, v) = (@inbounds dst[I[1], I[2], I[3], i] = v; nothing)
+
 @inline _read_scalar(arr, I::CartesianIndex{1}) = @inbounds arr[I[1]]
 @inline _read_scalar(arr, I::CartesianIndex{2}) = @inbounds arr[I[1], I[2]]
 @inline _read_scalar(arr, I::CartesianIndex{3}) = @inbounds arr[I[1], I[2], I[3]]
@@ -80,15 +93,15 @@ end
 @inline _write_scalar!(arr, I::CartesianIndex{3}, v) = (@inbounds arr[I[1], I[2], I[3]] = v; nothing)
 
 @inline function _read_vec(arr, I::CartesianIndex{1}, ::Val{C}, ::Type{FT}) where {C, FT}
-    return SVector{C, FT}(ntuple(a -> @inbounds(arr[I[1], a]), Val(C)))
+    return SVector{C, FT}(ntuple(@inline(a -> @inbounds(arr[I[1], a])), Val(C)))
 end
 
 @inline function _read_vec(arr, I::CartesianIndex{2}, ::Val{C}, ::Type{FT}) where {C, FT}
-    return SVector{C, FT}(ntuple(a -> @inbounds(arr[I[1], I[2], a]), Val(C)))
+    return SVector{C, FT}(ntuple(@inline(a -> @inbounds(arr[I[1], I[2], a])), Val(C)))
 end
 
 @inline function _read_vec(arr, I::CartesianIndex{3}, ::Val{C}, ::Type{FT}) where {C, FT}
-    return SVector{C, FT}(ntuple(a -> @inbounds(arr[I[1], I[2], I[3], a]), Val(C)))
+    return SVector{C, FT}(ntuple(@inline(a -> @inbounds(arr[I[1], I[2], I[3], a])), Val(C)))
 end
 
 @inline function _write_vec!(arr, I::CartesianIndex{1}, v::SVector{C}) where {C}
@@ -111,6 +124,10 @@ end
     end
     return nothing
 end
+
+@inline _write_vec_at!(arr, I::CartesianIndex{1}, a::Int, v) = (@inbounds arr[I[1], a] = v; nothing)
+@inline _write_vec_at!(arr, I::CartesianIndex{2}, a::Int, v) = (@inbounds arr[I[1], I[2], a] = v; nothing)
+@inline _write_vec_at!(arr, I::CartesianIndex{3}, a::Int, v) = (@inbounds arr[I[1], I[2], I[3], a] = v; nothing)
 
 @inline function _write_inplane_vec!(arr, I::CartesianIndex{1}, v::SVector{1})
     @inbounds arr[I[1], 1] = v[1]
@@ -137,18 +154,24 @@ end
 @inline function _read_grad_u(
         grad_u, I::CartesianIndex{1}, ::Val{1}, ::Val{C}, ::Type{FT}
     ) where {C, FT}
-    return SMatrix{1, C, FT, C}(ntuple(b -> @inbounds(grad_u[I[1], 1, b]), Val(C)))
+    return SMatrix{1, C, FT, C}(ntuple(@inline(b -> @inbounds(grad_u[I[1], 1, b])), Val(C)))
 end
 
 @inline function _read_grad_u(
         grad_u, I::CartesianIndex{2}, ::Val{2}, ::Val{C}, ::Type{FT}
     ) where {C, FT}
     return SMatrix{2, C, FT, 2 * C}(
-        ntuple(Val(2 * C)) do idx
-            α = mod1(idx, 2)
-            β = fld1(idx, 2)
-            @inbounds grad_u[I[1], I[2], α, β]
-        end,
+        ntuple(
+            (
+                @inline function (idx)
+
+                    α = mod1(idx, 2)
+                    β = fld1(idx, 2)
+                    return @inbounds grad_u[I[1], I[2], α, β]
+
+                end
+            ), Val(2 * C)
+        ),
     )
 end
 
@@ -156,11 +179,17 @@ end
         grad_u, I::CartesianIndex{3}, ::Val{3}, ::Val{C}, ::Type{FT}
     ) where {C, FT}
     return SMatrix{3, C, FT, 3 * C}(
-        ntuple(Val(3 * C)) do idx
-            α = mod1(idx, 3)
-            β = fld1(idx, 3)
-            @inbounds grad_u[I[1], I[2], I[3], α, β]
-        end,
+        ntuple(
+            (
+                @inline function (idx)
+
+                    α = mod1(idx, 3)
+                    β = fld1(idx, 3)
+                    return @inbounds grad_u[I[1], I[2], I[3], α, β]
+
+                end
+            ), Val(3 * C)
+        ),
     )
 end
 
@@ -194,39 +223,51 @@ end
 @inline function _fd_grad_u(u, I::CartesianIndex{1}, ::Val{C}, ::Type{FT}) where {C, FT}
     ix = I[1]
     return SMatrix{1, C, FT, C}(
-        ntuple(b -> FT(0.5) * @inbounds(u[ix + 1, b] - u[ix - 1, b]), Val(C)),
+        ntuple(@inline(b -> FT(0.5) * @inbounds(u[ix + 1, b] - u[ix - 1, b])), Val(C)),
     )
 end
 
 @inline function _fd_grad_u(u, I::CartesianIndex{2}, ::Val{C}, ::Type{FT}) where {C, FT}
     ix, iy = I[1], I[2]
     return SMatrix{2, C, FT, 2 * C}(
-        ntuple(Val(2 * C)) do idx
-            α = mod1(idx, 2)
-            β = fld1(idx, 2)
-            if α == 1
-                FT(0.5) * @inbounds(u[ix + 1, iy, β] - u[ix - 1, iy, β])
-            else
-                FT(0.5) * @inbounds(u[ix, iy + 1, β] - u[ix, iy - 1, β])
-            end
-        end,
+        ntuple(
+            (
+                @inline function (idx)
+
+                    α = mod1(idx, 2)
+                    β = fld1(idx, 2)
+                    return if α == 1
+                        FT(0.5) * @inbounds(u[ix + 1, iy, β] - u[ix - 1, iy, β])
+                    else
+                        FT(0.5) * @inbounds(u[ix, iy + 1, β] - u[ix, iy - 1, β])
+                    end
+
+                end
+            ), Val(2 * C)
+        ),
     )
 end
 
 @inline function _fd_grad_u(u, I::CartesianIndex{3}, ::Val{C}, ::Type{FT}) where {C, FT}
     ix, iy, iz = I[1], I[2], I[3]
     return SMatrix{3, C, FT, 3 * C}(
-        ntuple(Val(3 * C)) do idx
-            α = mod1(idx, 3)
-            β = fld1(idx, 3)
-            if α == 1
-                FT(0.5) * @inbounds(u[ix + 1, iy, iz, β] - u[ix - 1, iy, iz, β])
-            elseif α == 2
-                FT(0.5) * @inbounds(u[ix, iy + 1, iz, β] - u[ix, iy - 1, iz, β])
-            else
-                FT(0.5) * @inbounds(u[ix, iy, iz + 1, β] - u[ix, iy, iz - 1, β])
-            end
-        end,
+        ntuple(
+            (
+                @inline function (idx)
+
+                    α = mod1(idx, 3)
+                    β = fld1(idx, 3)
+                    return if α == 1
+                        FT(0.5) * @inbounds(u[ix + 1, iy, iz, β] - u[ix - 1, iy, iz, β])
+                    elseif α == 2
+                        FT(0.5) * @inbounds(u[ix, iy + 1, iz, β] - u[ix, iy - 1, iz, β])
+                    else
+                        FT(0.5) * @inbounds(u[ix, iy, iz + 1, β] - u[ix, iy, iz - 1, β])
+                    end
+
+                end
+            ), Val(3 * C)
+        ),
     )
 end
 
@@ -267,7 +308,7 @@ end
     _write_scalar!(p_arr, I, p)
     _write_inplane_vec!(u_arr, I, u_in)
 
-    u_full = SVector{C, FT}(ntuple(a -> a <= D ? @inbounds(u_in[a]) : zero(FT), Val(C)))
+    u_full = SVector{C, FT}(ntuple(@inline(a -> a <= D ? @inbounds(u_in[a]) : zero(FT)), Val(C)))
     z_vec = zero(SVector{C, FT})
     z_grad = zero(SMatrix{D, C, FT})
     f_star = collide_cell(
@@ -360,7 +401,7 @@ end
     rho = _read_scalar(rho_arr, I)
     u_full = _read_vec(u_arr, I, Val(C), FT)
     p = _read_scalar(p_arr, I)
-    g_u = _read_grad_u(grad_u, I, Val(D), Val(C), FT)
+    g_u = grad_u === nothing ? _fd_grad_u(u_arr, I, Val(C), FT) : _read_grad_u(grad_u, I, Val(D), Val(C), FT)
     F_vec = _resolve_force(forcing, I, origin, dx, halo, rho, u_full, zero(SVector{C, FT}), t, Val(C), FT)
     z_vec = zero(SVector{C, FT})
 
@@ -407,12 +448,14 @@ function step_hydro_cpu!(
         t::FT = zero(FT),
     ) where {Q, FT, C}
     xr = interior_range(grid, 1)
-    bufs = (f_dst, f_src, rho_arr, u_arr, p_arr, solid_mask)
-    cfg = (lat, coll, forcing, scheme, les, grid.origin, grid.dx, grid.halo, t)
+    F_arr = _forcing_array(forcing)
+    f_proxy = _forcing_proxy(forcing)
+    bufs = (f_dst, f_src, rho_arr, u_arr, p_arr, solid_mask, F_arr)
+    cfg = (lat, coll, f_proxy, scheme, les, grid.origin, grid.dx, grid.halo, t)
     @_cpu_batch for ix in xr
         _cell_pull_collide_hydro!(
             bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], CartesianIndex(ix),
-            cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], vc,
+            cfg[1], cfg[2], _reconstruct_forcing(cfg[3], bufs[7]), cfg[4], cfg[5], vc,
             bufs[6], cfg[6], cfg[7], cfg[8], cfg[9],
         )
     end
@@ -437,13 +480,16 @@ function step_hydro_cpu!(
     ) where {Q, FT, C}
     xr = interior_range(grid, 1)
     yr = interior_range(grid, 2)
-    bufs = (f_dst, f_src, rho_arr, u_arr, p_arr, solid_mask)
-    cfg = (lat, coll, forcing, scheme, les, grid.origin, grid.dx, grid.halo, t)
+    F_arr = _forcing_array(forcing)
+    f_proxy = _forcing_proxy(forcing)
+    bufs = (f_dst, f_src, rho_arr, u_arr, p_arr, solid_mask, F_arr)
+    cfg = (lat, coll, f_proxy, scheme, les, grid.origin, grid.dx, grid.halo, t)
     @_cpu_batch for iy in yr
+        f_eff = _reconstruct_forcing(cfg[3], bufs[7])
         for ix in xr
             _cell_pull_collide_hydro!(
                 bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], CartesianIndex(ix, iy),
-                cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], vc,
+                cfg[1], cfg[2], f_eff, cfg[4], cfg[5], vc,
                 bufs[6], cfg[6], cfg[7], cfg[8], cfg[9],
             )
         end
@@ -471,15 +517,18 @@ function step_hydro_cpu!(
     Ny = grid.N[2]
     Nz = grid.N[3]
     h = grid.halo
-    bufs = (f_dst, f_src, rho_arr, u_arr, p_arr, solid_mask)
-    cfg = (lat, coll, forcing, scheme, les, grid.origin, grid.dx, h, t)
+    F_arr = _forcing_array(forcing)
+    f_proxy = _forcing_proxy(forcing)
+    bufs = (f_dst, f_src, rho_arr, u_arr, p_arr, solid_mask, F_arr)
+    cfg = (lat, coll, f_proxy, scheme, les, grid.origin, grid.dx, h, t)
     @_cpu_batch for lin_yz in 1:(Ny * Nz)
+        f_eff = _reconstruct_forcing(cfg[3], bufs[7])
         iy = h + mod1(lin_yz, Ny)
         iz = h + fld1(lin_yz, Ny)
         for ix in xr
             _cell_pull_collide_hydro!(
                 bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], CartesianIndex(ix, iy, iz),
-                cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], vc,
+                cfg[1], cfg[2], f_eff, cfg[4], cfg[5], vc,
                 bufs[6], cfg[6], cfg[7], cfg[8], cfg[9],
             )
         end
@@ -501,12 +550,14 @@ function hrr_pull_moments_hydro_cpu!(
         t::FT = zero(FT),
     ) where {Q, FT, C}
     xr = interior_range(grid, 1)
-    bufs = (f_dst, f_src, rho_arr, u_arr, p_arr, solid_mask)
-    cfg = (lat, forcing, grid.origin, grid.dx, grid.halo, t)
+    F_arr = _forcing_array(forcing)
+    f_proxy = _forcing_proxy(forcing)
+    bufs = (f_dst, f_src, rho_arr, u_arr, p_arr, solid_mask, F_arr)
+    cfg = (lat, f_proxy, grid.origin, grid.dx, grid.halo, t)
     @_cpu_batch for ix in xr
         _cell_hrr_pull_moments_hydro!(
             bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], CartesianIndex(ix),
-            cfg[1], cfg[2], vc, bufs[6], cfg[3], cfg[4], cfg[5], cfg[6],
+            cfg[1], _reconstruct_forcing(cfg[2], bufs[7]), vc, bufs[6], cfg[3], cfg[4], cfg[5], cfg[6],
         )
     end
     return nothing
@@ -527,13 +578,16 @@ function hrr_pull_moments_hydro_cpu!(
     ) where {Q, FT, C}
     xr = interior_range(grid, 1)
     yr = interior_range(grid, 2)
-    bufs = (f_dst, f_src, rho_arr, u_arr, p_arr, solid_mask)
-    cfg = (lat, forcing, grid.origin, grid.dx, grid.halo, t)
+    F_arr = _forcing_array(forcing)
+    f_proxy = _forcing_proxy(forcing)
+    bufs = (f_dst, f_src, rho_arr, u_arr, p_arr, solid_mask, F_arr)
+    cfg = (lat, f_proxy, grid.origin, grid.dx, grid.halo, t)
     @_cpu_batch for iy in yr
+        f_eff = _reconstruct_forcing(cfg[2], bufs[7])
         for ix in xr
             _cell_hrr_pull_moments_hydro!(
                 bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], CartesianIndex(ix, iy),
-                cfg[1], cfg[2], vc, bufs[6], cfg[3], cfg[4], cfg[5], cfg[6],
+                cfg[1], f_eff, vc, bufs[6], cfg[3], cfg[4], cfg[5], cfg[6],
             )
         end
     end
@@ -557,15 +611,18 @@ function hrr_pull_moments_hydro_cpu!(
     Ny = grid.N[2]
     Nz = grid.N[3]
     h = grid.halo
-    bufs = (f_dst, f_src, rho_arr, u_arr, p_arr, solid_mask)
-    cfg = (lat, forcing, grid.origin, grid.dx, h, t)
+    F_arr = _forcing_array(forcing)
+    f_proxy = _forcing_proxy(forcing)
+    bufs = (f_dst, f_src, rho_arr, u_arr, p_arr, solid_mask, F_arr)
+    cfg = (lat, f_proxy, grid.origin, grid.dx, h, t)
     @_cpu_batch for lin_yz in 1:(Ny * Nz)
+        f_eff = _reconstruct_forcing(cfg[2], bufs[7])
         iy = h + mod1(lin_yz, Ny)
         iz = h + fld1(lin_yz, Ny)
         for ix in xr
             _cell_hrr_pull_moments_hydro!(
                 bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], CartesianIndex(ix, iy, iz),
-                cfg[1], cfg[2], vc, bufs[6], cfg[3], cfg[4], cfg[5], cfg[6],
+                cfg[1], f_eff, vc, bufs[6], cfg[3], cfg[4], cfg[5], cfg[6],
             )
         end
     end
@@ -629,12 +686,14 @@ function hrr_collide_hydro_cpu!(
         t::FT = zero(FT),
     ) where {Q, FT, C}
     xr = interior_range(grid, 1)
-    bufs = (f_dst, rho_arr, u_arr, p_arr, grad_u, solid_mask)
-    cfg = (lat, coll, forcing, scheme, les, grid.origin, grid.dx, grid.halo, t)
+    F_arr = _forcing_array(forcing)
+    f_proxy = _forcing_proxy(forcing)
+    bufs = (f_dst, rho_arr, u_arr, p_arr, grad_u, solid_mask, F_arr)
+    cfg = (lat, coll, f_proxy, scheme, les, grid.origin, grid.dx, grid.halo, t)
     @_cpu_batch for ix in xr
         _cell_hrr_collide_hydro!(
             bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], CartesianIndex(ix),
-            cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], vc,
+            cfg[1], cfg[2], _reconstruct_forcing(cfg[3], bufs[7]), cfg[4], cfg[5], vc,
             bufs[6], cfg[6], cfg[7], cfg[8], cfg[9],
         )
     end
@@ -659,13 +718,16 @@ function hrr_collide_hydro_cpu!(
     ) where {Q, FT, C}
     xr = interior_range(grid, 1)
     yr = interior_range(grid, 2)
-    bufs = (f_dst, rho_arr, u_arr, p_arr, grad_u, solid_mask)
-    cfg = (lat, coll, forcing, scheme, les, grid.origin, grid.dx, grid.halo, t)
+    F_arr = _forcing_array(forcing)
+    f_proxy = _forcing_proxy(forcing)
+    bufs = (f_dst, rho_arr, u_arr, p_arr, grad_u, solid_mask, F_arr)
+    cfg = (lat, coll, f_proxy, scheme, les, grid.origin, grid.dx, grid.halo, t)
     @_cpu_batch for iy in yr
+        f_eff = _reconstruct_forcing(cfg[3], bufs[7])
         for ix in xr
             _cell_hrr_collide_hydro!(
                 bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], CartesianIndex(ix, iy),
-                cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], vc,
+                cfg[1], cfg[2], f_eff, cfg[4], cfg[5], vc,
                 bufs[6], cfg[6], cfg[7], cfg[8], cfg[9],
             )
         end
@@ -693,15 +755,18 @@ function hrr_collide_hydro_cpu!(
     Ny = grid.N[2]
     Nz = grid.N[3]
     h = grid.halo
-    bufs = (f_dst, rho_arr, u_arr, p_arr, grad_u, solid_mask)
-    cfg = (lat, coll, forcing, scheme, les, grid.origin, grid.dx, h, t)
+    F_arr = _forcing_array(forcing)
+    f_proxy = _forcing_proxy(forcing)
+    bufs = (f_dst, rho_arr, u_arr, p_arr, grad_u, solid_mask, F_arr)
+    cfg = (lat, coll, f_proxy, scheme, les, grid.origin, grid.dx, h, t)
     @_cpu_batch for lin_yz in 1:(Ny * Nz)
+        f_eff = _reconstruct_forcing(cfg[3], bufs[7])
         iy = h + mod1(lin_yz, Ny)
         iz = h + fld1(lin_yz, Ny)
         for ix in xr
             _cell_hrr_collide_hydro!(
                 bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], CartesianIndex(ix, iy, iz),
-                cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], vc,
+                cfg[1], cfg[2], f_eff, cfg[4], cfg[5], vc,
                 bufs[6], cfg[6], cfg[7], cfg[8], cfg[9],
             )
         end

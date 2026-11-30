@@ -1,8 +1,9 @@
 module Boundaries
 
 using Adapt: Adapt, @adapt_structure
-using KernelAbstractions: @Const, @index, @kernel, CPU, KernelAbstractions, synchronize
+using KernelAbstractions: @Const, @index, @kernel, CPU, KernelAbstractions
 using StaticArrays: SMatrix, SVector
+using ..BackendServices: _launch_ka, _launch_ka_wg, _sync_cpu_ka!
 using ..CompressibleConfig: CompressibleParams
 using ..Equilibrium:
     compute_energy_flux_and_tensor,
@@ -18,7 +19,7 @@ using ..Equilibrium:
     vectorial_total_energy
 using ..Grids: UniformGrid, cell_coord
 using ..LatticeGLM: equilibrium_magnetic_glm
-using ..Lattices: VelocitySet, hermite2
+using ..Lattices: VelocitySet, _gpu_lat, hermite2
 using ..TimerUtils: @_cpu_batch, @_fma
 
 export AbstractDomainBC,

@@ -1,8 +1,9 @@
 module Bouzidi
 
 using Adapt: Adapt
-using KernelAbstractions: KernelAbstractions, @Const, @index, @kernel, synchronize
+using KernelAbstractions: KernelAbstractions, @Const, @index, @kernel
 using StaticArrays: SVector
+using ..BackendServices: _launch_ka, _sync_cpu_ka!
 using ..CompressibleConfig: CompressibleParams
 using ..DistributedDomain: exchange_halos!, global_reduce
 using ..Distributions: StateBundle
@@ -14,7 +15,7 @@ using ..Equilibrium:
     vectorial_total_energy
 using ..FieldSplitting: AbstractBackgroundField, evaluate_B0, has_field_splitting
 using ..Grids: UniformGrid, interior_ranges
-using ..Lattices: VelocitySet
+using ..Lattices: VelocitySet, _gpu_lat
 using ..Obstacles:
     AbstractObstacle,
     UnionObstacle,

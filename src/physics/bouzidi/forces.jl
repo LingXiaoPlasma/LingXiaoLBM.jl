@@ -31,8 +31,8 @@ function _extract_active_host_arrays(sim)
 end
 
 @inline function _eval_link_f_in(
-        f_h::Array{FT},
-        rho_h::Array{FT},
+        f_h::AbstractArray{FT},
+        rho_h::AbstractArray{FT},
         links::BoundaryLinkList{D, C, FT},
         lat::VelocitySet{D, Q, FT},
         mode_code::Int,
@@ -77,20 +77,24 @@ end
         split_b0::Bool,
     ) where {D, C, FT}
     return SVector{C, FT}(
-        ntuple(Val(C)) do a
-            tension = split_b0 ?
-                ((B0[a] + B1[a]) * b1_ds + B1[a] * b0_ds) :
-                (B1[a] * b1_ds)
-            inv_mu0 * (tension - (a <= D ? half_bsq * dS[a] : zero(FT)))
-        end,
+        ntuple(
+            (
+                @inline function (a)
+                    tension = split_b0 ?
+                        ((B0[a] + B1[a]) * b1_ds + B1[a] * b0_ds) :
+                        (B1[a] * b1_ds)
+                    return inv_mu0 * (tension - (a <= D ? half_bsq * dS[a] : zero(FT)))
+                end
+            ), Val(C)
+        ),
     )
 end
 
 @inline function _link_force_lattice(
-        f_h::Array{FT},
-        rho_h::Array{FT},
-        B_h::Array{FT},
-        B0_h::Array{FT},
+        f_h::AbstractArray{FT},
+        rho_h::AbstractArray{FT},
+        B_h::AbstractArray{FT},
+        B0_h::AbstractArray{FT},
         links::BoundaryLinkList{D, C, FT},
         lat::VelocitySet{D, Q, FT},
         inv_mu0::FT,
@@ -106,22 +110,26 @@ end
         i = links.dir_i[l]
         sf = links.fluid_idx[l]
         F_lat = SVector{C, FT}(
-            ntuple(Val(C)) do a
-                uw_a = links.wall_u[l, a]
-                if a <= D
-                    ca = FT(lat.c[a, i])
-                    (ca - uw_a) * f_f + (ca + uw_a) * f_in
-                else
-                    -uw_a * (f_f - f_in)
-                end
-            end,
+            ntuple(
+                (
+                    @inline function (a)
+                        uw_a = links.wall_u[l, a]
+                        if a <= D
+                            ca = FT(lat.c[a, i])
+                            (ca - uw_a) * f_f + (ca + uw_a) * f_in
+                        else
+                            -uw_a * (f_f - f_in)
+                        end
+                    end
+                ), Val(C)
+            ),
         )
         if !has_mhd || include_maxwell
             return F_lat
         else
-            B1 = SVector{C, FT}(ntuple(a -> B_h[sf + (a - 1) * n_sp], Val(C)))
+            B1 = SVector{C, FT}(ntuple(@inline(a -> B_h[sf + (a - 1) * n_sp]), Val(C)))
             B0 = split_b0 ?
-                SVector{C, FT}(ntuple(a -> B0_h[sf + (a - 1) * n_sp], Val(C))) :
+                SVector{C, FT}(ntuple(@inline(a -> B0_h[sf + (a - 1) * n_sp]), Val(C))) :
                 zero(SVector{C, FT})
             b_sq_pert = sum(abs2, B1)
             if split_b0
@@ -129,7 +137,7 @@ end
                     b_sq_pert = @_fma(FT(2) * B0[a], B1[a], b_sq_pert)
                 end
             end
-            dS = SVector{D, FT}(ntuple(d -> -FT(2) * lat.w[i] * lat.inv_cs2 * FT(lat.c[d, i]), Val(D)))
+            dS = SVector{D, FT}(ntuple(@inline(d -> -FT(2) * lat.w[i] * lat.inv_cs2 * FT(lat.c[d, i])), Val(D)))
             b1_dot_acc = zero(FT)
             b0_dot_acc = zero(FT)
             for d in 1:D
@@ -168,12 +176,12 @@ function _sync_force_halos!(sim)
     return nothing
 end
 
-function _link_force_vectorial_lattice(
-        f_h::Array{FT},
-        rho_h::Array{FT},
-        p_h::Array{FT},
-        B_h::Array{FT},
-        B0_h::Array{FT},
+@inline function _link_force_vectorial_lattice(
+        f_h::AbstractArray{FT},
+        rho_h::AbstractArray{FT},
+        p_h::AbstractArray{FT},
+        B_h::AbstractArray{FT},
+        B0_h::AbstractArray{FT},
         links::BoundaryLinkList{D, C, FT},
         lat::VelocitySet{D, Q, FT},
         cparams::CompressibleParams{D, C, FT, HasMHD, SplitB0},
@@ -195,9 +203,9 @@ function _link_force_vectorial_lattice(
         q_val = links.q[l]
         vup = links.is_valid_up[l]
 
-        B1 = has_mhd ? SVector{C, FT}(ntuple(a -> B_h[sf + (a - 1) * n_sp], Val(C))) : zero(SVector{C, FT})
-        B0 = (has_mhd && split_b0) ? SVector{C, FT}(ntuple(a -> B0_h[sf + (a - 1) * n_sp], Val(C))) : zero(SVector{C, FT})
-        u_w = SVector{C, FT}(ntuple(a -> links.wall_u[l, a], Val(C)))
+        B1 = has_mhd ? SVector{C, FT}(ntuple(@inline(a -> B_h[sf + (a - 1) * n_sp]), Val(C))) : zero(SVector{C, FT})
+        B0 = (has_mhd && split_b0) ? SVector{C, FT}(ntuple(@inline(a -> B0_h[sf + (a - 1) * n_sp]), Val(C))) : zero(SVector{C, FT})
+        u_w = SVector{C, FT}(ntuple(@inline(a -> links.wall_u[l, a]), Val(C)))
 
         F_lat = if links.hydro_kind[l] == HYDRO_RESERVOIR
             rho_r = links.wall_rho[l]
@@ -211,13 +219,17 @@ function _link_force_vectorial_lattice(
             f_in_1 = equilibrium_vectorial(lat, oi, 1, U_r, F_r)
             dm_flux_r = f_f_1 - f_in_1
             SVector{C, FT}(
-                ntuple(Val(C)) do a
-                    m = 1 + a
-                    col_fm = (i - 1 + Q * (m - 1)) * n_sp
-                    f_fa = f_h[sf + col_fm]
-                    f_ina = equilibrium_vectorial(lat, oi, m, U_r, F_r)
-                    (f_fa - f_ina) - u_w[a] * dm_flux_r
-                end,
+                ntuple(
+                    (
+                        @inline function (a)
+                            m = 1 + a
+                            col_fm = (i - 1 + Q * (m - 1)) * n_sp
+                            f_fa = f_h[sf + col_fm]
+                            f_ina = equilibrium_vectorial(lat, oi, m, U_r, F_r)
+                            (f_fa - f_ina) - u_w[a] * dm_flux_r
+                        end
+                    ), Val(C)
+                ),
             )
         else
             rho_f = max(rho_h[sf], cparams.rho_floor)
@@ -243,17 +255,21 @@ function _link_force_vectorial_lattice(
             two_w = FT(2) * lat.w[i]
 
             SVector{C, FT}(
-                ntuple(Val(C)) do a
-                    m = 1 + a
-                    col_fm = (i - 1 + Q * (m - 1)) * n_sp
-                    col_om = (oi - 1 + Q * (m - 1)) * n_sp
-                    f_fa = f_h[sf + col_fm]
-                    f_ina = _curved_abb(
-                        f_fa, f_h[sff + col_fm], f_h[sf + col_om],
-                        two_w * m_Bw[a], q_val, vup, use_curved,
-                    )
-                    (f_fa - f_ina) - u_w[a] * dm_flux_w
-                end,
+                ntuple(
+                    (
+                        @inline function (a)
+                            m = 1 + a
+                            col_fm = (i - 1 + Q * (m - 1)) * n_sp
+                            col_om = (oi - 1 + Q * (m - 1)) * n_sp
+                            f_fa = f_h[sf + col_fm]
+                            f_ina = _curved_abb(
+                                f_fa, f_h[sff + col_fm], f_h[sf + col_om],
+                                two_w * m_Bw[a], q_val, vup, use_curved,
+                            )
+                            (f_fa - f_ina) - u_w[a] * dm_flux_w
+                        end
+                    ), Val(C)
+                ),
             )
         end
 
@@ -266,7 +282,7 @@ function _link_force_vectorial_lattice(
                     b_sq_pert = @_fma(FT(2) * B0[a], B1[a], b_sq_pert)
                 end
             end
-            dS = SVector{D, FT}(ntuple(d -> -FT(2) * lat.w[i] * lat.inv_cs2 * FT(lat.c[d, i]), Val(D)))
+            dS = SVector{D, FT}(ntuple(@inline(d -> -FT(2) * lat.w[i] * lat.inv_cs2 * FT(lat.c[d, i])), Val(D)))
             b1_dot_acc = zero(FT)
             b0_dot_acc = zero(FT)
             for d in 1:D
@@ -284,6 +300,247 @@ function _link_force_vectorial_lattice(
     end
 end
 
+@kernel function _bouzidi_force_links_kernel!(
+        out,
+        @Const(f_arr),
+        @Const(rho_arr),
+        @Const(B_arr),
+        @Const(B0_arr),
+        links::BoundaryLinkList{D, C, FT},
+        lat::VelocitySet{D, Q, FT},
+        inv_mu0::FT,
+        mode_code::Int,
+        has_mhd::Bool,
+        split_b0::Bool,
+        include_maxwell::Bool,
+        target_id::Int,
+    ) where {D, Q, C, FT}
+    l = @index(Global)
+    @inbounds if target_id == 0 || links.obstacle_id[l] == target_id
+        Fl = _link_force_lattice(
+            f_arr, rho_arr, B_arr, B0_arr, links, lat, inv_mu0, mode_code,
+            has_mhd, split_b0, include_maxwell, l,
+        )
+        for a in 1:C
+            out[l, a] = Fl[a]
+        end
+    else
+        for a in 1:C
+            out[l, a] = zero(FT)
+        end
+    end
+end
+
+@kernel function _bouzidi_force_vectorial_links_kernel!(
+        out,
+        @Const(f_arr),
+        @Const(rho_arr),
+        @Const(p_arr),
+        @Const(B_arr),
+        @Const(B0_arr),
+        links::BoundaryLinkList{D, C, FT},
+        lat::VelocitySet{D, Q, FT},
+        cparams::CompressibleParams{D, C, FT},
+        inv_mu0::FT,
+        mode_code::Int,
+        has_mhd::Bool,
+        split_b0::Bool,
+        include_maxwell::Bool,
+        target_id::Int,
+    ) where {D, Q, C, FT}
+    l = @index(Global)
+    @inbounds if target_id == 0 || links.obstacle_id[l] == target_id
+        Fl = _link_force_vectorial_lattice(
+            f_arr, rho_arr, p_arr, B_arr, B0_arr, links, lat, cparams, inv_mu0, mode_code,
+            has_mhd, split_b0, include_maxwell, l,
+        )
+        for a in 1:C
+            out[l, a] = Fl[a]
+        end
+    else
+        for a in 1:C
+            out[l, a] = zero(FT)
+        end
+    end
+end
+
+@kernel function _bouzidi_force_transverse_kernel!(
+        out,
+        @Const(phi_arr),
+        @Const(rho_arr),
+        links_t::BoundaryLinkList{D, C, FT},
+        lat_t::VelocitySet{D, Qt, FT},
+        a_comp::Int,
+        use_curved::Bool,
+        target_id::Int,
+    ) where {D, Qt, C, FT}
+    l = @index(Global)
+    @inbounds if target_id == 0 || links_t.obstacle_id[l] == target_id
+        n_sp = links_t.n_spatial
+        sf = links_t.fluid_idx[l]
+        sff = links_t.upstream_idx[l]
+        k = links_t.dir_i[l]
+        ok = links_t.opp_i[l]
+        q = links_t.q[l]
+        vup = links_t.is_valid_up[l]
+        k_off = (k - 1) * n_sp
+        ok_off = (ok - 1) * n_sp
+        rho_f = rho_arr[sf]
+        p_f = phi_arr[sf + k_off]
+        p_ff = phi_arr[sff + k_off]
+        p_fo = phi_arr[sf + ok_off]
+        psi_sym = FT(2) * lat_t.w[k] * rho_f * links_t.wall_u[l, a_comp]
+        p_in = _curved_abb(p_f, p_ff, p_fo, psi_sym, q, vup, use_curved)
+        out[l] = p_f - p_in
+    else
+        out[l] = zero(FT)
+    end
+end
+
+@kernel function _bouzidi_torque2d_links_kernel!(
+        out,
+        @Const(f_arr),
+        @Const(rho_arr),
+        @Const(B_arr),
+        @Const(B0_arr),
+        links::BoundaryLinkList{2, C, FT},
+        lat::VelocitySet{2, Q, FT},
+        inv_mu0::FT,
+        mode_code::Int,
+        has_mhd::Bool,
+        split_b0::Bool,
+        include_maxwell::Bool,
+        target_id::Int,
+        c_vec::SVector{2, FT},
+        lever_scale::FT,
+    ) where {Q, C, FT}
+    l = @index(Global)
+    @inbounds if target_id == 0 || links.obstacle_id[l] == target_id
+        Fl = _link_force_lattice(
+            f_arr, rho_arr, B_arr, B0_arr, links, lat, inv_mu0, mode_code,
+            has_mhd, split_b0, include_maxwell, l,
+        )
+        rx = (links.cut_pos[l, 1] - c_vec[1]) * lever_scale
+        ry = (links.cut_pos[l, 2] - c_vec[2]) * lever_scale
+        out[l] = rx * Fl[2] - ry * Fl[1]
+    else
+        out[l] = zero(FT)
+    end
+end
+
+@kernel function _bouzidi_torque2d_vectorial_links_kernel!(
+        out,
+        @Const(f_arr),
+        @Const(rho_arr),
+        @Const(p_arr),
+        @Const(B_arr),
+        @Const(B0_arr),
+        links::BoundaryLinkList{2, C, FT},
+        lat::VelocitySet{2, Q, FT},
+        cparams::CompressibleParams{2, C, FT},
+        inv_mu0::FT,
+        mode_code::Int,
+        has_mhd::Bool,
+        split_b0::Bool,
+        include_maxwell::Bool,
+        target_id::Int,
+        c_vec::SVector{2, FT},
+        lever_scale::FT,
+    ) where {Q, C, FT}
+    l = @index(Global)
+    @inbounds if target_id == 0 || links.obstacle_id[l] == target_id
+        Fl = _link_force_vectorial_lattice(
+            f_arr, rho_arr, p_arr, B_arr, B0_arr, links, lat, cparams, inv_mu0, mode_code,
+            has_mhd, split_b0, include_maxwell, l,
+        )
+        rx = (links.cut_pos[l, 1] - c_vec[1]) * lever_scale
+        ry = (links.cut_pos[l, 2] - c_vec[2]) * lever_scale
+        out[l] = rx * Fl[2] - ry * Fl[1]
+    else
+        out[l] = zero(FT)
+    end
+end
+
+@kernel function _bouzidi_torque3d_links_kernel!(
+        out,
+        @Const(f_arr),
+        @Const(rho_arr),
+        @Const(B_arr),
+        @Const(B0_arr),
+        links::BoundaryLinkList{3, C, FT},
+        lat::VelocitySet{3, Q, FT},
+        inv_mu0::FT,
+        mode_code::Int,
+        has_mhd::Bool,
+        split_b0::Bool,
+        include_maxwell::Bool,
+        target_id::Int,
+        c_vec::SVector{3, FT},
+        lever_scale::FT,
+    ) where {Q, C, FT}
+    l = @index(Global)
+    @inbounds if target_id == 0 || links.obstacle_id[l] == target_id
+        Fl = _link_force_lattice(
+            f_arr, rho_arr, B_arr, B0_arr, links, lat, inv_mu0, mode_code,
+            has_mhd, split_b0, include_maxwell, l,
+        )
+        rx = (links.cut_pos[l, 1] - c_vec[1]) * lever_scale
+        ry = (links.cut_pos[l, 2] - c_vec[2]) * lever_scale
+        rz = (links.cut_pos[l, 3] - c_vec[3]) * lever_scale
+        fx = Fl[1]
+        fy = Fl[2]
+        fz = C >= 3 ? Fl[3] : zero(FT)
+        out[l, 1] = ry * fz - rz * fy
+        out[l, 2] = rz * fx - rx * fz
+        out[l, 3] = rx * fy - ry * fx
+    else
+        out[l, 1] = zero(FT)
+        out[l, 2] = zero(FT)
+        out[l, 3] = zero(FT)
+    end
+end
+
+@kernel function _bouzidi_torque3d_vectorial_links_kernel!(
+        out,
+        @Const(f_arr),
+        @Const(rho_arr),
+        @Const(p_arr),
+        @Const(B_arr),
+        @Const(B0_arr),
+        links::BoundaryLinkList{3, C, FT},
+        lat::VelocitySet{3, Q, FT},
+        cparams::CompressibleParams{3, C, FT},
+        inv_mu0::FT,
+        mode_code::Int,
+        has_mhd::Bool,
+        split_b0::Bool,
+        include_maxwell::Bool,
+        target_id::Int,
+        c_vec::SVector{3, FT},
+        lever_scale::FT,
+    ) where {Q, C, FT}
+    l = @index(Global)
+    @inbounds if target_id == 0 || links.obstacle_id[l] == target_id
+        Fl = _link_force_vectorial_lattice(
+            f_arr, rho_arr, p_arr, B_arr, B0_arr, links, lat, cparams, inv_mu0, mode_code,
+            has_mhd, split_b0, include_maxwell, l,
+        )
+        rx = (links.cut_pos[l, 1] - c_vec[1]) * lever_scale
+        ry = (links.cut_pos[l, 2] - c_vec[2]) * lever_scale
+        rz = (links.cut_pos[l, 3] - c_vec[3]) * lever_scale
+        fx = Fl[1]
+        fy = Fl[2]
+        fz = C >= 3 ? Fl[3] : zero(FT)
+        out[l, 1] = ry * fz - rz * fy
+        out[l, 2] = rz * fx - rx * fz
+        out[l, 3] = rx * fy - ry * fx
+    else
+        out[l, 1] = zero(FT)
+        out[l, 2] = zero(FT)
+        out[l, 3] = zero(FT)
+    end
+end
+
 function _compute_obstacle_force_bundle(
         sim,
         obs::ObstacleBundle{D, C, FT},
@@ -293,64 +550,113 @@ function _compute_obstacle_force_bundle(
         reduce_comm,
     ) where {D, C, FT}
     _sync_force_halos!(sim)
-    f_h, phi_tup, rho_h, B_h, B0_h = _extract_active_host_arrays(sim)
-    is_vec = ndims(f_h) == D + 2
-    p_h = is_vec ? (sim.state.fields.p isa Array ? sim.state.fields.p : Array(sim.state.fields.p)) : FT[]
+    f_active = sim.parity ? sim.state.f.b : sim.state.f.a
+    fields = sim.state.fields
+    is_vec = ndims(f_active) == D + 2
     cparams = sim.comp_params
     links = obs.links_f
     lat = sim.lattice
     mode_code = _mode_to_int(obs.mode)
-    has_mhd = !isempty(B_h)
-    split_b0 = !isempty(B0_h)
+    has_mhd = !isempty(fields.B)
+    split_b0 = !isempty(fields.B0)
     inv_mu0 = sim.inv_mu0
     target_id = obstacle_id === nothing ? 0 : Int(obstacle_id)
-    links_h_f = _to_host_links(links)
-    F_tot = zero(SVector{C, FT})
-    @inbounds for l in 1:links_h_f.n_links
-        if target_id == 0 || links_h_f.obstacle_id[l] == target_id
-            F_tot += if is_vec
-                _link_force_vectorial_lattice(
-                    f_h, rho_h, p_h, B_h, B0_h, links_h_f, lat, cparams, inv_mu0, mode_code,
-                    has_mhd, split_b0, include_maxwell, l,
-                )
-            else
-                _link_force_lattice(
-                    f_h, rho_h, B_h, B0_h, links_h_f, lat, inv_mu0, mode_code,
-                    has_mhd, split_b0, include_maxwell, l,
-                )
-            end
-        end
-    end
 
-    if !is_vec && C > D && obs.links_t !== nothing && !isempty(phi_tup)
-        links_t_h = _to_host_links(obs.links_t)
-        lat_t = sim.transverse_lattice
-        use_curved = mode_code != MODE_BOUNCE_BACK
-        n_sp = links_t_h.n_spatial
-        @inbounds for l in 1:links_t_h.n_links
-            if target_id == 0 || links_t_h.obstacle_id[l] == target_id
-                sf = links_t_h.fluid_idx[l]
-                sff = links_t_h.upstream_idx[l]
-                k = links_t_h.dir_i[l]
-                ok = links_t_h.opp_i[l]
-                q = links_t_h.q[l]
-                vup = links_t_h.is_valid_up[l]
-                k_off = (k - 1) * n_sp
-                ok_off = (ok - 1) * n_sp
-                rho_f = rho_h[sf]
-                for m in 1:(C - D)
-                    phi_arr = phi_tup[m]
-                    a_comp = D + m
-                    p_f = phi_arr[sf + k_off]
-                    p_ff = phi_arr[sff + k_off]
-                    p_fo = phi_arr[sf + ok_off]
-                    psi_sym = FT(2) * lat_t.w[k] * rho_f * links_t_h.wall_u[l, a_comp]
-                    p_in = _curved_abb(p_f, p_ff, p_fo, psi_sym, q, vup, use_curved)
-                    # Outward transverse momentum exchange along cut link: shear flux across wall is proportional to phi_f - phi_in
-                    F_tot = Base.setindex(F_tot, F_tot[a_comp] + (p_f - p_in), a_comp)
+    F_tot = if f_active isa Array
+        f_h, phi_tup, rho_h, B_h, B0_h = _extract_active_host_arrays(sim)
+        p_h = is_vec ? _as_host(fields.p) : FT[]
+        links_h_f = _to_host_links(links)
+        acc = zero(SVector{C, FT})
+        @inbounds for l in 1:links_h_f.n_links
+            if target_id == 0 || links_h_f.obstacle_id[l] == target_id
+                acc += if is_vec
+                    _link_force_vectorial_lattice(
+                        f_h, rho_h, p_h, B_h, B0_h, links_h_f, lat, cparams, inv_mu0, mode_code,
+                        has_mhd, split_b0, include_maxwell, l,
+                    )
+                else
+                    _link_force_lattice(
+                        f_h, rho_h, B_h, B0_h, links_h_f, lat, inv_mu0, mode_code,
+                        has_mhd, split_b0, include_maxwell, l,
+                    )
                 end
             end
         end
+
+        if !is_vec && C > D && obs.links_t !== nothing && !isempty(phi_tup)
+            links_t_h = _to_host_links(obs.links_t)
+            lat_t = sim.transverse_lattice
+            use_curved = mode_code != MODE_BOUNCE_BACK
+            n_sp = links_t_h.n_spatial
+            @inbounds for l in 1:links_t_h.n_links
+                if target_id == 0 || links_t_h.obstacle_id[l] == target_id
+                    sf = links_t_h.fluid_idx[l]
+                    sff = links_t_h.upstream_idx[l]
+                    k = links_t_h.dir_i[l]
+                    ok = links_t_h.opp_i[l]
+                    q = links_t_h.q[l]
+                    vup = links_t_h.is_valid_up[l]
+                    k_off = (k - 1) * n_sp
+                    ok_off = (ok - 1) * n_sp
+                    rho_f = rho_h[sf]
+                    for m in 1:(C - D)
+                        phi_arr = phi_tup[m]
+                        a_comp = D + m
+                        p_f = phi_arr[sf + k_off]
+                        p_ff = phi_arr[sff + k_off]
+                        p_fo = phi_arr[sf + ok_off]
+                        psi_sym = FT(2) * lat_t.w[k] * rho_f * links_t_h.wall_u[l, a_comp]
+                        p_in = _curved_abb(p_f, p_ff, p_fo, psi_sym, q, vup, use_curved)
+                        acc = Base.setindex(acc, acc[a_comp] + (p_f - p_in), a_comp)
+                    end
+                end
+            end
+        end
+        acc
+    else
+        acc = zero(SVector{C, FT})
+        if links.n_links > 0
+            lat_k = _gpu_lat(sim.backend, lat)
+            buf = KernelAbstractions.zeros(sim.backend, FT, links.n_links, C)
+            if is_vec
+                k = _launch_ka(_bouzidi_force_vectorial_links_kernel!, sim.backend, Val(1))
+                k(
+                    buf, f_active, fields.rho, fields.p, fields.B, fields.B0, links, lat_k, cparams,
+                    inv_mu0, mode_code, has_mhd, split_b0, include_maxwell, target_id;
+                    ndrange = links.n_links,
+                )
+            else
+                k = _launch_ka(_bouzidi_force_links_kernel!, sim.backend, Val(1))
+                k(
+                    buf, f_active, fields.rho, fields.B, fields.B0, links, lat_k, inv_mu0, mode_code,
+                    has_mhd, split_b0, include_maxwell, target_id;
+                    ndrange = links.n_links,
+                )
+            end
+            _sync_cpu_ka!(sim.backend)
+            row = Array(sum(buf; dims = 1))
+            acc = SVector{C, FT}(ntuple(@inline(a -> @inbounds(row[1, a])), Val(C)))
+        end
+
+        if !is_vec && C > D && obs.links_t !== nothing && sim.state.phi !== nothing && obs.links_t.n_links > 0
+            links_t = obs.links_t
+            lat_tk = _gpu_lat(sim.backend, sim.transverse_lattice)
+            use_curved = mode_code != MODE_BOUNCE_BACK
+            buf_t = KernelAbstractions.zeros(sim.backend, FT, links_t.n_links)
+            kt = _launch_ka(_bouzidi_force_transverse_kernel!, sim.backend, Val(1))
+            phi = sim.state.phi
+            for m in 1:(C - D)
+                phi_arr = sim.parity ? phi[m].b : phi[m].a
+                a_comp = D + m
+                kt(
+                    buf_t, phi_arr, fields.rho, links_t, lat_tk, a_comp, use_curved, target_id;
+                    ndrange = links_t.n_links,
+                )
+                _sync_cpu_ka!(sim.backend)
+                acc = Base.setindex(acc, acc[a_comp] + sum(buf_t), a_comp)
+            end
+        end
+        acc
     end
 
     F_scaled = F_tot * _force_scale_factor(sim, scale, Val(D), FT)
@@ -465,15 +771,15 @@ function _compute_obstacle_torque_bundle(
         _tuple_obs_center(obs.obstacles, target_c, 1, fallback)
     end
 
-    f_h, _, rho_h, B_h, B0_h = _extract_active_host_arrays(sim)
-    is_vec = ndims(f_h) == D + 2
-    p_h = is_vec ? (sim.state.fields.p isa Array ? sim.state.fields.p : Array(sim.state.fields.p)) : FT[]
+    f_active = sim.parity ? sim.state.f.b : sim.state.f.a
+    fields = sim.state.fields
+    is_vec = ndims(f_active) == D + 2
     cparams = sim.comp_params
-    links_h = _to_host_links(obs.links_f)
+    links = obs.links_f
     lat = sim.lattice
     mode_code = _mode_to_int(obs.mode)
-    has_mhd = !isempty(B_h)
-    split_b0 = !isempty(B0_h)
+    has_mhd = !isempty(fields.B)
+    split_b0 = !isempty(fields.B0)
     inv_mu0 = sim.inv_mu0
     target_id = obstacle_id === nothing ? 0 : Int(obstacle_id)
 
@@ -481,24 +787,52 @@ function _compute_obstacle_torque_bundle(
     lever_scale = scale === :lattice ? (one(FT) / sim.grid.dx) : one(FT)
 
     if D == 2
-        tau_z = zero(FT)
-        @inbounds for l in 1:links_h.n_links
-            if target_id == 0 || links_h.obstacle_id[l] == target_id
-                Fl = if is_vec
-                    _link_force_vectorial_lattice(
-                        f_h, rho_h, p_h, B_h, B0_h, links_h, lat, cparams, inv_mu0, mode_code,
-                        has_mhd, split_b0, include_maxwell, l,
-                    )
-                else
-                    _link_force_lattice(
-                        f_h, rho_h, B_h, B0_h, links_h, lat, inv_mu0, mode_code,
-                        has_mhd, split_b0, include_maxwell, l,
-                    )
+        tau_z = if f_active isa Array
+            f_h, _, rho_h, B_h, B0_h = _extract_active_host_arrays(sim)
+            p_h = is_vec ? _as_host(fields.p) : FT[]
+            links_h = _to_host_links(links)
+            acc = zero(FT)
+            @inbounds for l in 1:links_h.n_links
+                if target_id == 0 || links_h.obstacle_id[l] == target_id
+                    Fl = if is_vec
+                        _link_force_vectorial_lattice(
+                            f_h, rho_h, p_h, B_h, B0_h, links_h, lat, cparams, inv_mu0, mode_code,
+                            has_mhd, split_b0, include_maxwell, l,
+                        )
+                    else
+                        _link_force_lattice(
+                            f_h, rho_h, B_h, B0_h, links_h, lat, inv_mu0, mode_code,
+                            has_mhd, split_b0, include_maxwell, l,
+                        )
+                    end
+                    rx = (links_h.cut_pos[l, 1] - c_vec[1]) * lever_scale
+                    ry = (links_h.cut_pos[l, 2] - c_vec[2]) * lever_scale
+                    acc += rx * Fl[2] - ry * Fl[1]
                 end
-                rx = (links_h.cut_pos[l, 1] - c_vec[1]) * lever_scale
-                ry = (links_h.cut_pos[l, 2] - c_vec[2]) * lever_scale
-                tau_z += rx * Fl[2] - ry * Fl[1]
             end
+            acc
+        elseif links.n_links > 0
+            lat_k = _gpu_lat(sim.backend, lat)
+            buf = KernelAbstractions.zeros(sim.backend, FT, links.n_links)
+            if is_vec
+                k = _launch_ka(_bouzidi_torque2d_vectorial_links_kernel!, sim.backend, Val(1))
+                k(
+                    buf, f_active, fields.rho, fields.p, fields.B, fields.B0, links, lat_k, cparams,
+                    inv_mu0, mode_code, has_mhd, split_b0, include_maxwell, target_id, c_vec, lever_scale;
+                    ndrange = links.n_links,
+                )
+            else
+                k = _launch_ka(_bouzidi_torque2d_links_kernel!, sim.backend, Val(1))
+                k(
+                    buf, f_active, fields.rho, fields.B, fields.B0, links, lat_k, inv_mu0, mode_code,
+                    has_mhd, split_b0, include_maxwell, target_id, c_vec, lever_scale;
+                    ndrange = links.n_links,
+                )
+            end
+            _sync_cpu_ka!(sim.backend)
+            sum(buf)
+        else
+            zero(FT)
         end
         tau_z_scaled = tau_z * force_scale
         if reduce_comm !== nothing
@@ -506,28 +840,57 @@ function _compute_obstacle_torque_bundle(
         end
         return tau_z_scaled
     else
-        tau = zero(SVector{3, FT})
-        @inbounds for l in 1:links_h.n_links
-            if target_id == 0 || links_h.obstacle_id[l] == target_id
-                Fl = if is_vec
-                    _link_force_vectorial_lattice(
-                        f_h, rho_h, p_h, B_h, B0_h, links_h, lat, cparams, inv_mu0, mode_code,
-                        has_mhd, split_b0, include_maxwell, l,
-                    )
-                else
-                    _link_force_lattice(
-                        f_h, rho_h, B_h, B0_h, links_h, lat, inv_mu0, mode_code,
-                        has_mhd, split_b0, include_maxwell, l,
-                    )
+        tau = if f_active isa Array
+            f_h, _, rho_h, B_h, B0_h = _extract_active_host_arrays(sim)
+            p_h = is_vec ? _as_host(fields.p) : FT[]
+            links_h = _to_host_links(links)
+            acc = zero(SVector{3, FT})
+            @inbounds for l in 1:links_h.n_links
+                if target_id == 0 || links_h.obstacle_id[l] == target_id
+                    Fl = if is_vec
+                        _link_force_vectorial_lattice(
+                            f_h, rho_h, p_h, B_h, B0_h, links_h, lat, cparams, inv_mu0, mode_code,
+                            has_mhd, split_b0, include_maxwell, l,
+                        )
+                    else
+                        _link_force_lattice(
+                            f_h, rho_h, B_h, B0_h, links_h, lat, inv_mu0, mode_code,
+                            has_mhd, split_b0, include_maxwell, l,
+                        )
+                    end
+                    rx = (links_h.cut_pos[l, 1] - c_vec[1]) * lever_scale
+                    ry = (links_h.cut_pos[l, 2] - c_vec[2]) * lever_scale
+                    rz = (links_h.cut_pos[l, 3] - c_vec[3]) * lever_scale
+                    fx = Fl[1]
+                    fy = Fl[2]
+                    fz = C >= 3 ? Fl[3] : zero(FT)
+                    acc += SVector{3, FT}(ry * fz - rz * fy, rz * fx - rx * fz, rx * fy - ry * fx)
                 end
-                rx = (links_h.cut_pos[l, 1] - c_vec[1]) * lever_scale
-                ry = (links_h.cut_pos[l, 2] - c_vec[2]) * lever_scale
-                rz = (links_h.cut_pos[l, 3] - c_vec[3]) * lever_scale
-                fx = Fl[1]
-                fy = Fl[2]
-                fz = C >= 3 ? Fl[3] : zero(FT)
-                tau += SVector{3, FT}(ry * fz - rz * fy, rz * fx - rx * fz, rx * fy - ry * fx)
             end
+            acc
+        elseif links.n_links > 0
+            lat_k = _gpu_lat(sim.backend, lat)
+            buf = KernelAbstractions.zeros(sim.backend, FT, links.n_links, 3)
+            if is_vec
+                k = _launch_ka(_bouzidi_torque3d_vectorial_links_kernel!, sim.backend, Val(1))
+                k(
+                    buf, f_active, fields.rho, fields.p, fields.B, fields.B0, links, lat_k, cparams,
+                    inv_mu0, mode_code, has_mhd, split_b0, include_maxwell, target_id, c_vec, lever_scale;
+                    ndrange = links.n_links,
+                )
+            else
+                k = _launch_ka(_bouzidi_torque3d_links_kernel!, sim.backend, Val(1))
+                k(
+                    buf, f_active, fields.rho, fields.B, fields.B0, links, lat_k, inv_mu0, mode_code,
+                    has_mhd, split_b0, include_maxwell, target_id, c_vec, lever_scale;
+                    ndrange = links.n_links,
+                )
+            end
+            _sync_cpu_ka!(sim.backend)
+            row = Array(sum(buf; dims = 1))
+            @inbounds SVector{3, FT}(row[1, 1], row[1, 2], row[1, 3])
+        else
+            zero(SVector{3, FT})
         end
         tau_scaled = tau * force_scale
         if reduce_comm !== nothing

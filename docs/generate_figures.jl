@@ -1124,8 +1124,8 @@ function generate_mpi_performance_summary()
     ]
     cpu_1t = [3.76, 2.08, 0.41]
     cpu_4t = [14.77, 10.2, 1.57]
-    gpu_fp64 = [25.08, 16.98, 5.91]
-    gpu_fp32 = [58.45, 34.83, 10.83]
+    gpu_fp64 = [396.52, 254.8, 27.02]
+    gpu_fp32 = [1732.43, 521.06, 151.86]
 
     ax1 = Axis(
         fig[1, 1];
@@ -1134,7 +1134,7 @@ function generate_mpi_performance_summary()
         xticklabelsize = 16,
         ylabel = "MLUPS",
         yscale = log10,
-        limits = (nothing, (0.2, 800.0)),
+        limits = (nothing, (0.2, 8000.0)),
     )
     xs = collect(1:3)
     w = 0.18

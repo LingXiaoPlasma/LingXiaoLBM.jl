@@ -1,8 +1,9 @@
 module KernelsVectorial
 
 using Atomix: Atomix
-using KernelAbstractions: @Const, @index, @kernel, synchronize
+using KernelAbstractions: @Const, @index, @kernel
 using StaticArrays: SMatrix, SVector
+using ..BackendServices: _launch_ka, _sync_cpu_ka!
 using ..Collisions: _grad_u_trace, collide_magnetic
 using ..CompressibleConfig: CompressibleParams
 using ..Equilibrium:
@@ -10,7 +11,13 @@ using ..Equilibrium:
     compute_hall_drift,
     compute_hall_poynting_flux,
     vectorial_state_and_flux
-using ..Forcing: AbstractForcing, _resolve_force, has_forcing
+using ..Forcing:
+    AbstractForcing,
+    _forcing_array,
+    _forcing_proxy,
+    _reconstruct_forcing,
+    _resolve_force,
+    has_forcing
 using ..Grids: UniformGrid, interior_range
 using ..KernelsCompressible: _fd_grad_scalar, _pull_mag_shifted
 using ..KernelsHydroCPU:
@@ -21,10 +28,10 @@ using ..KernelsHydroCPU:
     _write_vec!
 using ..KernelsMHDCPU: _read_mag, _write_mag!
 using ..LatticeGLM: collide_magnetic_glm, extract_magnetic_glm_moment
-using ..Lattices: VelocitySet
+using ..Lattices: VelocitySet, _gpu_lat
 using ..Moments: extract_magnetic_moment
 using ..ShockSensor: evaluate_shock_sensor
-using ..TimerUtils: @_cpu_batch, @_fma
+using ..TimerUtils: @_cpu_batch, @_fma, _fast_sqrt
 
 export vectorial_pull_moments_cpu!,
     vectorial_pull_moments_ka!,
@@ -75,7 +82,7 @@ end
     U0 = cparams.U0
     B_evol = if HasMHD && g_dst !== nothing && g_src !== nothing
         if HasGLM
-            d_half = sqrt(cparams.glm_damping)
+            d_half = _fast_sqrt(cparams.glm_damping)
             g_loc = _pull_mag_shifted(g_src, lat_m, I, Val(C + 1), U0)
             _write_mag!(g_dst, I, g_loc)
             b_ev, psi_val = extract_magnetic_glm_moment(g_loc, d_half, vc)
@@ -105,13 +112,19 @@ end
         E_raw += f_loc[i, C + 2]
     end
     mB_raw = SVector{C, FT}(
-        ntuple(vc) do a
-            s = zero(FT)
-            @inbounds for i in 1:Q
-                s += f_loc[i, 1 + a]
-            end
-            s
-        end,
+        ntuple(
+            (
+                @inline function (a)
+
+                    s = zero(FT)
+                    @inbounds for i in 1:Q
+                        s += f_loc[i, 1 + a]
+                    end
+                    return s
+
+                end
+            ), vc
+        ),
     )
 
     hit_rho = rho_raw < cparams.rho_floor
@@ -183,13 +196,15 @@ function vectorial_pull_moments_cpu!(
         t::FT = zero(FT),
     ) where {Q, Qm, C, FT}
     xr = interior_range(grid, 1)
-    bufs = (f_dst, f_src, g_dst, g_src, rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, B0_arr, psi_arr, floor_hits, solid_mask)
-    cfg = (lat, lat_m, cparams, forcing, grid.origin, grid.dx, grid.halo, t)
+    F_arr = _forcing_array(forcing)
+    f_proxy = _forcing_proxy(forcing)
+    bufs = (f_dst, f_src, g_dst, g_src, rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, B0_arr, psi_arr, floor_hits, solid_mask, F_arr)
+    cfg = (lat, lat_m, cparams, f_proxy, grid.origin, grid.dx, grid.halo, t)
     @_cpu_batch for ix in xr
         _cell_pull_moments_vectorial!(
             bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8],
             bufs[9], bufs[10], bufs[11], bufs[12], bufs[13],
-            CartesianIndex(ix), cfg[1], cfg[2], cfg[3], cfg[4], vc, bufs[14],
+            CartesianIndex(ix), cfg[1], cfg[2], cfg[3], _reconstruct_forcing(cfg[4], bufs[15]), vc, bufs[14],
             cfg[5], cfg[6], cfg[7], cfg[8],
         )
     end
@@ -221,14 +236,17 @@ function vectorial_pull_moments_cpu!(
     ) where {Q, Qm, C, FT}
     xr = interior_range(grid, 1)
     yr = interior_range(grid, 2)
-    bufs = (f_dst, f_src, g_dst, g_src, rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, B0_arr, psi_arr, floor_hits, solid_mask)
-    cfg = (lat, lat_m, cparams, forcing, grid.origin, grid.dx, grid.halo, t)
+    F_arr = _forcing_array(forcing)
+    f_proxy = _forcing_proxy(forcing)
+    bufs = (f_dst, f_src, g_dst, g_src, rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, B0_arr, psi_arr, floor_hits, solid_mask, F_arr)
+    cfg = (lat, lat_m, cparams, f_proxy, grid.origin, grid.dx, grid.halo, t)
     @_cpu_batch for iy in yr
+        f_eff = _reconstruct_forcing(cfg[4], bufs[15])
         for ix in xr
             _cell_pull_moments_vectorial!(
                 bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8],
                 bufs[9], bufs[10], bufs[11], bufs[12], bufs[13],
-                CartesianIndex(ix, iy), cfg[1], cfg[2], cfg[3], cfg[4], vc, bufs[14],
+                CartesianIndex(ix, iy), cfg[1], cfg[2], cfg[3], f_eff, vc, bufs[14],
                 cfg[5], cfg[6], cfg[7], cfg[8],
             )
         end
@@ -263,16 +281,19 @@ function vectorial_pull_moments_cpu!(
     Ny = grid.N[2]
     nyz = Ny * grid.N[3]
     h = grid.halo
-    bufs = (f_dst, f_src, g_dst, g_src, rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, B0_arr, psi_arr, floor_hits, solid_mask)
-    cfg = (lat, lat_m, cparams, forcing, grid.origin, grid.dx, h, t)
+    F_arr = _forcing_array(forcing)
+    f_proxy = _forcing_proxy(forcing)
+    bufs = (f_dst, f_src, g_dst, g_src, rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, B0_arr, psi_arr, floor_hits, solid_mask, F_arr)
+    cfg = (lat, lat_m, cparams, f_proxy, grid.origin, grid.dx, h, t)
     @_cpu_batch for lin_yz in 1:nyz
+        f_eff = _reconstruct_forcing(cfg[4], bufs[15])
         iy = h + mod1(lin_yz, Ny)
         iz = h + fld1(lin_yz, Ny)
         for ix in xr
             _cell_pull_moments_vectorial!(
                 bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8],
                 bufs[9], bufs[10], bufs[11], bufs[12], bufs[13],
-                CartesianIndex(ix, iy, iz), cfg[1], cfg[2], cfg[3], cfg[4], vc, bufs[14],
+                CartesianIndex(ix, iy, iz), cfg[1], cfg[2], cfg[3], f_eff, vc, bufs[14],
                 cfg[5], cfg[6], cfg[7], cfg[8],
             )
         end
@@ -306,7 +327,7 @@ end
         @Const(solid_mask),
     ) where {D, Q, Qm, C, FT}
     I_raw = @index(Global, NTuple)
-    I = CartesianIndex(ntuple(d -> @inbounds(I_raw[d]) + h, Val(D)))
+    I = CartesianIndex(ntuple(@inline(d -> @inbounds(I_raw[d]) + h), Val(D)))
     _cell_pull_moments_vectorial!(
         f_dst, f_src, g_dst, g_src, rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, B0_arr, psi_arr,
         floor_hits, I, lat, lat_m, cparams, forcing, vc, solid_mask, origin, dx, h, t,
@@ -337,13 +358,15 @@ function vectorial_pull_moments_ka!(
         solid_mask = nothing;
         t::FT = zero(FT),
     ) where {D, Q, Qm, C, FT}
-    k = _vectorial_pull_moments_kernel!(backend)
+    lat_k = _gpu_lat(backend, lat)
+    lat_mk = _gpu_lat(backend, lat_m)
+    k = _launch_ka(_vectorial_pull_moments_kernel!, backend, Val(D))
     k(
         f_dst, f_src, g_dst, g_src, rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, B0_arr, psi_arr,
-        floor_hits, grid.halo, grid.origin, grid.dx, t, lat, lat_m, cparams, forcing, vc, solid_mask;
+        floor_hits, grid.halo, grid.origin, grid.dx, t, lat_k, lat_mk, cparams, forcing, vc, solid_mask;
         ndrange = grid.N,
     )
-    synchronize(backend)
+    _sync_cpu_ka!(backend)
     return nothing
 end
 
@@ -351,8 +374,8 @@ end
 # Pass 2: Gradients + Shock Sensor + TRT Jin-Xin / Bouchut + GLM Collision
 # ------------------------------------------------------------------------------
 @inline function _vec_p_jump_axis(p_arr, p_c::FT, I::CartesianIndex{D}, α::Int) where {D, FT}
-    Ip = CartesianIndex(ntuple(d -> d == α ? @inbounds(I[d]) + 1 : @inbounds(I[d]), Val(D)))
-    Im = CartesianIndex(ntuple(d -> d == α ? @inbounds(I[d]) - 1 : @inbounds(I[d]), Val(D)))
+    Ip = CartesianIndex(ntuple(@inline(d -> d == α ? @inbounds(I[d]) + 1 : @inbounds(I[d])), Val(D)))
+    Im = CartesianIndex(ntuple(@inline(d -> d == α ? @inbounds(I[d]) - 1 : @inbounds(I[d])), Val(D)))
     pp = _read_scalar(p_arr, Ip)
     pm = _read_scalar(p_arr, Im)
     denom = abs(pp) + FT(2) * abs(p_c) + abs(pm) + FT(1.0e-12)
@@ -413,7 +436,7 @@ end
         s_shock, s_disc, _, _, _, _ = evaluate_shock_sensor(
             rho_arr, p_arr, B_arr, B0_arr, grad_u, rho, p, B_evol, I, cparams,
         )
-        chi_p_loc = maximum(ntuple(α -> _vec_p_jump_axis(p_arr, p, I, α), Val(D)))
+        chi_p_loc = maximum(ntuple(@inline(α -> _vec_p_jump_axis(p_arr, p, I, α)), Val(D)))
         inv_span = one(FT) / max(cparams.chi_sat - cparams.chi_th, FT(1.0e-12))
         ramp_p_loc = clamp((chi_p_loc - cparams.chi_th) * inv_span, zero(FT), one(FT))
         s_mon = max(s_shock, s_disc, ramp_p_loc)
@@ -424,9 +447,9 @@ end
         va_raw = HasMHD ? (cparams.inv_mu0 * _svec_dot(B_tot, B_tot) / rho) : zero(FT)
         va_sq = (HasMHD && cparams.boris_inv_cA2 > zero(FT)) ?
             (va_raw / (one(FT) + va_raw * cparams.boris_inv_cA2)) : va_raw
-        c_fast = sqrt(cparams.gamma * p / rho + va_sq)
+        c_fast = _fast_sqrt(cparams.gamma * p / rho + va_sq)
         u_rel = u - cparams.U0_ft
-        sig_speed = sqrt(_svec_dot(u_rel, u_rel)) + c_fast
+        sig_speed = _fast_sqrt(_svec_dot(u_rel, u_rel)) + c_fast
         lift_v = max(zero(FT), one(FT) - cparams.tau_v)
         s_reg = max(s_p, FT(0.25) * s_disc)
         nu_art_mass = (cparams.c_art_bulk > zero(FT)) ?
@@ -486,45 +509,51 @@ end
         alpha_lat = (tau_en - FT(0.5)) * lat.cs2
         kin_spec = FT(0.5) * _svec_dot(u, u)
         SMatrix{D, C + 2, FT}(
-            ntuple(Val(D * (C + 2))) do idx
-                @inbounds begin
-                    β = ((idx - 1) % D) + 1
-                    m = ((idx - 1) ÷ D) + 1
-                    if m == 1
-                        zero(FT)
-                    elseif m <= C + 1
-                        a = m - 1
-                        da_ub = a <= D ? grad_u[a, β] : zero(FT)
-                        bulk_t = (a == β) ? bulk_coeff_mom : zero(FT)
-                        gate_mom * ((mu_base / rho) * u[a] * grad_rho[β] - mu_base * da_ub - bulk_t)
-                    else
-                        q_work = zero(FT)
-                        u_grad_u = zero(FT)
-                        for a in 1:C
-                            da_ub = a <= D ? grad_u[a, β] : zero(FT)
-                            tau_ab = mu_base * (grad_u[β, a] + da_ub) + (a == β ? bulk_coeff_phys : zero(FT))
-                            q_work = @_fma(-u[a], tau_ab, q_work)
-                            u_grad_u = @_fma(u[a], grad_u[β, a], u_grad_u)
-                        end
-                        s_res = zero(FT)
-                        mag_grad = zero(FT)
-                        if HasMHD && eta_applied > zero(FT)
-                            res_sum = zero(FT)
-                            mg_sum = zero(FT)
-                            for b in 1:C
-                                db_Bb = b <= D ? grad_B[b, β] : zero(FT)
-                                res_sum = @_fma(B_evol[b], db_Bb - grad_B[β, b], res_sum)
-                                mg_sum = @_fma(B_evol[b], grad_B[β, b], mg_sum)
+            ntuple(
+                (
+                    @inline function (idx)
+
+                        return @inbounds begin
+                            β = ((idx - 1) % D) + 1
+                            m = ((idx - 1) ÷ D) + 1
+                            if m == 1
+                                zero(FT)
+                            elseif m <= C + 1
+                                a = m - 1
+                                da_ub = a <= D ? grad_u[a, β] : zero(FT)
+                                bulk_t = (a == β) ? bulk_coeff_mom : zero(FT)
+                                gate_mom * ((mu_base / rho) * u[a] * grad_rho[β] - mu_base * da_ub - bulk_t)
+                            else
+                                q_work = zero(FT)
+                                u_grad_u = zero(FT)
+                                for a in 1:C
+                                    da_ub = a <= D ? grad_u[a, β] : zero(FT)
+                                    tau_ab = mu_base * (grad_u[β, a] + da_ub) + (a == β ? bulk_coeff_phys : zero(FT))
+                                    q_work = @_fma(-u[a], tau_ab, q_work)
+                                    u_grad_u = @_fma(u[a], grad_u[β, a], u_grad_u)
+                                end
+                                s_res = zero(FT)
+                                mag_grad = zero(FT)
+                                if HasMHD && eta_applied > zero(FT)
+                                    res_sum = zero(FT)
+                                    mg_sum = zero(FT)
+                                    for b in 1:C
+                                        db_Bb = b <= D ? grad_B[b, β] : zero(FT)
+                                        res_sum = @_fma(B_evol[b], db_Bb - grad_B[β, b], res_sum)
+                                        mg_sum = @_fma(B_evol[b], grad_B[β, b], mg_sum)
+                                    end
+                                    s_res = eta_applied * cparams.inv_mu0 * res_sum
+                                    mag_grad = cparams.inv_mu0 * mg_sum
+                                end
+                                e_spec_term = (cparams.cv * T + kin_spec) * grad_rho[β] + rho * u_grad_u -
+                                    (cparams.gamma * p / ((cparams.gamma - one(FT)) * rho * lat.cs2)) * grad_p[β]
+                                gate_mom * q_work + s_res + gate_en * alpha_base * e_spec_term + alpha_lat * mag_grad
                             end
-                            s_res = eta_applied * cparams.inv_mu0 * res_sum
-                            mag_grad = cparams.inv_mu0 * mg_sum
                         end
-                        e_spec_term = (cparams.cv * T + kin_spec) * grad_rho[β] + rho * u_grad_u -
-                            (cparams.gamma * p / ((cparams.gamma - one(FT)) * rho * lat.cs2)) * grad_p[β]
-                        gate_mom * q_work + s_res + gate_en * alpha_base * e_spec_term + alpha_lat * mag_grad
+
                     end
-                end
-            end,
+                ), Val(D * (C + 2))
+            ),
         )
     end
 
@@ -538,15 +567,21 @@ end
         zero(SVector{C, FT})
     f_dot_u = has_frc ? _svec_dot(u, F_ext) : zero(FT)
     S_vec = SVector{C + 2, FT}(
-        ntuple(Val(C + 2)) do m
-            if !has_frc || m == 1
-                zero(FT)
-            elseif m <= C + 1
-                @inbounds F_ext[m - 1]
-            else
-                f_dot_u
-            end
-        end,
+        ntuple(
+            (
+                @inline function (m)
+
+                    return if !has_frc || m == 1
+                        zero(FT)
+                    elseif m <= C + 1
+                        @inbounds F_ext[m - 1]
+                    else
+                        f_dot_u
+                    end
+
+                end
+            ), Val(C + 2)
+        ),
     )
 
     f_loc = _read_mag(f_dst, I, Val(Q), Val(C + 2), FT)
@@ -556,18 +591,24 @@ end
     has_boris_c = HasMHD && (cparams.boris_inv_cA2 > zero(FT))
     dm_boris = if has_boris_c
         SVector{C + 2, FT}(
-            ntuple(Val(C + 2)) do m
-                if m >= 2
-                    s_f = zero(FT)
-                    @inbounds for j in 1:Q
-                        s_f += f_loc[j, m]
+            ntuple(
+                (
+                    @inline function (m)
+
+                        return if m >= 2
+                            s_f = zero(FT)
+                            @inbounds for j in 1:Q
+                                s_f += f_loc[j, m]
+                            end
+                            s_half = has_frc ? FT(0.5) * @inbounds(S_vec[m]) : zero(FT)
+                            @inbounds(U[m]) - (s_f + s_half)
+                        else
+                            zero(FT)
+                        end
+
                     end
-                    s_half = has_frc ? FT(0.5) * @inbounds(S_vec[m]) : zero(FT)
-                    @inbounds(U[m]) - (s_f + s_half)
-                else
-                    zero(FT)
-                end
-            end,
+                ), Val(C + 2)
+            ),
         )
     else
         zero(SVector{C + 2, FT})
@@ -575,33 +616,39 @@ end
     inv_cs2 = lat.inv_cs2
 
     f_star = SMatrix{Q, C + 2, FT, Q * (C + 2)}(
-        ntuple(Val(Q * (C + 2))) do idx
-            @inbounds begin
-                i = mod1(idx, Q)
-                m = fld1(idx, Q)
-                f_im = @_fma(lat.w[i], dm_boris[m], f_loc[i, m])
-                flux_proj = zero(FT)
-                xi_proj = zero(FT)
-                for β in 1:D
-                    c_bi = FT(lat.c[β, i])
-                    f_bm = (has_hall && m == C + 2) ? (F[β, m] + S_hall[β]) : F[β, m]
-                    flux_proj = @_fma(c_bi, f_bm, flux_proj)
-                    xi_proj = @_fma(c_bi, Xi[β, m], xi_proj)
+        ntuple(
+            (
+                @inline function (idx)
+
+                    return @inbounds begin
+                        i = mod1(idx, Q)
+                        m = fld1(idx, Q)
+                        f_im = @_fma(lat.w[i], dm_boris[m], f_loc[i, m])
+                        flux_proj = zero(FT)
+                        xi_proj = zero(FT)
+                        for β in 1:D
+                            c_bi = FT(lat.c[β, i])
+                            f_bm = (has_hall && m == C + 2) ? (F[β, m] + S_hall[β]) : F[β, m]
+                            flux_proj = @_fma(c_bi, f_bm, flux_proj)
+                            xi_proj = @_fma(c_bi, Xi[β, m], xi_proj)
+                        end
+                        f_eq_im = lat.w[i] * @_fma(inv_cs2, flux_proj, U[m])
+                        omega_m = m == 1 ? omega_mass : (m <= C + 1 ? omega_mom : omega_en)
+                        xi_im = omega_m * lat.w[i] * inv_cs2 * xi_proj
+                        s_im = has_frc ? ((one(FT) - FT(0.5) * omega_m) * lat.w[i] * S_vec[m]) : zero(FT)
+                        f_im - omega_m * (f_im - f_eq_im) + xi_im + s_im
+                    end
+
                 end
-                f_eq_im = lat.w[i] * @_fma(inv_cs2, flux_proj, U[m])
-                omega_m = m == 1 ? omega_mass : (m <= C + 1 ? omega_mom : omega_en)
-                xi_im = omega_m * lat.w[i] * inv_cs2 * xi_proj
-                s_im = has_frc ? ((one(FT) - FT(0.5) * omega_m) * lat.w[i] * S_vec[m]) : zero(FT)
-                f_im - omega_m * (f_im - f_eq_im) + xi_im + s_im
-            end
-        end,
+            ), Val(Q * (C + 2))
+        ),
     )
     _write_mag!(f_dst, I, f_star)
 
     if HasMHD && g_dst !== nothing
         u_rel = (has_hall ? (u + u_hall) : u) - cparams.U0_ft
         if HasGLM
-            d_half = sqrt(cparams.glm_damping)
+            d_half = _fast_sqrt(cparams.glm_damping)
             tau_psi_eff = cparams.tau_psi > zero(FT) ? cparams.tau_psi : tau_g_eff
             g_loc = _read_mag(g_dst, I, Val(Qm), Val(C + 1), FT)
             g_star = collide_magnetic_glm(
@@ -639,12 +686,14 @@ function vectorial_collide_cpu!(
         t::FT = zero(FT),
     ) where {Q, Qm, C, FT}
     xr = interior_range(grid, 1)
-    bufs = (f_dst, g_dst, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, psi_arr, sensor_arr, solid_mask)
-    cfg = (lat, lat_m, cparams, forcing, grid.origin, grid.dx, grid.halo, t)
+    F_arr = _forcing_array(forcing)
+    f_proxy = _forcing_proxy(forcing)
+    bufs = (f_dst, g_dst, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, psi_arr, sensor_arr, solid_mask, F_arr)
+    cfg = (lat, lat_m, cparams, f_proxy, grid.origin, grid.dx, grid.halo, t)
     @_cpu_batch for ix in xr
         _cell_collide_vectorial!(
             bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8], bufs[9], bufs[10],
-            CartesianIndex(ix), cfg[1], cfg[2], cfg[3], cfg[4], vc, bufs[11],
+            CartesianIndex(ix), cfg[1], cfg[2], cfg[3], _reconstruct_forcing(cfg[4], bufs[12]), vc, bufs[11],
             cfg[5], cfg[6], cfg[7], cfg[8],
         )
     end
@@ -673,13 +722,16 @@ function vectorial_collide_cpu!(
     ) where {Q, Qm, C, FT}
     xr = interior_range(grid, 1)
     yr = interior_range(grid, 2)
-    bufs = (f_dst, g_dst, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, psi_arr, sensor_arr, solid_mask)
-    cfg = (lat, lat_m, cparams, forcing, grid.origin, grid.dx, grid.halo, t)
+    F_arr = _forcing_array(forcing)
+    f_proxy = _forcing_proxy(forcing)
+    bufs = (f_dst, g_dst, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, psi_arr, sensor_arr, solid_mask, F_arr)
+    cfg = (lat, lat_m, cparams, f_proxy, grid.origin, grid.dx, grid.halo, t)
     @_cpu_batch for iy in yr
+        f_eff = _reconstruct_forcing(cfg[4], bufs[12])
         for ix in xr
             _cell_collide_vectorial!(
                 bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8], bufs[9], bufs[10],
-                CartesianIndex(ix, iy), cfg[1], cfg[2], cfg[3], cfg[4], vc, bufs[11],
+                CartesianIndex(ix, iy), cfg[1], cfg[2], cfg[3], f_eff, vc, bufs[11],
                 cfg[5], cfg[6], cfg[7], cfg[8],
             )
         end
@@ -711,15 +763,18 @@ function vectorial_collide_cpu!(
     Ny = grid.N[2]
     nyz = Ny * grid.N[3]
     h = grid.halo
-    bufs = (f_dst, g_dst, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, psi_arr, sensor_arr, solid_mask)
-    cfg = (lat, lat_m, cparams, forcing, grid.origin, grid.dx, h, t)
+    F_arr = _forcing_array(forcing)
+    f_proxy = _forcing_proxy(forcing)
+    bufs = (f_dst, g_dst, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, psi_arr, sensor_arr, solid_mask, F_arr)
+    cfg = (lat, lat_m, cparams, f_proxy, grid.origin, grid.dx, h, t)
     @_cpu_batch for lin_yz in 1:nyz
+        f_eff = _reconstruct_forcing(cfg[4], bufs[12])
         iy = h + mod1(lin_yz, Ny)
         iz = h + fld1(lin_yz, Ny)
         for ix in xr
             _cell_collide_vectorial!(
                 bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8], bufs[9], bufs[10],
-                CartesianIndex(ix, iy, iz), cfg[1], cfg[2], cfg[3], cfg[4], vc, bufs[11],
+                CartesianIndex(ix, iy, iz), cfg[1], cfg[2], cfg[3], f_eff, vc, bufs[11],
                 cfg[5], cfg[6], cfg[7], cfg[8],
             )
         end
@@ -750,7 +805,7 @@ end
         @Const(solid_mask),
     ) where {D, Q, Qm, C, FT}
     I_raw = @index(Global, NTuple)
-    I = CartesianIndex(ntuple(d -> @inbounds(I_raw[d]) + h, Val(D)))
+    I = CartesianIndex(ntuple(@inline(d -> @inbounds(I_raw[d]) + h), Val(D)))
     _cell_collide_vectorial!(
         f_dst, g_dst, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, psi_arr, sensor_arr,
         I, lat, lat_m, cparams, forcing, vc, solid_mask, origin, dx, h, t,
@@ -778,13 +833,15 @@ function vectorial_collide_ka!(
         solid_mask = nothing;
         t::FT = zero(FT),
     ) where {D, Q, Qm, C, FT}
-    k = _vectorial_collide_kernel!(backend)
+    lat_k = _gpu_lat(backend, lat)
+    lat_mk = _gpu_lat(backend, lat_m)
+    k = _launch_ka(_vectorial_collide_kernel!, backend, Val(D))
     k(
         f_dst, g_dst, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, psi_arr, sensor_arr,
-        grid.halo, grid.origin, grid.dx, t, lat, lat_m, cparams, forcing, vc, solid_mask;
+        grid.halo, grid.origin, grid.dx, t, lat_k, lat_mk, cparams, forcing, vc, solid_mask;
         ndrange = grid.N,
     )
-    synchronize(backend)
+    _sync_cpu_ka!(backend)
     return nothing
 end
 

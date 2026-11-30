@@ -90,6 +90,19 @@ function FieldForcing(F::AbstractArray{FT}; scale::Real = one(FT)) where {FT <: 
 end
 @adapt_structure FieldForcing
 
+struct _FieldForcingProxy{D, C, FT <: AbstractFloat} <: AbstractForcing
+    scale::FT
+end
+
+@inline _forcing_array(::AbstractForcing) = nothing
+@inline _forcing_array(f::FieldForcing) = f.F
+@inline _forcing_proxy(f::AbstractForcing) = f
+@inline _forcing_proxy(f::FieldForcing{D, C, FT}) where {D, C, FT} = _FieldForcingProxy{D, C, FT}(f.scale)
+@inline _reconstruct_forcing(f::AbstractForcing, ::Any) = f
+@inline _reconstruct_forcing(
+    f::_FieldForcingProxy{D, C, FT}, F_arr::Arr
+) where {D, C, FT, Arr <: AbstractArray{FT}} = FieldForcing{D, C, FT, Arr}(F_arr, f.scale)
+
 """
     AbstractForcingScheme
 
@@ -282,6 +295,7 @@ function ExosphereMassLoading(
         FT(rho_scale), FT(u_scale), FT(E_scale), Int(species), FT(scale),
     )
 end
+@adapt_structure ExosphereMassLoading
 
 """
     has_source(source::AbstractSourceModel) -> Bool

@@ -164,7 +164,7 @@ end
         ntuple(Val(Qt)) do k
             @inbounds p_cur[k] + (
                 equilibrium_transverse(lat_t, k, mom_new, fl_new) -
-                equilibrium_transverse(lat_t, k, mom_old, fl_old)
+                    equilibrium_transverse(lat_t, k, mom_old, fl_old)
             )
         end,
     )
@@ -255,7 +255,7 @@ end
             m = fld1(idx, Q)
             @inbounds f_cur[i, m] + (
                 equilibrium_vectorial(lat, i, m, U_new, F_new) -
-                equilibrium_vectorial(lat, i, m, U_old, F_old)
+                    equilibrium_vectorial(lat, i, m, U_old, F_old)
             )
         end,
     )
@@ -398,7 +398,7 @@ end
             ntuple(Val(Q)) do i
                 @inbounds h_cur[i] + (
                     equilibrium_energy(lat, i, E_tilde_new, q_new, R_new) -
-                    equilibrium_energy(lat, i, E_tilde_old, q_old, R_old)
+                        equilibrium_energy(lat, i, E_tilde_old, q_old, R_old)
                 )
             end,
         )
@@ -588,14 +588,17 @@ end
             )
         end
     else
-        kern = _source_half_step_kernel!(sim.backend)
+        lat_k = _gpu_lat(sim.backend, lat)
+        lat_tk = _gpu_lat(sim.backend, lat_t)
+        kern = _launch_ka(_source_half_step_kernel!, sim.backend, Val(1))
         kern(
             f_buf, phi1_buf, phi2_buf, h_buf,
             fields.rho, fields.u, fields.p, fields.T, fields.E_tot, fields.B, fields.B0, solid_mask,
-            ir_cart, lat, lat_t, sim.source, grid.origin, grid.dx, grid.halo, dt_frac, t_eval, inv_mu0, cparams,
+            ir_cart, lat_k, lat_tk, sim.source, grid.origin, grid.dx, grid.halo, dt_frac, t_eval, inv_mu0, cparams,
             Val(C), Val(HasMHD), Val(SplitB0), Val(is_comp), Val(is_vec);
             ndrange = length(ir_cart),
         )
+        _sync_cpu_ka!(sim.backend)
     end
     return nothing
 end
@@ -616,9 +619,6 @@ function _step_single_level!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
             @optional_timeit sim.timer "source_half" _apply_source_half_step!(
                 sim, FT(0.5); use_dst = true, t_eval = sim.t + sim.dt,
             )
-        end
-        if !(sim.backend isa CPU)
-            synchronize(sim.backend)
         end
         sim.parity = !sim.parity
         sim.step += 1
@@ -693,8 +693,6 @@ function _step_single_level!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
                 end
                 if use_cpu_fast
                     compute_grad_u_cpu!(sim.work.grad_u, fields.u, grid, vc, solid_mask)
-                else
-                    compute_grad_u_ka!(sim.backend, sim.work.grad_u, fields.u, grid, vc, solid_mask)
                 end
             end
             @optional_timeit sim.timer "hrr_collide" begin
@@ -706,7 +704,7 @@ function _step_single_level!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
                     )
                 else
                     hrr_collide_hydro_ka!(
-                        sim.backend, f_dst, fields.rho, fields.u, fields.p, sim.work.grad_u,
+                        sim.backend, f_dst, fields.rho, fields.u, fields.p, nothing,
                         grid, lat, sim.collision, sim.forcing, sim.forcing_scheme, sim.les, vc,
                         solid_mask; t = sim.t,
                     )
@@ -868,8 +866,6 @@ function _step_single_level!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
                 if sim.collision isa HRRCollision
                     if use_cpu_fast
                         compute_grad_u_cpu!(sim.work.grad_u, fields.u, grid, vc, solid_mask)
-                    else
-                        compute_grad_u_ka!(sim.backend, sim.work.grad_u, fields.u, grid, vc, solid_mask)
                     end
                 end
             end
@@ -896,7 +892,7 @@ function _step_single_level!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
                     if has_glm
                         hrr_collide_mhd_ka!(
                             sim.backend, f_dst, phi1_dst, phi2_dst, g_dst,
-                            fields.rho, fields.u, fields.p, fields.B, fields.B0, sim.work.grad_u,
+                            fields.rho, fields.u, fields.p, fields.B, fields.B0, nothing,
                             grid, lat, lat_t, lat_m, sim.collision, tau_g, inv_mu0,
                             sim.forcing, sim.forcing_scheme, sim.les, vc, vmhd, vsplit, solid_mask, sim.hall_di,
                             fields.psi, sim.tau_psi, sim.glm_ch2, d_psi_half, Val(true); t = sim.t,
@@ -904,7 +900,7 @@ function _step_single_level!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
                     else
                         hrr_collide_mhd_ka!(
                             sim.backend, f_dst, phi1_dst, phi2_dst, g_dst,
-                            fields.rho, fields.u, fields.p, fields.B, fields.B0, sim.work.grad_u,
+                            fields.rho, fields.u, fields.p, fields.B, fields.B0, nothing,
                             grid, lat, lat_t, lat_m, sim.collision, tau_g, inv_mu0,
                             sim.forcing, sim.forcing_scheme, sim.les, vc, vmhd, vsplit, solid_mask, sim.hall_di;
                             t = sim.t,
@@ -959,10 +955,6 @@ function _step_single_level!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
         @optional_timeit sim.timer "source_half" _apply_source_half_step!(
             sim, FT(0.5); use_dst = true, t_eval = sim.t + sim.dt,
         )
-    end
-
-    if !(sim.backend isa CPU)
-        synchronize(sim.backend)
     end
 
     sim.parity = !sim.parity

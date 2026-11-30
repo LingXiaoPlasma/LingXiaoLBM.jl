@@ -408,6 +408,22 @@ function rescale_forcing_2to1(f::AnalyticForcing)
     return AnalyticForcing(f.fn; scale = f.scale * typeof(f.scale)(0.5), FT = typeof(f.scale))
 end
 
+@kernel function _rescale_field_forcing_2to1_kernel!(
+        F_f,
+        @Const(F_c),
+        pr_first::NTuple{D, Int},
+        h_c::Int,
+        h_f::Int,
+        ::Val{C},
+    ) where {D, C}
+    I_int = @index(Global, Cartesian)
+    I_f = CartesianIndex(ntuple(@inline(d -> @inbounds(I_int[d]) + h_f), Val(D)))
+    I_c = CartesianIndex(ntuple(@inline(d -> h_c + @inbounds(pr_first[d]) + (@inbounds(I_int[d]) - 1) ÷ 2), Val(D)))
+    @inbounds for a in 1:C
+        F_f[I_f, a] = F_c[I_c, a]
+    end
+end
+
 function rescale_forcing_2to1(
         f::FieldForcing{D, C, FT},
         parent_ranges::NTuple{D, UnitRange{Int}},
@@ -415,18 +431,29 @@ function rescale_forcing_2to1(
         h_f::Int,
         N_fine::NTuple{D, Int},
     ) where {D, C, FT}
-    F_c = Array(f.F)
     N_tot_f = ntuple(d -> N_fine[d] + 2 * h_f, Val(D))
-    F_f = zeros(FT, N_tot_f..., C)
-    @inbounds for I_f in CartesianIndices(ntuple(d -> (h_f + 1):(h_f + N_fine[d]), Val(D)))
-        c_tup = ntuple(Val(D)) do d
-            h_c + first(parent_ranges[d]) + (I_f[d] - h_f - 1) ÷ 2
+    if f.F isa Array
+        F_c = f.F
+        F_f = zeros(FT, N_tot_f..., C)
+        @inbounds for I_f in CartesianIndices(ntuple(d -> (h_f + 1):(h_f + N_fine[d]), Val(D)))
+            c_tup = ntuple(Val(D)) do d
+                h_c + first(parent_ranges[d]) + (I_f[d] - h_f - 1) ÷ 2
+            end
+            for a in 1:C
+                F_f[I_f, a] = F_c[c_tup..., a]
+            end
         end
-        for a in 1:C
-            F_f[I_f, a] = F_c[c_tup..., a]
-        end
+        return FieldForcing(F_f; scale = f.scale * FT(0.5))
+    else
+        F_f = similar(f.F, FT, N_tot_f..., C)
+        fill!(F_f, zero(FT))
+        be = get_backend(f.F)
+        pr_first = ntuple(d -> first(parent_ranges[d]), Val(D))
+        k = _launch_ka(_rescale_field_forcing_2to1_kernel!, be, Val(D))
+        k(F_f, f.F, pr_first, h_c, h_f, Val(C); ndrange = N_fine)
+        _sync_cpu_ka!(be)
+        return FieldForcing(F_f; scale = f.scale * FT(0.5))
     end
-    return FieldForcing(F_f; scale = f.scale * FT(0.5))
 end
 
 """

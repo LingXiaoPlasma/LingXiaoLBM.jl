@@ -64,20 +64,26 @@ when `SplitB0 == true`).
     p_diag = p_iso_dev + p_mag
 
     return SMatrix{D, D, FT}(
-        ntuple(Val(D * D)) do idx
-            α = mod1(idx, D)
-            β = fld1(idx, D)
-            val = @_fma(rho, u[α] * u[β], α == β ? p_diag : zero(FT))
-            if HasMHD
-                if SplitB0
-                    bb = @_fma(B0[α], B[β], @_fma(B[α], B0[β], B[α] * B[β]))
-                    val -= inv_mu0 * bb
-                else
-                    val -= inv_mu0 * B[α] * B[β]
+        ntuple(
+            (
+                @inline function (idx)
+
+                    α = mod1(idx, D)
+                    β = fld1(idx, D)
+                    val = @_fma(rho, u[α] * u[β], α == β ? p_diag : zero(FT))
+                    if HasMHD
+                        if SplitB0
+                            bb = @_fma(B0[α], B[β], @_fma(B[α], B0[β], B[α] * B[β]))
+                            val -= inv_mu0 * bb
+                        else
+                            val -= inv_mu0 * B[α] * B[β]
+                        end
+                    end
+                    return val
+
                 end
-            end
-            val
-        end,
+            ), Val(D * D)
+        ),
     )
 end
 
@@ -297,21 +303,27 @@ component `a > D` (cancelling the static `B0_a B0_β` self-stress when `SplitB0 
         ::Val{SplitB0},
     ) where {D, C, FT <: AbstractFloat, HasMHD, SplitB0}
     return SVector{D, FT}(
-        ntuple(Val(D)) do β
-            @inbounds begin
-                adv = rho * u_a * u[β]
-                if HasMHD
-                    if SplitB0
-                        bb = @_fma(B0_a, B[β], @_fma(B_a, B0[β], B_a * B[β]))
-                        adv - inv_mu0 * bb
-                    else
-                        adv - inv_mu0 * B_a * B[β]
+        ntuple(
+            (
+                @inline function (β)
+
+                    return @inbounds begin
+                        adv = rho * u_a * u[β]
+                        if HasMHD
+                            if SplitB0
+                                bb = @_fma(B0_a, B[β], @_fma(B_a, B0[β], B_a * B[β]))
+                                adv - inv_mu0 * bb
+                            else
+                                adv - inv_mu0 * B_a * B[β]
+                            end
+                        else
+                            adv
+                        end
                     end
-                else
-                    adv
+
                 end
-            end
-        end,
+            ), Val(D)
+        ),
     )
 end
 
@@ -351,21 +363,27 @@ When background field splitting is active, `B_evol = B₁` and `B_tot = B₀ + B
     w_k = @inbounds lat_m.w[k]
     inv_cs2 = lat_m.inv_cs2
     return SVector{C, FT}(
-        ntuple(Val(C)) do α
-            u0_α = α <= NU ? @inbounds(U0_ft[α]) : zero(FT)
-            u_lab_α = @inbounds u[α] + u0_α
-            flux = zero(FT)
-            @inbounds for β in 1:D
-                u0_β = β <= NU ? U0_ft[β] : zero(FT)
-                u_lab_β = u[β] + u0_β
-                λ_βα = @_fma(u_lab_β, B_tot[α], -B_tot[β] * u_lab_α)
-                if u0_β != zero(FT)
-                    λ_βα -= u0_β * B_evol[α]
+        ntuple(
+            (
+                @inline function (α)
+
+                    u0_α = α <= NU ? @inbounds(U0_ft[α]) : zero(FT)
+                    u_lab_α = @inbounds u[α] + u0_α
+                    flux = zero(FT)
+                    @inbounds for β in 1:D
+                        u0_β = β <= NU ? U0_ft[β] : zero(FT)
+                        u_lab_β = u[β] + u0_β
+                        λ_βα = @_fma(u_lab_β, B_tot[α], -B_tot[β] * u_lab_α)
+                        if u0_β != zero(FT)
+                            λ_βα -= u0_β * B_evol[α]
+                        end
+                        flux = @_fma(FT(lat_m.c[β, k]), λ_βα, flux)
+                    end
+                    return @inbounds w_k * @_fma(inv_cs2, flux, B_evol[α])
+
                 end
-                flux = @_fma(FT(lat_m.c[β, k]), λ_βα, flux)
-            end
-            @inbounds w_k * @_fma(inv_cs2, flux, B_evol[α])
-        end,
+            ), Val(C)
+        ),
     )
 end
 
@@ -498,40 +516,52 @@ uses Tanaka (1994) strictly positive perturbation energy `E_1` splitting around 
     end
 
     q_E = SVector{D, FT}(
-        ntuple(Val(D)) do α
-            @inbounds begin
-                val = H_flux * u_tilde[α]
-                if HasMHD
-                    b_poynt = SplitB0 ? (B_evol[α] + B0[α]) : B_evol[α]
-                    val - inv_mu0 * u_dot_B * b_poynt
-                else
-                    val
+        ntuple(
+            (
+                @inline function (α)
+
+                    return @inbounds begin
+                        val = H_flux * u_tilde[α]
+                        if HasMHD
+                            b_poynt = SplitB0 ? (B_evol[α] + B0[α]) : B_evol[α]
+                            val - inv_mu0 * u_dot_B * b_poynt
+                        else
+                            val
+                        end
+                    end
+
                 end
-            end
-        end,
+            ), Val(D)
+        ),
     )
 
     p_over_rho = p / rho
     R_E_dev = SMatrix{D, D, FT, D * D}(
-        ntuple(Val(D * D)) do idx
-            α = mod1(idx, D)
-            β = fld1(idx, D)
-            @inbounds begin
-                val = FT(0.5) * (q_E[α] * u_tilde[β] + q_E[β] * u_tilde[α]) + p * u_tilde[α] * u_tilde[β]
-                if α == β
-                    val += p_over_rho * H_flux - cs2 * E_tot_tilde
-                end
-                if HasMHD
-                    if SplitB0
-                        bb = @_fma(B0[α], B_evol[β], @_fma(B_evol[α], B0[β], B_evol[α] * B_evol[β]))
-                        val -= p_over_rho * inv_mu0 * bb
-                    else
-                        val -= p_over_rho * inv_mu0 * B_evol[α] * B_evol[β]
+        ntuple(
+            (
+                @inline function (idx)
+
+                    α = mod1(idx, D)
+                    β = fld1(idx, D)
+                    return @inbounds begin
+                        val = FT(0.5) * (q_E[α] * u_tilde[β] + q_E[β] * u_tilde[α]) + p * u_tilde[α] * u_tilde[β]
+                        if α == β
+                            val += p_over_rho * H_flux - cs2 * E_tot_tilde
+                        end
+                        if HasMHD
+                            if SplitB0
+                                bb = @_fma(B0[α], B_evol[β], @_fma(B_evol[α], B0[β], B_evol[α] * B_evol[β]))
+                                val -= p_over_rho * inv_mu0 * bb
+                            else
+                                val -= p_over_rho * inv_mu0 * B_evol[α] * B_evol[β]
+                            end
+                        end
+                        val
                     end
+
                 end
-                val
-            end
-        end,
+            ), Val(D * D)
+        ),
     )
     return q_E, R_E_dev
 end
@@ -720,48 +750,52 @@ any curl-free static `B0`), and energy flux uses the Tanaka perturbation Poyntin
 
     U = SVector{C + 2, FT}(
         ntuple(
-            m -> begin
-                if m == 1
-                    rho
-                elseif m <= C + 1
-                    m_vec[m - 1]
-                else
-                    E_tot
+            @inline(
+                m -> begin
+                    if m == 1
+                        rho
+                    elseif m <= C + 1
+                        m_vec[m - 1]
+                    else
+                        E_tot
+                    end
                 end
-            end, Val(C + 2)
+            ), Val(C + 2)
         ),
     )
 
     F = SMatrix{D, C + 2, FT}(
         ntuple(
-            idx -> begin
-                β = ((idx - 1) % D) + 1
-                m = ((idx - 1) ÷ D) + 1
-                f_lab = if m == 1
-                    rho * u[β]
-                elseif m <= C + 1
-                    a = m - 1
-                    mom_fl = rho * u[a] * u[β] + (a == β ? p : zero(FT))
-                    if HasMHD
-                        max_cross = if SplitB0
-                            B0[a] * B_pert[β] + B_pert[a] * B0[β] + B_pert[a] * B_pert[β]
+            @inline(
+                idx -> begin
+                    β = ((idx - 1) % D) + 1
+                    m = ((idx - 1) ÷ D) + 1
+                    f_lab = if m == 1
+                        rho * u[β]
+                    elseif m <= C + 1
+                        a = m - 1
+                        mom_fl = rho * u[a] * u[β] + (a == β ? p : zero(FT))
+                        if HasMHD
+                            max_cross = if SplitB0
+                                B0[a] * B_pert[β] + B_pert[a] * B0[β] + B_pert[a] * B_pert[β]
+                            else
+                                B_pert[a] * B_pert[β]
+                            end
+                            mom_fl + (a == β ? p_mag_pert : zero(FT)) - inv_mu0 * max_cross
                         else
-                            B_pert[a] * B_pert[β]
+                            mom_fl
                         end
-                        mom_fl + (a == β ? p_mag_pert : zero(FT)) - inv_mu0 * max_cross
                     else
-                        mom_fl
+                        e_fl = H_hydro * u[β]
+                        if HasMHD
+                            e_fl + inv_mu0 * (Btot_dot_Bpert * u[β] - u_dot_Bpert * B_tot[β])
+                        else
+                            e_fl
+                        end
                     end
-                else
-                    e_fl = H_hydro * u[β]
-                    if HasMHD
-                        e_fl + inv_mu0 * (Btot_dot_Bpert * u[β] - u_dot_Bpert * B_tot[β])
-                    else
-                        e_fl
-                    end
+                    f_lab - FT(U0[β]) * U[m]
                 end
-                f_lab - FT(U0[β]) * U[m]
-            end, Val(D * (C + 2))
+            ), Val(D * (C + 2))
         ),
     )
     return U, F

@@ -23,13 +23,19 @@ cell matrix.
         ::Val{C},
     ) where {Qm, C_mag, C, FT <: AbstractFloat}
     B_evol = SVector{C, FT}(
-        ntuple(Val(C)) do a
-            s = zero(FT)
-            @inbounds for k in 1:Qm
-                s += g_loc[k, a]
-            end
-            s
-        end,
+        ntuple(
+            (
+                @inline function (a)
+
+                    s = zero(FT)
+                    @inbounds for k in 1:Qm
+                        s += g_loc[k, a]
+                    end
+                    return s
+
+                end
+            ), Val(C)
+        ),
     )
     psi_raw = zero(FT)
     @inbounds for k in 1:Qm
@@ -104,11 +110,17 @@ Evaluate the augmented `(C + 1)`-component Dellar-Dedner GLM equilibrium vector
         ::Val{C_mag} = Val(C + 1),
     ) where {D, Qm, C, NU, FT <: AbstractFloat, C_mag}
     return SVector{C_mag, FT}(
-        ntuple(Val(C_mag)) do a
-            _eq_glm_component(
-                lat_m, k, a, u_tilde, B_evol, B_tot, psi, psi, ch2, U0_ft, Val(C),
-            )
-        end,
+        ntuple(
+            (
+                @inline function (a)
+
+                    return _eq_glm_component(
+                        lat_m, k, a, u_tilde, B_evol, B_tot, psi, psi, ch2, U0_ft, Val(C),
+                    )
+
+                end
+            ), Val(C_mag)
+        ),
     )
 end
 
@@ -138,15 +150,21 @@ equilibrium (`ω_ψ = 1/τ_ψ`, `ψ_eq = d_psi_half * ψ`).
     omega_psi = one(FT) / tau_psi
     psi_damped = d_psi_half * psi
     return SMatrix{Qm, C_mag, FT, Qm * C_mag}(
-        ntuple(Val(Qm * C_mag)) do idx
-            k = mod1(idx, Qm)
-            a = fld1(idx, Qm)
-            g_eq_ka = _eq_glm_component(
-                lat_m, k, a, u_tilde, B_evol, B_tot, psi, psi_damped, ch2, U0_ft, Val(C),
-            )
-            w_a = a <= C ? omega_g : omega_psi
-            @inbounds @_fma(-w_a, g_loc[k, a] - g_eq_ka, g_loc[k, a])
-        end,
+        ntuple(
+            (
+                @inline function (idx)
+
+                    k = mod1(idx, Qm)
+                    a = fld1(idx, Qm)
+                    g_eq_ka = _eq_glm_component(
+                        lat_m, k, a, u_tilde, B_evol, B_tot, psi, psi_damped, ch2, U0_ft, Val(C),
+                    )
+                    w_a = a <= C ? omega_g : omega_psi
+                    return @inbounds @_fma(-w_a, g_loc[k, a] - g_eq_ka, g_loc[k, a])
+
+                end
+            ), Val(Qm * C_mag)
+        ),
     )
 end
 
@@ -160,54 +178,92 @@ function divergence_B_l2(
         B_arr::AbstractArray{FT},
         grid::UniformGrid{D, FT},
     ) where {D, FT <: AbstractFloat}
-    B_host = B_arr isa Array ? B_arr : Array(B_arr)
     ir = interior_ranges(grid)
     inv_2dx = FT(0.5) / grid.dx
-    C = size(B_host, D + 1)
-    sum_div_sq = zero(FT)
-    sum_b_sq = zero(FT)
-    ncells = 0
-    if D == 1
-        @inbounds for ix in ir[1]
-            div_b = inv_2dx * (B_host[ix + 1, 1] - B_host[ix - 1, 1])
-            sum_div_sq += div_b * div_b
-            for a in 1:C
-                b = B_host[ix, a]
-                sum_b_sq += b * b
+    C = size(B_arr, D + 1)
+    if B_arr isa Array
+        sum_div_sq = zero(FT)
+        sum_b_sq = zero(FT)
+        ncells = 0
+        if D == 1
+            @inbounds for ix in ir[1]
+                div_b = inv_2dx * (B_arr[ix + 1, 1] - B_arr[ix - 1, 1])
+                sum_div_sq += div_b * div_b
+                for a in 1:C
+                    b = B_arr[ix, a]
+                    sum_b_sq += b * b
+                end
+                ncells += 1
             end
-            ncells += 1
-        end
-    elseif D == 2
-        @inbounds for iy in ir[2], ix in ir[1]
-            div_b = inv_2dx * (
-                (B_host[ix + 1, iy, 1] - B_host[ix - 1, iy, 1]) +
-                    (B_host[ix, iy + 1, 2] - B_host[ix, iy - 1, 2])
-            )
-            sum_div_sq += div_b * div_b
-            for a in 1:C
-                b = B_host[ix, iy, a]
-                sum_b_sq += b * b
+        elseif D == 2
+            @inbounds for iy in ir[2], ix in ir[1]
+                div_b = inv_2dx * (
+                    (B_arr[ix + 1, iy, 1] - B_arr[ix - 1, iy, 1]) +
+                        (B_arr[ix, iy + 1, 2] - B_arr[ix, iy - 1, 2])
+                )
+                sum_div_sq += div_b * div_b
+                for a in 1:C
+                    b = B_arr[ix, iy, a]
+                    sum_b_sq += b * b
+                end
+                ncells += 1
             end
-            ncells += 1
+        else
+            @inbounds for iz in ir[3], iy in ir[2], ix in ir[1]
+                div_b = inv_2dx * (
+                    (B_arr[ix + 1, iy, iz, 1] - B_arr[ix - 1, iy, iz, 1]) +
+                        (B_arr[ix, iy + 1, iz, 2] - B_arr[ix, iy - 1, iz, 2]) +
+                        (B_arr[ix, iy, iz + 1, 3] - B_arr[ix, iy, iz - 1, 3])
+                )
+                sum_div_sq += div_b * div_b
+                for a in 1:C
+                    b = B_arr[ix, iy, iz, a]
+                    sum_b_sq += b * b
+                end
+                ncells += 1
+            end
         end
+        div_l2 = sqrt(sum_div_sq / max(ncells, 1))
+        B_l2 = sqrt(sum_b_sq / max(ncells, 1))
+        return div_l2, B_l2, div_l2 / max(B_l2, eps(FT))
     else
-        @inbounds for iz in ir[3], iy in ir[2], ix in ir[1]
-            div_b = inv_2dx * (
-                (B_host[ix + 1, iy, iz, 1] - B_host[ix - 1, iy, iz, 1]) +
-                    (B_host[ix, iy + 1, iz, 2] - B_host[ix, iy - 1, iz, 2]) +
-                    (B_host[ix, iy, iz + 1, 3] - B_host[ix, iy, iz - 1, 3])
+        ncells = prod(length, ir)
+        sum_div_sq = if D == 1
+            r1 = ir[1]
+            mapreduce(
+                (bp, bm) -> abs2(inv_2dx * (bp - bm)), +,
+                @view(B_arr[(first(r1) + 1):(last(r1) + 1), 1]),
+                @view(B_arr[(first(r1) - 1):(last(r1) - 1), 1]);
+                init = zero(FT),
             )
-            sum_div_sq += div_b * div_b
-            for a in 1:C
-                b = B_host[ix, iy, iz, a]
-                sum_b_sq += b * b
-            end
-            ncells += 1
+        elseif D == 2
+            r1, r2 = ir[1], ir[2]
+            mapreduce(
+                (xp, xm, yp, ym) -> abs2(inv_2dx * ((xp - xm) + (yp - ym))), +,
+                @view(B_arr[(first(r1) + 1):(last(r1) + 1), r2, 1]),
+                @view(B_arr[(first(r1) - 1):(last(r1) - 1), r2, 1]),
+                @view(B_arr[r1, (first(r2) + 1):(last(r2) + 1), 2]),
+                @view(B_arr[r1, (first(r2) - 1):(last(r2) - 1), 2]);
+                init = zero(FT),
+            )
+        else
+            r1, r2, r3 = ir[1], ir[2], ir[3]
+            mapreduce(
+                (xp, xm, yp, ym, zp, zm) -> abs2(inv_2dx * ((xp - xm) + (yp - ym) + (zp - zm))), +,
+                @view(B_arr[(first(r1) + 1):(last(r1) + 1), r2, r3, 1]),
+                @view(B_arr[(first(r1) - 1):(last(r1) - 1), r2, r3, 1]),
+                @view(B_arr[r1, (first(r2) + 1):(last(r2) + 1), r3, 2]),
+                @view(B_arr[r1, (first(r2) - 1):(last(r2) - 1), r3, 2]),
+                @view(B_arr[r1, r2, (first(r3) + 1):(last(r3) + 1), 3]),
+                @view(B_arr[r1, r2, (first(r3) - 1):(last(r3) - 1), 3]);
+                init = zero(FT),
+            )
         end
+        sum_b_sq = mapreduce(abs2, +, @view(B_arr[ir..., 1:C]); init = zero(FT))
+        div_l2 = sqrt(sum_div_sq / max(ncells, 1))
+        B_l2 = sqrt(sum_b_sq / max(ncells, 1))
+        return div_l2, B_l2, div_l2 / max(B_l2, eps(FT))
     end
-    div_l2 = sqrt(sum_div_sq / max(ncells, 1))
-    B_l2 = sqrt(sum_b_sq / max(ncells, 1))
-    return div_l2, B_l2, div_l2 / max(B_l2, eps(FT))
 end
 
 end # module LatticeGLM

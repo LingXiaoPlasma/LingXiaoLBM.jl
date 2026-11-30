@@ -1,6 +1,7 @@
 module Ionosphere
 
-using KernelAbstractions: @Const, @index, @kernel, CPU, KernelAbstractions, synchronize
+using KernelAbstractions: @Const, @index, @kernel, CPU, KernelAbstractions
+using ..BackendServices: _launch_ka, _sync_cpu_ka!
 using IonosphereElectrodynamics:
     IonosphereElectrodynamics,
     AbstractConductanceModel,
@@ -389,12 +390,12 @@ function update_ionosphere!(
             )
         end
     else
-        k = _sample_Jr_kernel!(backend)
+        k = _launch_ka(_sample_Jr_kernel!, backend, Val(2))
         k(
             c.d_Jr, B_arr, dip, grid, sol.frame, sol.dtheta, sol.dphi, c.r_sample, inv_mu0;
             ndrange = (nt, np),
         )
-        synchronize(backend)
+        _sync_cpu_ka!(backend)
         if !(backend isa CPU)
             copyto!(sol.jr_outward, c.d_Jr)
         end

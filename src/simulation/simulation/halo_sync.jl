@@ -109,9 +109,7 @@ end
         _apply_periodic_sweep!(h_buf, grid, Q, backend, use_ka)
         g_buf !== nothing && _apply_periodic_mag_sweep!(g_buf, grid, Qm, C_mag, backend, use_ka)
         _apply_periodic_scalar_sweep!(filt_arr, grid, backend, use_ka)
-        if use_ka || !(backend isa CPU)
-            synchronize(backend)
-        end
+        _sync_cpu_ka!(backend)
     end
     return nothing
 end
@@ -129,9 +127,7 @@ end
         phi2_buf !== nothing && _apply_periodic_sweep!(phi2_buf, grid, Qt, backend, use_ka; per_x = px, per_y = py)
         _apply_periodic_sweep!(h_buf, grid, Q, backend, use_ka; per_x = px, per_y = py)
         _apply_periodic_scalar_sweep!(filt_arr, grid, backend, use_ka; per_x = px, per_y = py)
-        if use_ka || !(backend isa CPU)
-            synchronize(backend)
-        end
+        _sync_cpu_ka!(backend)
     end
     return nothing
 end
@@ -148,9 +144,7 @@ end
         _apply_periodic_sweep!(f_buf, grid, Q, backend, use_ka; per_x = px, per_y = py, per_z = pz)
         _apply_periodic_sweep!(h_buf, grid, Q, backend, use_ka; per_x = px, per_y = py, per_z = pz)
         _apply_periodic_scalar_sweep!(filt_arr, grid, backend, use_ka; per_x = px, per_y = py, per_z = pz)
-        if use_ka || !(backend isa CPU)
-            synchronize(backend)
-        end
+        _sync_cpu_ka!(backend)
     end
     return nothing
 end

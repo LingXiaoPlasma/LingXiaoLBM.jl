@@ -18,6 +18,7 @@ using LingXiaoBase:
     mpi_p2p_exchange!,
     mpi_waitall!,
     run_simulated_ranks
+using ..BackendServices: _launch_ka_wg, _sync_cpu_ka!
 using ..Grids: UniformGrid
 using ..TimerUtils: @_cpu_batch
 
@@ -428,7 +429,7 @@ function pack_halo_axis!(
         has_lo && _pack_slab_cpu!(ex.dev_send_lo[d], arr, (h, N1, N2, ny_loc, h), n_slab, n_sp, K, vd, d)
         has_hi && _pack_slab_cpu!(ex.dev_send_hi[d], arr, (h, N1, N2, ny_loc, N_ax), n_slab, n_sp, K, vd, d)
     else
-        k = _pack_slab_ka_kernel!(backend)
+        k = _launch_ka_wg(_pack_slab_ka_kernel!, backend, (32, 8))
         has_lo && k(ex.dev_send_lo[d], arr, h, N1, N2, ny_loc, h, n_slab, n_sp, vd, d; ndrange = (n_slab, K))
         has_hi && k(ex.dev_send_hi[d], arr, h, N1, N2, ny_loc, N_ax, n_slab, n_sp, vd, d; ndrange = (n_slab, K))
         synchronize(backend)
@@ -463,10 +464,10 @@ function unpack_halo_axis!(
         has_lo && _unpack_slab_cpu!(arr, ex.dev_recv_lo[d], (h, N1, N2, ny_loc, 0), n_slab, n_sp, K, vd, d)
         has_hi && _unpack_slab_cpu!(arr, ex.dev_recv_hi[d], (h, N1, N2, ny_loc, h + N_ax), n_slab, n_sp, K, vd, d)
     else
-        k = _unpack_slab_ka_kernel!(backend)
+        k = _launch_ka_wg(_unpack_slab_ka_kernel!, backend, (32, 8))
         has_lo && k(arr, ex.dev_recv_lo[d], h, N1, N2, ny_loc, 0, n_slab, n_sp, vd, d; ndrange = (n_slab, K))
         has_hi && k(arr, ex.dev_recv_hi[d], h, N1, N2, ny_loc, h + N_ax, n_slab, n_sp, vd, d; ndrange = (n_slab, K))
-        synchronize(backend)
+        _sync_cpu_ka!(backend)
     end
     return nothing
 end
@@ -486,9 +487,9 @@ function _apply_local_periodic_axis!(
     if !use_ka && backend isa CPU && arr isa Array
         _local_periodic_slab_cpu!(arr, h, N1, N2, ny_loc, N_ax, n_slab, n_sp, K, vd, d)
     else
-        k = _local_periodic_slab_ka_kernel!(backend)
+        k = _launch_ka_wg(_local_periodic_slab_ka_kernel!, backend, (32, 8))
         k(arr, h, N1, N2, ny_loc, N_ax, n_sp, vd, d; ndrange = (n_slab, K))
-        synchronize(backend)
+        _sync_cpu_ka!(backend)
     end
     return nothing
 end

@@ -1,8 +1,9 @@
 module NestedRefinement
 
 using Atomix: Atomix
-using KernelAbstractions: @Const, @index, @kernel, CPU, KernelAbstractions, synchronize
+using KernelAbstractions: @Const, @index, @kernel, CPU, KernelAbstractions, get_backend
 using StaticArrays: SMatrix, SVector
+using ..BackendServices: _launch_ka, _sync_cpu_ka!
 using ..Collisions:
     BGKCollision,
     CumulantCollision,
@@ -30,7 +31,7 @@ using ..Forcing:
     guo_raw_term,
     has_forcing
 using ..Grids: UniformGrid
-using ..Lattices: VelocitySet
+using ..Lattices: VelocitySet, _gpu_lat
 using ..TimerUtils: @_cpu_batch
 
 export NestedBox,

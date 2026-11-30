@@ -143,6 +143,7 @@ function _apply_periodic_mag_sweep!(
     else
         k1 = _periodic_mag_axis1_1d_kernel!(backend)
         k1(arr, grid.halo, grid.N[1], Qm, C_mag; ndrange = (grid.halo,))
+        _sync_cpu_ka!(backend)
     end
     return nothing
 end
@@ -156,13 +157,15 @@ function _apply_periodic_mag_sweep!(
         per_y && _periodic_fill_mag_axis2_cpu!(arr, grid, Qm, C_mag)
     else
         if per_x
-            k1 = _periodic_mag_axis1_2d_kernel!(backend)
+            k1 = _launch_ka_wg(_periodic_mag_axis1_2d_kernel!, backend, (1, 256))
             k1(arr, grid.halo, grid.N[1], Qm, C_mag; ndrange = (grid.halo, grid.N_tot[2]))
+            per_y && _sync_cpu_ka!(backend)
         end
         if per_y
-            k2 = _periodic_mag_axis2_2d_kernel!(backend)
+            k2 = _launch_ka_wg(_periodic_mag_axis2_2d_kernel!, backend, (256, 1))
             k2(arr, grid.halo, grid.N[2], Qm, C_mag; ndrange = (grid.N_tot[1], grid.halo))
         end
+        (per_x || per_y) && _sync_cpu_ka!(backend)
     end
     return nothing
 end
@@ -177,17 +180,20 @@ function _apply_periodic_mag_sweep!(
         per_z && _periodic_fill_mag_axis3_cpu!(arr, grid, Qm, C_mag)
     else
         if per_x
-            k1 = _periodic_mag_axis1_3d_kernel!(backend)
+            k1 = _launch_ka_wg(_periodic_mag_axis1_3d_kernel!, backend, (1, 32, 4))
             k1(arr, grid.halo, grid.N[1], Qm, C_mag; ndrange = (grid.halo, grid.N_tot[2], grid.N_tot[3]))
+            (per_y || per_z) && _sync_cpu_ka!(backend)
         end
         if per_y
-            k2 = _periodic_mag_axis2_3d_kernel!(backend)
+            k2 = _launch_ka_wg(_periodic_mag_axis2_3d_kernel!, backend, (32, 1, 4))
             k2(arr, grid.halo, grid.N[2], Qm, C_mag; ndrange = (grid.N_tot[1], grid.halo, grid.N_tot[3]))
+            per_z && _sync_cpu_ka!(backend)
         end
         if per_z
-            k3 = _periodic_mag_axis3_3d_kernel!(backend)
+            k3 = _launch_ka_wg(_periodic_mag_axis3_3d_kernel!, backend, (32, 4, 1))
             k3(arr, grid.halo, grid.N[3], Qm, C_mag; ndrange = (grid.N_tot[1], grid.N_tot[2], grid.halo))
         end
+        (per_x || per_y || per_z) && _sync_cpu_ka!(backend)
     end
     return nothing
 end
@@ -456,7 +462,7 @@ function _apply_face_mag_bc!(
                 )
             end
         else
-            k = _mag_fs_face_2d_kernel!(backend)
+            k = _launch_ka(_mag_fs_face_2d_kernel!, backend, Val(1))
             k(g_src, lat_m, refl, h, N_ax, axis, side, inward, vc; ndrange = (Nt_tot,))
         end
         return nothing
@@ -469,7 +475,7 @@ function _apply_face_mag_bc!(
             _cell_mag_face_bc!(g_src, I_b, lat_m, refl, mspec, axis, inward, vc)
         end
     else
-        k = _mag_face_2d_kernel!(backend)
+        k = _launch_ka(_mag_face_2d_kernel!, backend, Val(1))
         k(g_src, lat_m, refl, mspec, h, N_ax, axis, side, inward, vc; ndrange = (Nt,))
     end
     return nothing
@@ -497,7 +503,7 @@ function _apply_face_mag_bc!(
                 )
             end
         else
-            k = _mag_fs_face_3d_kernel!(backend)
+            k = _launch_ka(_mag_fs_face_3d_kernel!, backend, Val(2))
             k(g_src, lat_m, refl, h, N_ax, axis, side, inward, vc; ndrange = (N1_tot, N2_tot))
         end
         return nothing
@@ -512,7 +518,7 @@ function _apply_face_mag_bc!(
             _cell_mag_face_bc!(g_src, I_b, lat_m, refl, mspec, axis, inward, vc)
         end
     else
-        k = _mag_face_3d_kernel!(backend)
+        k = _launch_ka(_mag_face_3d_kernel!, backend, Val(2))
         k(g_src, lat_m, refl, mspec, h, N_ax, axis, side, inward, vc; ndrange = (N1, N2))
     end
     return nothing
@@ -559,28 +565,29 @@ function apply_magnetic_bcs!(
         B0_arr = nothing,
     ) where {Qm, FT, C}
     C_mag = size(g_src, 3)
+    lat_mk = _gpu_lat(backend, lat_m)
     if bcs.faces[1] isa PeriodicBoundary
         _apply_periodic_mag_sweep!(g_src, grid, Qm, C_mag, backend, use_ka)
     else
         if bcs.faces[1] isa SupersonicInflowBoundary
             _apply_face_mag_bc!(
-                bcs.faces[1], g_src, grid, lat_m, 1, 1, vc, backend, use_ka;
+                bcs.faces[1], g_src, grid, lat_mk, 1, 1, vc, backend, use_ka;
                 ch2 = ch2, u_shift = u_shift, B0_arr = B0_arr,
             )
         else
-            _apply_face_mag_bc!(bcs.faces[1], g_src, grid, lat_m, 1, 1, vc, backend, use_ka)
+            _apply_face_mag_bc!(bcs.faces[1], g_src, grid, lat_mk, 1, 1, vc, backend, use_ka)
         end
         if bcs.faces[2] isa SupersonicInflowBoundary
             _apply_face_mag_bc!(
-                bcs.faces[2], g_src, grid, lat_m, 1, 2, vc, backend, use_ka;
+                bcs.faces[2], g_src, grid, lat_mk, 1, 2, vc, backend, use_ka;
                 ch2 = ch2, u_shift = u_shift, B0_arr = B0_arr,
             )
         else
-            _apply_face_mag_bc!(bcs.faces[2], g_src, grid, lat_m, 1, 2, vc, backend, use_ka)
+            _apply_face_mag_bc!(bcs.faces[2], g_src, grid, lat_mk, 1, 2, vc, backend, use_ka)
         end
     end
-    if use_ka || !(backend isa CPU)
-        synchronize(backend)
+    if use_ka
+        _sync_cpu_ka!(backend)
     end
     return nothing
 end
@@ -598,6 +605,7 @@ function apply_magnetic_bcs!(
         B0_arr = nothing,
     ) where {Qm, FT, C}
     C_mag = size(g_src, 4)
+    lat_mk = _gpu_lat(backend, lat_m)
     per_x = bcs.faces[1] isa PeriodicBoundary
     per_y = bcs.faces[3] isa PeriodicBoundary
     if per_x || per_y
@@ -605,16 +613,16 @@ function apply_magnetic_bcs!(
             g_src, grid, Qm, C_mag, backend, use_ka; per_x = per_x, per_y = per_y
         )
     end
-    _apply_mag_wall_only!(bcs.faces[1], g_src, grid, lat_m, 1, 1, vc, backend, use_ka)
-    _apply_mag_wall_only!(bcs.faces[2], g_src, grid, lat_m, 1, 2, vc, backend, use_ka)
-    _apply_mag_wall_only!(bcs.faces[3], g_src, grid, lat_m, 2, 1, vc, backend, use_ka)
-    _apply_mag_wall_only!(bcs.faces[4], g_src, grid, lat_m, 2, 2, vc, backend, use_ka)
-    _apply_mag_open_only!(bcs.faces[1], g_src, B0_arr, grid, lat_m, 1, 1, vc, backend, use_ka, ch2, u_shift)
-    _apply_mag_open_only!(bcs.faces[2], g_src, B0_arr, grid, lat_m, 1, 2, vc, backend, use_ka, ch2, u_shift)
-    _apply_mag_open_only!(bcs.faces[3], g_src, B0_arr, grid, lat_m, 2, 1, vc, backend, use_ka, ch2, u_shift)
-    _apply_mag_open_only!(bcs.faces[4], g_src, B0_arr, grid, lat_m, 2, 2, vc, backend, use_ka, ch2, u_shift)
-    if use_ka || !(backend isa CPU)
-        synchronize(backend)
+    _apply_mag_wall_only!(bcs.faces[1], g_src, grid, lat_mk, 1, 1, vc, backend, use_ka)
+    _apply_mag_wall_only!(bcs.faces[2], g_src, grid, lat_mk, 1, 2, vc, backend, use_ka)
+    _apply_mag_wall_only!(bcs.faces[3], g_src, grid, lat_mk, 2, 1, vc, backend, use_ka)
+    _apply_mag_wall_only!(bcs.faces[4], g_src, grid, lat_mk, 2, 2, vc, backend, use_ka)
+    _apply_mag_open_only!(bcs.faces[1], g_src, B0_arr, grid, lat_mk, 1, 1, vc, backend, use_ka, ch2, u_shift)
+    _apply_mag_open_only!(bcs.faces[2], g_src, B0_arr, grid, lat_mk, 1, 2, vc, backend, use_ka, ch2, u_shift)
+    _apply_mag_open_only!(bcs.faces[3], g_src, B0_arr, grid, lat_mk, 2, 1, vc, backend, use_ka, ch2, u_shift)
+    _apply_mag_open_only!(bcs.faces[4], g_src, B0_arr, grid, lat_mk, 2, 2, vc, backend, use_ka, ch2, u_shift)
+    if use_ka
+        _sync_cpu_ka!(backend)
     end
     return nothing
 end
@@ -632,6 +640,7 @@ function apply_magnetic_bcs!(
         B0_arr = nothing,
     ) where {Qm, FT, C}
     C_mag = size(g_src, 5)
+    lat_mk = _gpu_lat(backend, lat_m)
     per_x = bcs.faces[1] isa PeriodicBoundary
     per_y = bcs.faces[3] isa PeriodicBoundary
     per_z = bcs.faces[5] isa PeriodicBoundary
@@ -640,20 +649,20 @@ function apply_magnetic_bcs!(
             g_src, grid, Qm, C_mag, backend, use_ka; per_x = per_x, per_y = per_y, per_z = per_z
         )
     end
-    _apply_mag_wall_only!(bcs.faces[1], g_src, grid, lat_m, 1, 1, vc, backend, use_ka)
-    _apply_mag_wall_only!(bcs.faces[2], g_src, grid, lat_m, 1, 2, vc, backend, use_ka)
-    _apply_mag_wall_only!(bcs.faces[3], g_src, grid, lat_m, 2, 1, vc, backend, use_ka)
-    _apply_mag_wall_only!(bcs.faces[4], g_src, grid, lat_m, 2, 2, vc, backend, use_ka)
-    _apply_mag_wall_only!(bcs.faces[5], g_src, grid, lat_m, 3, 1, vc, backend, use_ka)
-    _apply_mag_wall_only!(bcs.faces[6], g_src, grid, lat_m, 3, 2, vc, backend, use_ka)
-    _apply_mag_open_only!(bcs.faces[1], g_src, B0_arr, grid, lat_m, 1, 1, vc, backend, use_ka, ch2, u_shift)
-    _apply_mag_open_only!(bcs.faces[2], g_src, B0_arr, grid, lat_m, 1, 2, vc, backend, use_ka, ch2, u_shift)
-    _apply_mag_open_only!(bcs.faces[3], g_src, B0_arr, grid, lat_m, 2, 1, vc, backend, use_ka, ch2, u_shift)
-    _apply_mag_open_only!(bcs.faces[4], g_src, B0_arr, grid, lat_m, 2, 2, vc, backend, use_ka, ch2, u_shift)
-    _apply_mag_open_only!(bcs.faces[5], g_src, B0_arr, grid, lat_m, 3, 1, vc, backend, use_ka, ch2, u_shift)
-    _apply_mag_open_only!(bcs.faces[6], g_src, B0_arr, grid, lat_m, 3, 2, vc, backend, use_ka, ch2, u_shift)
-    if use_ka || !(backend isa CPU)
-        synchronize(backend)
+    _apply_mag_wall_only!(bcs.faces[1], g_src, grid, lat_mk, 1, 1, vc, backend, use_ka)
+    _apply_mag_wall_only!(bcs.faces[2], g_src, grid, lat_mk, 1, 2, vc, backend, use_ka)
+    _apply_mag_wall_only!(bcs.faces[3], g_src, grid, lat_mk, 2, 1, vc, backend, use_ka)
+    _apply_mag_wall_only!(bcs.faces[4], g_src, grid, lat_mk, 2, 2, vc, backend, use_ka)
+    _apply_mag_wall_only!(bcs.faces[5], g_src, grid, lat_mk, 3, 1, vc, backend, use_ka)
+    _apply_mag_wall_only!(bcs.faces[6], g_src, grid, lat_mk, 3, 2, vc, backend, use_ka)
+    _apply_mag_open_only!(bcs.faces[1], g_src, B0_arr, grid, lat_mk, 1, 1, vc, backend, use_ka, ch2, u_shift)
+    _apply_mag_open_only!(bcs.faces[2], g_src, B0_arr, grid, lat_mk, 1, 2, vc, backend, use_ka, ch2, u_shift)
+    _apply_mag_open_only!(bcs.faces[3], g_src, B0_arr, grid, lat_mk, 2, 1, vc, backend, use_ka, ch2, u_shift)
+    _apply_mag_open_only!(bcs.faces[4], g_src, B0_arr, grid, lat_mk, 2, 2, vc, backend, use_ka, ch2, u_shift)
+    _apply_mag_open_only!(bcs.faces[5], g_src, B0_arr, grid, lat_mk, 3, 1, vc, backend, use_ka, ch2, u_shift)
+    _apply_mag_open_only!(bcs.faces[6], g_src, B0_arr, grid, lat_mk, 3, 2, vc, backend, use_ka, ch2, u_shift)
+    if use_ka
+        _sync_cpu_ka!(backend)
     end
     return nothing
 end

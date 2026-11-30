@@ -302,22 +302,49 @@ function _transfer_array!(
         tag::Int,
     ) where {D, FT}
     isempty(src_arr) && return nothing
-    src_h = src_arr isa Array ? src_arr : Array(src_arr)
-    dst_h = dst_arr isa Array ? dst_arr : Array(dst_arr)
-    n_sp_s = prod(d -> size(src_h, d), 1:D)
-    K = div(length(src_h), n_sp_s)
-    for i in eachindex(sends)
-        s_counts[i] = _pack_box!(s_bufs[i], src_h, sends[i].ranges, K)
-    end
-    for j in eachindex(recvs)
-        r_counts[j] = recvs[j].n_cells * K
-    end
-    mpi_p2p_exchange!(s_peers, s_bufs, s_counts, r_peers, r_bufs, r_counts, comm; tag = tag)
-    for j in eachindex(recvs)
-        _unpack_box!(dst_h, r_bufs[j], recvs[j].ranges, K)
-    end
-    if !(dst_arr isa Array)
-        copyto!(dst_arr, dst_h)
+    n_sp_s = prod(d -> size(src_arr, d), 1:D)
+    K = div(length(src_arr), n_sp_s)
+    if src_arr isa Array && dst_arr isa Array
+        for i in eachindex(sends)
+            s_counts[i] = _pack_box!(s_bufs[i], src_arr, sends[i].ranges, K)
+        end
+        for j in eachindex(recvs)
+            r_counts[j] = recvs[j].n_cells * K
+        end
+        mpi_p2p_exchange!(s_peers, s_bufs, s_counts, r_peers, r_bufs, r_counts, comm; tag = tag)
+        for j in eachindex(recvs)
+            _unpack_box!(dst_arr, r_bufs[j], recvs[j].ranges, K)
+        end
+    else
+        src_r = reshape(src_arr, ntuple(d -> size(src_arr, d), Val(D))..., K)
+        dst_r = reshape(dst_arr, ntuple(d -> size(dst_arr, d), Val(D))..., K)
+        for i in eachindex(sends)
+            rng = sends[i].ranges
+            n_copy = sends[i].n_cells * K
+            if src_arr isa Array
+                s_counts[i] = _pack_box!(s_bufs[i], src_arr, rng, K)
+            else
+                sub_h = Array(@view(src_r[rng..., :]))
+                copyto!(s_bufs[i], 1, vec(sub_h), 1, n_copy)
+                s_counts[i] = n_copy
+            end
+        end
+        for j in eachindex(recvs)
+            r_counts[j] = recvs[j].n_cells * K
+        end
+        mpi_p2p_exchange!(s_peers, s_bufs, s_counts, r_peers, r_bufs, r_counts, comm; tag = tag)
+        for j in eachindex(recvs)
+            rng = recvs[j].ranges
+            if dst_arr isa Array
+                _unpack_box!(dst_arr, r_bufs[j], rng, K)
+            else
+                sub_sz = (ntuple(d -> length(rng[d]), Val(D))..., K)
+                n_copy = recvs[j].n_cells * K
+                tmp_d = similar(dst_arr, FT, sub_sz)
+                copyto!(tmp_d, reshape(@view(r_bufs[j][1:n_copy]), sub_sz))
+                @view(dst_r[rng..., :]) .= tmp_d
+            end
+        end
     end
     return nothing
 end

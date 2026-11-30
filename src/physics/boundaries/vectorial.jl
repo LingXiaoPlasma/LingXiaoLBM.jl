@@ -352,7 +352,7 @@ function _apply_face_vec_bc!(
             _cell_vectorial_wall_bc!(args[1], args[2], args[3], args[4], args[5], args[6], I_b, args[7], args[8], args[9], args[12], args[13], vc)
         end
     else
-        k = _vec_wall_2d_kernel!(backend)
+        k = _launch_ka(_vec_wall_2d_kernel!, backend, Val(1))
         k(f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, lat, bc, cparams, h, N_ax, axis, side, inward, vc; ndrange = (Nt,))
     end
     return nothing
@@ -378,7 +378,7 @@ function _apply_face_vec_bc!(
             _cell_vectorial_wall_bc!(args[1], args[2], args[3], args[4], args[5], args[6], I_b, args[7], args[8], args[9], args[12], args[13], vc)
         end
     else
-        k = _vec_wall_3d_kernel!(backend)
+        k = _launch_ka(_vec_wall_3d_kernel!, backend, Val(2))
         k(f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, lat, bc, cparams, h, N_ax, axis, side, inward, vc; ndrange = (N1, N2))
     end
     return nothing
@@ -421,7 +421,7 @@ function _apply_face_vec_bc!(
             _direct_vec_free_slip_cell!(f_src, _make_ci_2d(axis, k_g, kt), _make_ci_2d(axis, k_b, kt), lat, refl, axis, inward, vc)
         end
     else
-        k = _vec_fs_2d_kernel!(backend)
+        k = _launch_ka(_vec_fs_2d_kernel!, backend, Val(1))
         k(f_src, lat, refl, h, N_ax, axis, side, inward, vc; ndrange = (Nt_tot,))
     end
     return nothing
@@ -447,7 +447,7 @@ function _apply_face_vec_bc!(
             _direct_vec_free_slip_cell!(f_src, _make_ci_3d(axis, k_g, k1, k2), _make_ci_3d(axis, k_b, k1, k2), lat, refl, axis, inward, vc)
         end
     else
-        k = _vec_fs_3d_kernel!(backend)
+        k = _launch_ka(_vec_fs_3d_kernel!, backend, Val(2))
         k(f_src, lat, refl, h, N_ax, axis, side, inward, vc; ndrange = (N1_tot, N2_tot))
     end
     return nothing
@@ -492,7 +492,7 @@ function _apply_face_vec_bc!(
             _cell_vec_reg_bc!(args[1], args[2], args[3], args[4], args[5], args[6], I_b, args[7], args[8], args[9], args[12], args[13], kt, 1, vc)
         end
     else
-        k = _vec_reg_2d_kernel!(backend)
+        k = _launch_ka(_vec_reg_2d_kernel!, backend, Val(1))
         k(f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, lat, spec, cparams, h, N_ax, axis, side, inward, vc; ndrange = (Nt,))
     end
     return nothing
@@ -520,7 +520,7 @@ function _apply_face_vec_bc!(
             _cell_vec_reg_bc!(args[1], args[2], args[3], args[4], args[5], args[6], I_b, args[7], args[8], args[9], args[12], args[13], k1, k2, vc)
         end
     else
-        k = _vec_reg_3d_kernel!(backend)
+        k = _launch_ka(_vec_reg_3d_kernel!, backend, Val(2))
         k(f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, lat, spec, cparams, h, N_ax, axis, side, inward, vc; ndrange = (N1, N2))
     end
     return nothing
@@ -581,7 +581,7 @@ function _apply_face_vec_bc!(
                 end
             end
         else
-            k = _vec_split_super_2d_kernel!(backend)
+            k = _launch_ka(_vec_split_super_2d_kernel!, backend, Val(1))
             k(f_src, B0_arr, bc, lat, cparams, h, N_ax, axis, side, vc; ndrange = (Nt_tot,))
         end
     else
@@ -593,7 +593,7 @@ function _apply_face_vec_bc!(
                 end
             end
         else
-            k = _const_mag_2d_kernel!(backend)
+            k = _launch_ka(_const_mag_2d_kernel!, backend, Val(1))
             k(f_src, f_mat, h, N_ax, axis, side; ndrange = (Nt_tot,))
         end
     end
@@ -624,7 +624,7 @@ function _apply_face_vec_bc!(
                 end
             end
         else
-            k = _vec_split_super_3d_kernel!(backend)
+            k = _launch_ka(_vec_split_super_3d_kernel!, backend, Val(2))
             k(f_src, B0_arr, bc, lat, cparams, h, N_ax, axis, side, vc; ndrange = (N1_tot, N2_tot))
         end
     else
@@ -638,7 +638,7 @@ function _apply_face_vec_bc!(
                 end
             end
         else
-            k = _const_mag_3d_kernel!(backend)
+            k = _launch_ka(_const_mag_3d_kernel!, backend, Val(2))
             k(f_src, f_mat, h, N_ax, axis, side; ndrange = (N1_tot, N2_tot))
         end
     end
@@ -713,7 +713,7 @@ function _apply_face_vec_bc!(
                     end
                 end
             else
-                ks = _sponge_vec_2d_kernel!(backend)
+                ks = _launch_ka(_sponge_vec_2d_kernel!, backend, Val(1))
                 ks(f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, lat, cparams, sigma, cfg, vc; ndrange = (Nt,))
             end
         end
@@ -729,7 +729,7 @@ function _apply_face_vec_bc!(
             end
         end
     else
-        k = _extrap_mag_2d_kernel!(backend)
+        k = _launch_ka(_extrap_mag_2d_kernel!, backend, Val(1))
         k(f_src, Q, C + 2, h, N_ax, axis, side; ndrange = (Nt_tot,))
     end
     return nothing
@@ -765,7 +765,7 @@ function _apply_face_vec_bc!(
                     end
                 end
             else
-                ks = _sponge_vec_3d_kernel!(backend)
+                ks = _launch_ka(_sponge_vec_3d_kernel!, backend, Val(2))
                 ks(f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, lat, cparams, sigma, cfg, vc; ndrange = (N1, N2))
             end
         end
@@ -783,7 +783,7 @@ function _apply_face_vec_bc!(
             end
         end
     else
-        k = _extrap_mag_3d_kernel!(backend)
+        k = _launch_ka(_extrap_mag_3d_kernel!, backend, Val(2))
         k(f_src, Q, C + 2, h, N_ax, axis, side; ndrange = (N1_tot, N2_tot))
     end
     return nothing
@@ -830,14 +830,15 @@ function apply_vectorial_hydro_bcs!(
         use_ka::Bool = false,
     ) where {Q, FT, C}
     _validate_periodic_pairs(bcs)
+    lat_k = _gpu_lat(backend, lat)
     if bcs.faces[1] isa PeriodicBoundary
         _apply_periodic_mag_sweep!(f_src, grid, Q, C + 2, backend, use_ka)
     else
-        _apply_face_vec_bc!(bcs.faces[1], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat, cparams, 1, 1, vc, backend, use_ka)
-        _apply_face_vec_bc!(bcs.faces[2], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat, cparams, 1, 2, vc, backend, use_ka)
+        _apply_face_vec_bc!(bcs.faces[1], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat_k, cparams, 1, 1, vc, backend, use_ka)
+        _apply_face_vec_bc!(bcs.faces[2], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat_k, cparams, 1, 2, vc, backend, use_ka)
     end
-    if use_ka || !(backend isa CPU)
-        synchronize(backend)
+    if use_ka
+        _sync_cpu_ka!(backend)
     end
     return nothing
 end
@@ -858,21 +859,22 @@ function apply_vectorial_hydro_bcs!(
         use_ka::Bool = false,
     ) where {Q, FT, C}
     _validate_periodic_pairs(bcs)
+    lat_k = _gpu_lat(backend, lat)
     per_x = bcs.faces[1] isa PeriodicBoundary
     per_y = bcs.faces[3] isa PeriodicBoundary
     if per_x || per_y
         _apply_periodic_mag_sweep!(f_src, grid, Q, C + 2, backend, use_ka; per_x = per_x, per_y = per_y)
     end
-    _apply_vec_open_only!(bcs.faces[1], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat, cparams, 1, 1, vc, backend, use_ka)
-    _apply_vec_open_only!(bcs.faces[2], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat, cparams, 1, 2, vc, backend, use_ka)
-    _apply_vec_open_only!(bcs.faces[3], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat, cparams, 2, 1, vc, backend, use_ka)
-    _apply_vec_open_only!(bcs.faces[4], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat, cparams, 2, 2, vc, backend, use_ka)
-    _apply_vec_wall_only!(bcs.faces[1], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat, cparams, 1, 1, vc, backend, use_ka)
-    _apply_vec_wall_only!(bcs.faces[2], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat, cparams, 1, 2, vc, backend, use_ka)
-    _apply_vec_wall_only!(bcs.faces[3], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat, cparams, 2, 1, vc, backend, use_ka)
-    _apply_vec_wall_only!(bcs.faces[4], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat, cparams, 2, 2, vc, backend, use_ka)
-    if use_ka || !(backend isa CPU)
-        synchronize(backend)
+    _apply_vec_open_only!(bcs.faces[1], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat_k, cparams, 1, 1, vc, backend, use_ka)
+    _apply_vec_open_only!(bcs.faces[2], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat_k, cparams, 1, 2, vc, backend, use_ka)
+    _apply_vec_open_only!(bcs.faces[3], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat_k, cparams, 2, 1, vc, backend, use_ka)
+    _apply_vec_open_only!(bcs.faces[4], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat_k, cparams, 2, 2, vc, backend, use_ka)
+    _apply_vec_wall_only!(bcs.faces[1], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat_k, cparams, 1, 1, vc, backend, use_ka)
+    _apply_vec_wall_only!(bcs.faces[2], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat_k, cparams, 1, 2, vc, backend, use_ka)
+    _apply_vec_wall_only!(bcs.faces[3], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat_k, cparams, 2, 1, vc, backend, use_ka)
+    _apply_vec_wall_only!(bcs.faces[4], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat_k, cparams, 2, 2, vc, backend, use_ka)
+    if use_ka
+        _sync_cpu_ka!(backend)
     end
     return nothing
 end
@@ -893,26 +895,27 @@ function apply_vectorial_hydro_bcs!(
         use_ka::Bool = false,
     ) where {Q, FT, C}
     _validate_periodic_pairs(bcs)
+    lat_k = _gpu_lat(backend, lat)
     per_x = bcs.faces[1] isa PeriodicBoundary
     per_y = bcs.faces[3] isa PeriodicBoundary
     per_z = bcs.faces[5] isa PeriodicBoundary
     if per_x || per_y || per_z
         _apply_periodic_mag_sweep!(f_src, grid, Q, C + 2, backend, use_ka; per_x = per_x, per_y = per_y, per_z = per_z)
     end
-    _apply_vec_open_only!(bcs.faces[1], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat, cparams, 1, 1, vc, backend, use_ka)
-    _apply_vec_open_only!(bcs.faces[2], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat, cparams, 1, 2, vc, backend, use_ka)
-    _apply_vec_open_only!(bcs.faces[3], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat, cparams, 2, 1, vc, backend, use_ka)
-    _apply_vec_open_only!(bcs.faces[4], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat, cparams, 2, 2, vc, backend, use_ka)
-    _apply_vec_open_only!(bcs.faces[5], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat, cparams, 3, 1, vc, backend, use_ka)
-    _apply_vec_open_only!(bcs.faces[6], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat, cparams, 3, 2, vc, backend, use_ka)
-    _apply_vec_wall_only!(bcs.faces[1], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat, cparams, 1, 1, vc, backend, use_ka)
-    _apply_vec_wall_only!(bcs.faces[2], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat, cparams, 1, 2, vc, backend, use_ka)
-    _apply_vec_wall_only!(bcs.faces[3], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat, cparams, 2, 1, vc, backend, use_ka)
-    _apply_vec_wall_only!(bcs.faces[4], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat, cparams, 2, 2, vc, backend, use_ka)
-    _apply_vec_wall_only!(bcs.faces[5], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat, cparams, 3, 1, vc, backend, use_ka)
-    _apply_vec_wall_only!(bcs.faces[6], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat, cparams, 3, 2, vc, backend, use_ka)
-    if use_ka || !(backend isa CPU)
-        synchronize(backend)
+    _apply_vec_open_only!(bcs.faces[1], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat_k, cparams, 1, 1, vc, backend, use_ka)
+    _apply_vec_open_only!(bcs.faces[2], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat_k, cparams, 1, 2, vc, backend, use_ka)
+    _apply_vec_open_only!(bcs.faces[3], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat_k, cparams, 2, 1, vc, backend, use_ka)
+    _apply_vec_open_only!(bcs.faces[4], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat_k, cparams, 2, 2, vc, backend, use_ka)
+    _apply_vec_open_only!(bcs.faces[5], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat_k, cparams, 3, 1, vc, backend, use_ka)
+    _apply_vec_open_only!(bcs.faces[6], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat_k, cparams, 3, 2, vc, backend, use_ka)
+    _apply_vec_wall_only!(bcs.faces[1], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat_k, cparams, 1, 1, vc, backend, use_ka)
+    _apply_vec_wall_only!(bcs.faces[2], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat_k, cparams, 1, 2, vc, backend, use_ka)
+    _apply_vec_wall_only!(bcs.faces[3], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat_k, cparams, 2, 1, vc, backend, use_ka)
+    _apply_vec_wall_only!(bcs.faces[4], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat_k, cparams, 2, 2, vc, backend, use_ka)
+    _apply_vec_wall_only!(bcs.faces[5], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat_k, cparams, 3, 1, vc, backend, use_ka)
+    _apply_vec_wall_only!(bcs.faces[6], f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, grid, lat_k, cparams, 3, 2, vc, backend, use_ka)
+    if use_ka
+        _sync_cpu_ka!(backend)
     end
     return nothing
 end

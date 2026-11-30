@@ -169,7 +169,7 @@ function _apply_face_vec_bc!(
             end
         end
     else
-        k = _tv_vec_2d_kernel!(backend)
+        k = _launch_ka(_tv_vec_2d_kernel!, backend, Val(1))
         k(f_src, B0_arr, dv, lat, cparams, h, N_ax, axis, side, vc; ndrange = (Nt_tot,))
     end
     return nothing
@@ -201,7 +201,7 @@ function _apply_face_vec_bc!(
             end
         end
     else
-        k = _tv_vec_3d_kernel!(backend)
+        k = _launch_ka(_tv_vec_3d_kernel!, backend, Val(2))
         k(f_src, B0_arr, dv, lat, cparams, h, N_ax, axis, side, vc; ndrange = (N1_tot, N2_tot))
     end
     return nothing
@@ -300,7 +300,7 @@ function _apply_tv_mag_face!(
             end
         end
     else
-        k = _tv_mag_2d_kernel!(backend)
+        k = _launch_ka(_tv_mag_2d_kernel!, backend, Val(1))
         k(g_src, B0_arr, dv, lat_m, h, N_ax, axis, side, ch2, u_shift, vc, vc_mag; ndrange = (Nt_tot,))
     end
     return nothing
@@ -329,7 +329,7 @@ function _apply_tv_mag_face!(
             end
         end
     else
-        k = _tv_mag_3d_kernel!(backend)
+        k = _launch_ka(_tv_mag_3d_kernel!, backend, Val(2))
         k(g_src, B0_arr, dv, lat_m, h, N_ax, axis, side, ch2, u_shift, vc, vc_mag; ndrange = (N1_tot, N2_tot))
     end
     return nothing
@@ -485,7 +485,7 @@ function _apply_face_comp_macro_bc!(
             end
         end
     else
-        k = _tv_macro_2d_kernel!(backend)
+        k = _launch_ka(_tv_macro_2d_kernel!, backend, Val(1))
         k(rho_arr, u_arr, p_arr, T_arr, B_arr, dv, cparams, h, N_ax, axis, side, vc; ndrange = (Nt_tot,))
     end
     return nothing
@@ -520,7 +520,7 @@ function _apply_face_comp_macro_bc!(
             end
         end
     else
-        k = _tv_macro_3d_kernel!(backend)
+        k = _launch_ka(_tv_macro_3d_kernel!, backend, Val(2))
         k(rho_arr, u_arr, p_arr, T_arr, B_arr, dv, cparams, h, N_ax, axis, side, vc; ndrange = (N1_tot, N2_tot))
     end
     return nothing
@@ -588,7 +588,7 @@ function _apply_face_psi_bc!(
             end
         end
     else
-        k = _tv_psi_2d_kernel!(backend)
+        k = _launch_ka(_tv_psi_2d_kernel!, backend, Val(1))
         k(psi_arr, dv, h, N_ax, axis, side; ndrange = (Nt_tot,))
     end
     return nothing
@@ -615,7 +615,7 @@ function _apply_face_psi_bc!(
             end
         end
     else
-        k = _tv_psi_3d_kernel!(backend)
+        k = _launch_ka(_tv_psi_3d_kernel!, backend, Val(2))
         k(psi_arr, dv, h, N_ax, axis, side; ndrange = (N1_tot, N2_tot))
     end
     return nothing
@@ -684,7 +684,7 @@ function _apply_face_vel_bc!(
             end
         end
     else
-        k = _tv_vel_2d_kernel!(backend)
+        k = _launch_ka(_tv_vel_2d_kernel!, backend, Val(1))
         k(u, dv, h, N_ax, axis, side, vc; ndrange = (Nt_tot,))
     end
     return nothing
@@ -711,7 +711,7 @@ function _apply_face_vel_bc!(
             end
         end
     else
-        k = _tv_vel_3d_kernel!(backend)
+        k = _launch_ka(_tv_vel_3d_kernel!, backend, Val(2))
         k(u, dv, h, N_ax, axis, side, vc; ndrange = (N1_tot, N2_tot))
     end
     return nothing
@@ -866,7 +866,7 @@ function _apply_face_comp_pop_bc!(
                 end
             end
         else
-            k = _tv_split_comp_pop_2d_kernel!(backend)
+            k = _launch_ka(_tv_split_comp_pop_2d_kernel!, backend, Val(1))
             k(pop_src, B0_arr, dv, lat, cparams, h, N_ax, axis, side, vc; ndrange = (Nt_tot,))
         end
     else
@@ -880,7 +880,7 @@ function _apply_face_comp_pop_bc!(
                 end
             end
         else
-            k = _tv_comp_pop_2d_kernel!(backend)
+            k = _launch_ka(_tv_comp_pop_2d_kernel!, backend, Val(1))
             k(pop_src, dv, lat, cparams, h, N_ax, axis, side, vc; ndrange = (Nt_tot,))
         end
     end
@@ -917,7 +917,7 @@ function _apply_face_comp_pop_bc!(
                 end
             end
         else
-            k = _tv_split_comp_pop_3d_kernel!(backend)
+            k = _launch_ka(_tv_split_comp_pop_3d_kernel!, backend, Val(2))
             k(pop_src, B0_arr, dv, lat, cparams, h, N_ax, axis, side, vc; ndrange = (N1_tot, N2_tot))
         end
     else
@@ -933,7 +933,7 @@ function _apply_face_comp_pop_bc!(
                 end
             end
         else
-            k = _tv_comp_pop_3d_kernel!(backend)
+            k = _launch_ka(_tv_comp_pop_3d_kernel!, backend, Val(2))
             k(pop_src, dv, lat, cparams, h, N_ax, axis, side, vc; ndrange = (N1_tot, N2_tot))
         end
     end
@@ -1027,7 +1027,7 @@ function _apply_face_energy_bc!(
             end
         end
     else
-        k = _tv_energy_2d_kernel!(backend)
+        k = _launch_ka(_tv_energy_2d_kernel!, backend, Val(1))
         k(h_src, B0_arr, dv, lat, cparams, h, N_ax, axis, side, vc; ndrange = (Nt_tot,))
     end
     return nothing
@@ -1059,7 +1059,7 @@ function _apply_face_energy_bc!(
             end
         end
     else
-        k = _tv_energy_3d_kernel!(backend)
+        k = _launch_ka(_tv_energy_3d_kernel!, backend, Val(2))
         k(h_src, B0_arr, dv, lat, cparams, h, N_ax, axis, side, vc; ndrange = (N1_tot, N2_tot))
     end
     return nothing
@@ -1168,7 +1168,7 @@ function _apply_face_phi_bc!(
             end
         end
     else
-        k = _tv_phi_2d_kernel!(backend)
+        k = _launch_ka(_tv_phi_2d_kernel!, backend, Val(1))
         k(phi_src, B0_arr, dv, lat_t, inv_mu0, u_shift, h, N_ax, axis, side, a_comp, vc, vmhd, vsplit; ndrange = (Nt_tot,))
     end
     return nothing

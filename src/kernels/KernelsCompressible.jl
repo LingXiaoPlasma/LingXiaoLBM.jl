@@ -1,22 +1,42 @@
 module KernelsCompressible
 
 using Atomix: Atomix
-using KernelAbstractions: @Const, @index, @kernel, synchronize
+using KernelAbstractions: @Const, @index, @kernel, CPU
 using StaticArrays: SMatrix, SVector
+using ..BackendServices: _launch_ka, _sync_cpu_ka!
 using ..Collisions:
     AbstractCollisionModel,
+    MRTCollision,
+    _grad_u_trace,
     collide_compressible_cell,
     collide_compressible_transverse,
     collide_energy,
     collide_magnetic
 using ..CompressibleConfig: CompressibleParams
 using ..CubicDefect: _shift_axis_ci, compute_cubic_defect_tensor
-using ..Equilibrium: compute_hall_drift, compute_transverse_flux
-using ..Forcing: AbstractForcing, _resolve_force
+using ..Equilibrium:
+    compute_energy_flux_and_tensor,
+    compute_hall_drift,
+    compute_hall_poynting_flux,
+    compute_stress_deviator,
+    compute_transverse_flux,
+    equilibrium_energy,
+    equilibrium_hydro,
+    hermite3_compressible_equilibrium_term,
+    hermite3_hrr_term
+using ..Forcing:
+    AbstractForcing,
+    _forcing_array,
+    _forcing_proxy,
+    _reconstruct_forcing,
+    _resolve_force,
+    guo_raw_term,
+    has_forcing
 using ..ShockSensor: evaluate_filter_weight, evaluate_shock_sensor
 using ..Grids: UniformGrid, interior_range
 using ..KernelsHydroCPU:
     _fd_grad_u,
+    _read_at,
     _read_pop,
     _read_scalar,
     _read_vec,
@@ -27,14 +47,14 @@ using ..KernelsMHDCPU:
     _read_mag,
     _write_mag!
 using ..LatticeGLM: collide_magnetic_glm, extract_magnetic_glm_moment
-using ..Lattices: VelocitySet
+using ..Lattices: VelocitySet, _gpu_lat
 using ..Moments:
     extract_compressible_hydro_moments,
     extract_compressible_primitives,
     extract_energy_moment,
     extract_magnetic_moment,
     extract_transverse_moment
-using ..TimerUtils: @_cpu_batch, @_fma
+using ..TimerUtils: @_cpu_batch, @_fma, _fast_sqrt
 using ..TurbulenceLES: AbstractTurbulenceModel, NoTurbulenceModel, SmagorinskyLES
 
 export _pull_pop_shifted,

@@ -96,15 +96,21 @@ the Stokes bulk-trace term `p (γ - 5/3) (∇ ⋅ u)` on diagonal entries.
     div_u = _grad_u_trace(grad_u)
     bulk_adj = p_center * (gamma - FT(5) / FT(3)) * div_u
     return SMatrix{D, D, FT, D * D}(
-        ntuple(Val(D * D)) do idx
-            α = mod1(idx, D)
-            β = fld1(idx, D)
-            if α == β
-                @inbounds _axis_cubic_div(rho_arr, u_arr, p_arr, I, α, cs2, U0_ft[α]) + bulk_adj
-            else
-                zero(FT)
-            end
-        end,
+        ntuple(
+            (
+                @inline function (idx)
+
+                    α = mod1(idx, D)
+                    β = fld1(idx, D)
+                    return if α == β
+                        @inbounds _axis_cubic_div(rho_arr, u_arr, p_arr, I, α, cs2, U0_ft[α]) + bulk_adj
+                    else
+                        zero(FT)
+                    end
+
+                end
+            ), Val(D * D)
+        ),
     )
 end
 

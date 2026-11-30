@@ -1,5 +1,6 @@
 module Lattices
 
+using KernelAbstractions: CPU
 using StaticArrays: SMatrix, SVector
 
 export AbstractVelocitySet,
@@ -29,23 +30,45 @@ dimensions with `Q` lattice velocities.
 abstract type AbstractVelocitySet{D, Q, FT <: AbstractFloat} end
 
 """
-    VelocitySet{D, Q, FT, Name, DQ, QQ} <: AbstractVelocitySet{D, Q, FT}
+    VelocitySet{D, Q, FT, Name, DQ, QQ, CT, MT} <: AbstractVelocitySet{D, Q, FT}
 
 Compile-time parameterized discrete lattice velocity set in `D` spatial dimensions with
 `Q` discrete speeds, quadrature weights `w`, opposite-direction index map `opp`, speed of
 sound squared `cs2`, and weighted-orthogonal MRT transformation matrices `M` and `M_inv`.
 """
-struct VelocitySet{D, Q, FT <: AbstractFloat, Name, DQ, QQ} <: AbstractVelocitySet{D, Q, FT}
-    c::SMatrix{D, Q, Int, DQ}
+struct VelocitySet{D, Q, FT <: AbstractFloat, Name, DQ, QQ, CT <: Integer, MT} <: AbstractVelocitySet{D, Q, FT}
+    c::SMatrix{D, Q, CT, DQ}
     w::SVector{Q, FT}
     opp::SVector{Q, Int}
     cs2::FT
     inv_cs2::FT
     inv_cs4::FT
     halo::Int
-    M::SMatrix{Q, Q, FT, QQ}
-    M_inv::SMatrix{Q, Q, FT, QQ}
+    M::MT
+    M_inv::MT
 end
+
+@inline function _compact_velocity_set(
+        lat::VelocitySet{D, Q, FT, Name, DQ, QQ}
+    ) where {D, Q, FT, Name, DQ, QQ}
+    return VelocitySet{D, Q, FT, Name, DQ, QQ, Int8, Nothing}(
+        SMatrix{D, Q, Int8, DQ}(lat.c),
+        lat.w,
+        lat.opp,
+        lat.cs2,
+        lat.inv_cs2,
+        lat.inv_cs4,
+        lat.halo,
+        nothing,
+        nothing,
+    )
+end
+@inline _compact_velocity_set(
+    lat::VelocitySet{D, Q, FT, Name, DQ, QQ, Int8, Nothing}
+) where {D, Q, FT, Name, DQ, QQ} = lat
+
+@inline _gpu_lat(::CPU, lat::VelocitySet) = lat
+@inline _gpu_lat(::Any, lat::VelocitySet) = _compact_velocity_set(lat)
 
 """
     spatial_dim(lat::AbstractVelocitySet) -> Int
@@ -272,7 +295,7 @@ function _build_velocity_set(
     end
 
     cs2_ft = FT(cs2_val)
-    return VelocitySet{D, Q, FT, name, D * Q, Q * Q}(
+    return VelocitySet{D, Q, FT, name, D * Q, Q * Q, Int, SMatrix{Q, Q, FT, Q * Q}}(
         SMatrix{D, Q, Int, D * Q}(c_mat),
         SVector{Q, FT}(FT.(w_vec)),
         SVector{Q, Int}(opp_vec),

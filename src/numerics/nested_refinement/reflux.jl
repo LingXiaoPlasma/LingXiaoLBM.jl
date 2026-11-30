@@ -272,7 +272,7 @@ function reflux_record_coarse!(
                 end
             end
         else
-            _reflux_record_coarse_kernel!(be)(
+            _launch_ka(_reflux_record_coarse_kernel!, be, Val(2))(
                 df_f_face, c_f, d, c_ext_d, c_int_d, q_in, q_out, starts, h_c, M_f;
                 ndrange = (nt1, nt2),
             )
@@ -290,14 +290,14 @@ function reflux_record_coarse!(
                     end
                 end
             else
-                _reflux_record_coarse_kernel!(be)(
+                _launch_ka(_reflux_record_coarse_kernel!, be, Val(2))(
                     df_g_face, c_g, d, c_ext_d, c_int_d, qm_in, qm_out, starts, h_c, C_g;
                     ndrange = (nt1, nt2),
                 )
             end
         end
     end
-    is_cpu_fast || synchronize(be)
+    is_cpu_fast || _sync_cpu_ka!(be)
     return nothing
 end
 
@@ -341,7 +341,7 @@ function reflux_record_fine!(
                 end
             end
         else
-            _reflux_record_fine_kernel!(be)(
+            _launch_ka(_reflux_record_fine_kernel!, be, Val(2))(
                 df_f_face, f_f, d, f_int_d, f_gh_d, q_out, q_in, h_f, vol_wt, M_f, Val(D);
                 ndrange = (nt1, nt2),
             )
@@ -359,14 +359,14 @@ function reflux_record_fine!(
                     end
                 end
             else
-                _reflux_record_fine_kernel!(be)(
+                _launch_ka(_reflux_record_fine_kernel!, be, Val(2))(
                     df_g_face, f_g, d, f_int_d, f_gh_d, qm_out, qm_in, h_f, vol_wt, C_g, Val(D);
                     ndrange = (nt1, nt2),
                 )
             end
         end
     end
-    is_cpu_fast || synchronize(be)
+    is_cpu_fast || _sync_cpu_ka!(be)
     return nothing
 end
 
@@ -425,17 +425,17 @@ function reflux_apply_coarse!(
                 )
             end
         else
-            _reflux_apply_coarse_kernel!(be)(
+            _launch_ka(_reflux_apply_coarse_kernel!, be, Val(2))(
                 c_f, c_g, df_f_face, df_g_face,
                 cf.rho, cf.u, cf.p, cf.T, cf.E_tot, cf.B, cf.B0, floor_hits, solid_mask,
-                lat, lat_m, d, c_ext_d, starts, h_c,
+                _gpu_lat(be, lat), _gpu_lat(be, lat_m), d, c_ext_d, starts, h_c,
                 gamma, inv_R, rho_floor, p_floor, inv_mu0, boris_inv_cA2,
                 F_vec, use_force, vc, has_mhd, split_b0;
                 ndrange = (nt1, nt2),
             )
         end
     end
-    is_cpu_fast || synchronize(be)
+    is_cpu_fast || _sync_cpu_ka!(be)
     return nothing
 end
 

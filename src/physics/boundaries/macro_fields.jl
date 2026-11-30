@@ -144,7 +144,7 @@ function _apply_face_vel_bc!(
             )
         end
     else
-        k = _vel_face_2d_kernel!(backend)
+        k = _launch_ka(_vel_face_2d_kernel!, backend, Val(1))
         k(u, vspec, h, N_ax, axis, side, vc; ndrange = (Nt,))
     end
     return nothing
@@ -171,7 +171,7 @@ function _apply_face_vel_bc!(
             )
         end
     else
-        k = _vel_face_3d_kernel!(backend)
+        k = _launch_ka(_vel_face_3d_kernel!, backend, Val(2))
         k(u, vspec, h, N_ax, axis, side, vc; ndrange = (N1, N2))
     end
     return nothing
@@ -196,8 +196,8 @@ function apply_velocity_bcs!(
         _apply_face_vel_bc!(bcs.faces[1], u, grid, 1, 1, vc, backend, use_ka)
         _apply_face_vel_bc!(bcs.faces[2], u, grid, 1, 2, vc, backend, use_ka)
     end
-    if use_ka || !(backend isa CPU)
-        synchronize(backend)
+    if use_ka
+        _sync_cpu_ka!(backend)
     end
     return nothing
 end
@@ -239,8 +239,8 @@ function apply_velocity_bcs!(
     _apply_vel_open_only!(bcs.faces[2], u, grid, 1, 2, vc, backend, use_ka)
     _apply_vel_open_only!(bcs.faces[3], u, grid, 2, 1, vc, backend, use_ka)
     _apply_vel_open_only!(bcs.faces[4], u, grid, 2, 2, vc, backend, use_ka)
-    if use_ka || !(backend isa CPU)
-        synchronize(backend)
+    if use_ka
+        _sync_cpu_ka!(backend)
     end
     return nothing
 end
@@ -273,8 +273,8 @@ function apply_velocity_bcs!(
     _apply_vel_open_only!(bcs.faces[4], u, grid, 2, 2, vc, backend, use_ka)
     _apply_vel_open_only!(bcs.faces[5], u, grid, 3, 1, vc, backend, use_ka)
     _apply_vel_open_only!(bcs.faces[6], u, grid, 3, 2, vc, backend, use_ka)
-    if use_ka || !(backend isa CPU)
-        synchronize(backend)
+    if use_ka
+        _sync_cpu_ka!(backend)
     end
     return nothing
 end
@@ -362,7 +362,7 @@ end
             )
         end
     else
-        k = _cond_mag_face_2d_kernel!(backend)
+        k = _launch_ka(_cond_mag_face_2d_kernel!, backend, Val(1))
         k(B_arr, bc.Bn_wall, h, N_ax, axis, side, vc; ndrange = (Nt,))
     end
     return nothing
@@ -393,7 +393,7 @@ end
             )
         end
     else
-        k = _cond_mag_face_3d_kernel!(backend)
+        k = _launch_ka(_cond_mag_face_3d_kernel!, backend, Val(2))
         k(B_arr, bc.Bn_wall, h, N_ax, axis, side, vc; ndrange = (N1, N2))
     end
     return nothing
@@ -444,8 +444,8 @@ function apply_magnetic_field_bcs!(
         _apply_face_mag_field_bc!(bcs.faces[1], B_arr, grid, 1, 1, vc, backend, use_ka)
         _apply_face_mag_field_bc!(bcs.faces[2], B_arr, grid, 1, 2, vc, backend, use_ka)
     end
-    if use_ka || !(backend isa CPU)
-        synchronize(backend)
+    if use_ka
+        _sync_cpu_ka!(backend)
     end
     return nothing
 end
@@ -471,8 +471,8 @@ function apply_magnetic_field_bcs!(
     _apply_mag_field_open_only!(bcs.faces[2], B_arr, grid, 1, 2, vc, backend, use_ka)
     _apply_mag_field_open_only!(bcs.faces[3], B_arr, grid, 2, 1, vc, backend, use_ka)
     _apply_mag_field_open_only!(bcs.faces[4], B_arr, grid, 2, 2, vc, backend, use_ka)
-    if use_ka || !(backend isa CPU)
-        synchronize(backend)
+    if use_ka
+        _sync_cpu_ka!(backend)
     end
     return nothing
 end
@@ -505,8 +505,8 @@ function apply_magnetic_field_bcs!(
     _apply_mag_field_open_only!(bcs.faces[4], B_arr, grid, 2, 2, vc, backend, use_ka)
     _apply_mag_field_open_only!(bcs.faces[5], B_arr, grid, 3, 1, vc, backend, use_ka)
     _apply_mag_field_open_only!(bcs.faces[6], B_arr, grid, 3, 2, vc, backend, use_ka)
-    if use_ka || !(backend isa CPU)
-        synchronize(backend)
+    if use_ka
+        _sync_cpu_ka!(backend)
     end
     return nothing
 end

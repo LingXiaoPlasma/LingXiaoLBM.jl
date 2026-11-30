@@ -55,21 +55,29 @@ end
 
 function estimated_actual_bytes_per_lu(sim::Simulation{D, C, FT, HasMHD}) where {D, C, FT, HasMHD}
     sim.comp_params === nothing && return ideal_bytes_per_lu(sim)
-    # Four-pass compressible step! DRAM footprint per lattice cell (non-cached estimate):
-    # Pass 1 pull+moments: read 82 pops + write 82 pops + write 11 macro fields = 175
-    # Pass 2a grad_u: read 3 u (ghost-covered) + write 9 grad_u = 12
-    # Pass 2b shock_sensor: read 8 macro (+B0) + write 1 theta = 9
-    # Pass 2c collide: read 82 pops + read 21 macro/grad/theta + write 82 pops = 185
-    # Total ~ 381 scalars/cell (vs 164 scalars/cell single-pass ideal)
+    # Two-phase compressible step! DRAM footprint per lattice cell (non-cached estimate):
+    # Phase 1 streaming pull+moments: read qp + write qp + write macro fields
+    # Phase 2 split collide (f, h, phi/g) with register-FD gradients: read/write qp + macro reads
     qf = length(sim.lattice.w)
     qm = HasMHD ? (C + (!isempty(sim.state.fields.psi) ? 1 : 0)) * length(sim.magnetic_lattice.w) : 0
     qp = 2 * qf + qm
-    return (4 * qp + 45) * sizeof(FT)
+    return (3 * qp + 32) * sizeof(FT)
 end
 
 function build_3d3c(backend, ::Type{FT}, N, kind::Symbol) where {FT <: AbstractFloat}
     if kind === :iso_hydro
         s = Simulation(backend; dim = 3, n_comp = 3, N = N, collision = BGKCollision(; tau = FT(0.7), FT = FT), FT = FT)
+        init_fields!(s; rho = one(FT), u = (FT(0.02), FT(-0.01), FT(0.01)))
+        return s
+    elseif kind === :iso_hydro_hrr
+        s = Simulation(
+            backend;
+            dim = 3,
+            n_comp = 3,
+            N = N,
+            collision = HRRCollision(; tau = FT(0.56), FT = FT),
+            FT = FT,
+        )
         init_fields!(s; rho = one(FT), u = (FT(0.02), FT(-0.01), FT(0.01)))
         return s
     elseif kind === :iso_mhd
@@ -114,16 +122,28 @@ function build_3d3c(backend, ::Type{FT}, N, kind::Symbol) where {FT <: AbstractF
 end
 
 function time_sim(sim; is_gpu::Bool, reps::Int)
-    for _ in 1:3
+    n_warmup = is_gpu ? 5 : 3
+    for _ in 1:n_warmup
         step!(sim)
         is_gpu && CUDA.synchronize()
     end
     times = Vector{Float64}(undef, reps)
-    for r in 1:reps
-        t0 = time_ns()
-        step!(sim)
-        is_gpu && CUDA.synchronize()
-        times[r] = (time_ns() - t0) * 1.0e-9
+    if is_gpu
+        steps_per_rep = 10
+        for r in 1:reps
+            elapsed = CUDA.@elapsed begin
+                for _ in 1:steps_per_rep
+                    step!(sim)
+                end
+            end
+            times[r] = elapsed / steps_per_rep
+        end
+    else
+        for r in 1:reps
+            t0 = time_ns()
+            step!(sim)
+            times[r] = (time_ns() - t0) * 1.0e-9
+        end
     end
     return _median(times)
 end
@@ -144,6 +164,7 @@ function main()
 
     cases = (
         ("Iso Hydro (D3Q19 BGK)", :iso_hydro),
+        ("Iso Hydro (D3Q19 HRR)", :iso_hydro_hrr),
         ("Iso MHD   (D3Q19+D3Q7x3 BGK)", :iso_mhd),
         ("Comp MHD+GLM (D3Q27x2+Q7x4 HRR)", :comp_mhd_glm),
     )

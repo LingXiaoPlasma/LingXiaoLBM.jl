@@ -4,6 +4,7 @@ using StaticArrays: SMatrix, SVector
 using ..Collisions: _grad_u_trace
 using ..CompressibleConfig: CompressibleParams
 using ..CubicDefect: _shift_axis_ci
+using ..TimerUtils: _fast_sqrt
 
 export evaluate_shock_sensor, evaluate_filter_weight
 
@@ -24,10 +25,16 @@ export evaluate_shock_sensor, evaluate_filter_weight
         return p_val
     end
     b_sq = sum(
-        ntuple(Val(C)) do a
-            b = _read_vc_ci(B_arr, I, a)
-            b * b
-        end,
+        ntuple(
+            (
+                @inline function (a)
+
+                    b = _read_vc_ci(B_arr, I, a)
+                    return b * b
+
+                end
+            ), Val(C)
+        ),
     )
     return p_val + FT(0.5) * inv_mu0 * b_sq
 end
@@ -73,7 +80,7 @@ end
             nm_sq += bm * bm
         end
     end
-    return sqrt(d2_sq) / (sqrt(np_sq) + FT(2) * sqrt(n0_sq) + sqrt(nm_sq) + FT(1.0e-6))
+    return _fast_sqrt(d2_sq) / (_fast_sqrt(np_sq) + FT(2) * _fast_sqrt(n0_sq) + _fast_sqrt(nm_sq) + FT(1.0e-6))
 end
 
 @inline _curl_u_sq(::SMatrix{1, C, FT}) where {C, FT} = zero(FT)
@@ -125,13 +132,13 @@ background field curvature does not falsely trigger the shock sensor.
     pstar_c = p_c + FT(0.5) * cparams.inv_mu0 * b_sq_c
 
     chi_p = maximum(
-        ntuple(α -> _pstar_jump_axis(p_arr, B_arr, B0_arr, pstar_c, I, α, cparams.inv_mu0, vc, vmhd, vsplit), Val(D)),
+        ntuple(@inline(α -> _pstar_jump_axis(p_arr, B_arr, B0_arr, pstar_c, I, α, cparams.inv_mu0, vc, vmhd, vsplit)), Val(D)),
     )
     chi_rho = maximum(
-        ntuple(α -> _density_jump_axis(rho_arr, rho_c, I, α), Val(D)),
+        ntuple(@inline(α -> _density_jump_axis(rho_arr, rho_c, I, α)), Val(D)),
     )
     chi_B = if HasMHD
-        maximum(ntuple(α -> _mag_jump_axis(B_arr, I, α, vc, FT), Val(D)))
+        maximum(ntuple(@inline(α -> _mag_jump_axis(B_arr, I, α, vc, FT)), Val(D)))
     else
         zero(FT)
     end
@@ -152,7 +159,7 @@ background field curvature does not falsely trigger the shock sensor.
     va_raw = HasMHD ? (cparams.inv_mu0 * sum(abs2, B_tot_c) / rho_c) : zero(FT)
     va_sq = (HasMHD && cparams.boris_inv_cA2 > zero(FT)) ?
         (va_raw / (one(FT) + va_raw * cparams.boris_inv_cA2)) : va_raw
-    c_fast = sqrt(cparams.gamma * p_c / rho_c + va_sq)
+    c_fast = _fast_sqrt(cparams.gamma * p_c / rho_c + va_sq)
 
     zeta_art = cparams.c_art_bulk * s_shock * rho_c * c_fast
     mu_art = cparams.c_art_shear * max(s_shock, FT(0.25) * s_disc) * rho_c * c_fast
@@ -222,11 +229,11 @@ end
     ps_m = _read_s_ci(p_arr, Im) + FT(0.5) * cparams.inv_mu0 * bt_sq_m
     chi_p = abs(ps_p - FT(2) * ps_c + ps_m) / (ps_p + FT(2) * ps_c + ps_m + FT(1.0e-12))
 
-    chi_u = sqrt(d2u_sq) / (FT(4) * c_fast + FT(1.0e-12))
+    chi_u = _fast_sqrt(d2u_sq) / (FT(4) * c_fast + FT(1.0e-12))
     chi_b = if HasMHD && C >= 2
-        sqrt(d2b_sq) / (
-            sqrt(nb_p_sq) + FT(2) * sqrt(nb_c_sq) + sqrt(nb_m_sq) +
-                FT(0.1) * sqrt(rho_c / cparams.inv_mu0) * c_fast + FT(1.0e-6)
+        _fast_sqrt(d2b_sq) / (
+            _fast_sqrt(nb_p_sq) + FT(2) * _fast_sqrt(nb_c_sq) + _fast_sqrt(nb_m_sq) +
+                FT(0.1) * _fast_sqrt(rho_c / cparams.inv_mu0) * c_fast + FT(1.0e-6)
         )
     else
         zero(FT)
@@ -260,7 +267,7 @@ with compressive Ducros vorticity shielding in `D >= 2`.
     cparams.c_filter <= zero(FT) && return zero(FT)
     va_raw_c = HasMHD ? cparams.inv_mu0 * sum(abs2, B_tot_c) / rho_c : zero(FT)
     va_sq_c = va_raw_c / (one(FT) + va_raw_c * cparams.boris_inv_cA2)
-    c_fast = sqrt(cparams.gamma * p_c / rho_c + va_sq_c)
+    c_fast = _fast_sqrt(cparams.gamma * p_c / rho_c + va_sq_c)
 
     chi_wave = zero(FT)
     chi_ent = zero(FT)

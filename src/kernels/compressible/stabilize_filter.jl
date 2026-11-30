@@ -27,19 +27,25 @@
     s_c = HasSensor ? _read_scalar(sensor_arr, I) : zero(FT)
     c_base = FT(0.04) * cparams.c_hyper
     c_shock = FT(0.32) * cparams.c_hyper
-    alphas = ntuple(Val(2 * D)) do dir
-        d = (dir + 1) >> 1
-        side = isodd(dir) ? -1 : 1
-        lo_d, hi_d = @inbounds ir_bounds[d]
-        valid_bnd = side == -1 ? (@inbounds(I[d]) > lo_d) : (@inbounds(I[d]) < hi_d)
-        valid_bnd || return zero(FT)
-        Jn = _shift_axis_ci(I, d, side)
-        if solid_mask !== nothing && @inbounds(solid_mask[Jn])
-            return zero(FT)
-        end
-        s_max = HasSensor ? max(s_c, _read_scalar(sensor_arr, Jn)) : zero(FT)
-        @_fma(c_shock, s_max, c_base)
-    end
+    alphas = ntuple(
+        (
+            @inline function (dir)
+
+                d = (dir + 1) >> 1
+                side = isodd(dir) ? -1 : 1
+                lo_d, hi_d = @inbounds ir_bounds[d]
+                valid_bnd = side == -1 ? (@inbounds(I[d]) > lo_d) : (@inbounds(I[d]) < hi_d)
+                valid_bnd || return zero(FT)
+                Jn = _shift_axis_ci(I, d, side)
+                if solid_mask !== nothing && @inbounds(solid_mask[Jn])
+                    return zero(FT)
+                end
+                s_max = HasSensor ? max(s_c, _read_scalar(sensor_arr, Jn)) : zero(FT)
+                return @_fma(c_shock, s_max, c_base)
+
+            end
+        ), Val(2 * D)
+    )
     @inbounds for q in 1:Q
         fc = _get_pop_q(f_src, I, q)
         hc = _get_pop_q(h_src, I, q)
@@ -242,18 +248,24 @@ end
         return nothing
     end
     w_c = _read_scalar(filt_arr, I)
-    alps = ntuple(Val(2 * D)) do dir
-        d = (dir + 1) >> 1
-        side = isodd(dir) ? -1 : 1
-        lo_d, hi_d = @inbounds ir_bounds[d]
-        valid_bnd = side == -1 ? (@inbounds(I[d]) > lo_d) : (@inbounds(I[d]) < hi_d)
-        valid_bnd || return zero(FT)
-        Jn = _shift_axis_ci(I, d, side)
-        if solid_mask !== nothing && @inbounds(solid_mask[Jn])
-            return zero(FT)
-        end
-        max(w_c, _read_scalar(filt_arr, Jn))
-    end
+    alps = ntuple(
+        (
+            @inline function (dir)
+
+                d = (dir + 1) >> 1
+                side = isodd(dir) ? -1 : 1
+                lo_d, hi_d = @inbounds ir_bounds[d]
+                valid_bnd = side == -1 ? (@inbounds(I[d]) > lo_d) : (@inbounds(I[d]) < hi_d)
+                valid_bnd || return zero(FT)
+                Jn = _shift_axis_ci(I, d, side)
+                if solid_mask !== nothing && @inbounds(solid_mask[Jn])
+                    return zero(FT)
+                end
+                return max(w_c, _read_scalar(filt_arr, Jn))
+
+            end
+        ), Val(2 * D)
+    )
     _filter_pop_axis!(f_dst, f_src, I, alps, Val(Q), FT)
     _filter_pop_axis!(h_dst, h_src, I, alps, Val(Q), FT)
     if C - D >= 1 && phi1_dst !== nothing && phi1_src !== nothing

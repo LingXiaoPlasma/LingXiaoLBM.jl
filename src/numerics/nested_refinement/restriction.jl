@@ -208,10 +208,10 @@ function _launch_restrict_pop!(
     if !use_ka && backend isa CPU && c_arr isa Array
         _restrict_pop_cpu!(c_arr, f_arr, h_c, h_f, starts, spans, n_last)
     else
-        _restrict_pop_kernel!(backend)(
+        _launch_ka(_restrict_pop_kernel!, backend, Val(D))(
             c_arr, f_arr, h_c, h_f, starts, n_last; ndrange = spans,
         )
-        synchronize(backend)
+        _sync_cpu_ka!(backend)
     end
     return nothing
 end
@@ -290,10 +290,10 @@ function _launch_restrict_pop_iso!(
     if !use_ka && backend isa CPU && c_arr isa Array
         _restrict_pop_iso_cpu!(c_arr, c_rho, c_u, lat, tau_c, F_c, use_force, h_c, starts, spans)
     else
-        _restrict_pop_iso_kernel!(backend)(
-            c_arr, c_rho, c_u, lat, tau_c, F_c, use_force, h_c, starts; ndrange = spans,
+        _launch_ka(_restrict_pop_iso_kernel!, backend, Val(D))(
+            c_arr, c_rho, c_u, _gpu_lat(backend, lat), tau_c, F_c, use_force, h_c, starts; ndrange = spans,
         )
-        synchronize(backend)
+        _sync_cpu_ka!(backend)
     end
     return nothing
 end
@@ -359,10 +359,10 @@ function _launch_restrict_mag!(
     if !use_ka && backend isa CPU && c_arr isa Array
         _restrict_mag_cpu!(c_arr, f_arr, h_c, h_f, starts, spans, n1, n2)
     else
-        _restrict_mag_kernel!(backend)(
+        _launch_ka(_restrict_mag_kernel!, backend, Val(D))(
             c_arr, f_arr, h_c, h_f, starts, n1, n2; ndrange = spans,
         )
-        synchronize(backend)
+        _sync_cpu_ka!(backend)
     end
     return nothing
 end
@@ -535,13 +535,13 @@ function restrict_to_coarse!(
             C, is_comp, has_mhd, split_b0, has_psi, gamma, inv_R, inv_mu0, p_floor,
         )
     else
-        _restrict_fields_kernel!(be)(
+        _launch_ka(_restrict_fields_kernel!, be, Val(D))(
             cf.rho, cf.u, cf.p, cf.T, cf.E_tot, cf.B, cf.B0, cf.psi,
             ff.rho, ff.u, ff.p, ff.T, ff.E_tot, ff.B, ff.psi,
             is_comp, has_mhd, split_b0, has_psi, gamma, inv_R, inv_mu0, p_floor,
             h_c, h_f, starts, vc; ndrange = spans,
         )
-        synchronize(be)
+        _sync_cpu_ka!(be)
     end
 
     # 2. Restrict populations onto coarse active_src

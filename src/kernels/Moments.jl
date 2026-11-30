@@ -33,16 +33,22 @@ including the `+ F / (2 rho)` forcing half-step shift when forcing is active.
     inv_rho = one(FT) / rho
     has_f = has_forcing(forcing)
     u_in = SVector{D, FT}(
-        ntuple(Val(D)) do α
-            mom = zero(FT)
-            @inbounds for i in 1:Q
-                mom = @_fma(FT(lat.c[α, i]), f_loc[i], mom)
-            end
-            if has_f
-                @inbounds mom = @_fma(FT(0.5), F[α], mom)
-            end
-            mom * inv_rho
-        end,
+        ntuple(
+            (
+                @inline function (α)
+
+                    mom = zero(FT)
+                    @inbounds for i in 1:Q
+                        mom = @_fma(FT(lat.c[α, i]), f_loc[i], mom)
+                    end
+                    if has_f
+                        @inbounds mom = @_fma(FT(0.5), F[α], mom)
+                    end
+                    return mom * inv_rho
+
+                end
+            ), Val(D)
+        ),
     )
     return rho, u_in
 end
@@ -78,13 +84,19 @@ Compute magnetic field vector `B = sum_{k=1}^{Qm} g_k`.
         g_loc::SMatrix{Qm, C, FT}
     ) where {Qm, C, FT <: AbstractFloat}
     return SVector{C, FT}(
-        ntuple(Val(C)) do α
-            b = zero(FT)
-            @inbounds for k in 1:Qm
-                b += g_loc[k, α]
-            end
-            b
-        end,
+        ntuple(
+            (
+                @inline function (α)
+
+                    b = zero(FT)
+                    @inbounds for k in 1:Qm
+                        b += g_loc[k, α]
+                    end
+                    return b
+
+                end
+            ), Val(C)
+        ),
     )
 end
 
@@ -151,16 +163,22 @@ Compute density `rho` (floored at `rho_floor`) and shifted-frame velocity `u_in`
     inv_rho = one(FT) / rho
     has_f = has_forcing(forcing)
     u_in = SVector{D, FT}(
-        ntuple(Val(D)) do α
-            mom = zero(FT)
-            @inbounds for i in 1:Q
-                mom = @_fma(FT(lat.c[α, i]), f_loc[i], mom)
-            end
-            if has_f
-                @inbounds mom = @_fma(FT(0.5), F[α], mom)
-            end
-            mom * inv_rho
-        end,
+        ntuple(
+            (
+                @inline function (α)
+
+                    mom = zero(FT)
+                    @inbounds for i in 1:Q
+                        mom = @_fma(FT(lat.c[α, i]), f_loc[i], mom)
+                    end
+                    if has_f
+                        @inbounds mom = @_fma(FT(0.5), F[α], mom)
+                    end
+                    return mom * inv_rho
+
+                end
+            ), Val(D)
+        ),
     )
     return rho, u_in, hit_rho
 end

@@ -1,10 +1,11 @@
 module SimulationModule
 
-using KernelAbstractions: @index, @kernel, CPU, synchronize
+using KernelAbstractions: @index, @kernel, CPU
 using LingXiaoBase: AbstractPlasmaSimulation
 import LingXiaoBase: step!
 using StaticArrays: SMatrix, SVector
 using TimerOutputs: TimerOutputs, TimerOutput, reset_timer!, print_timer
+using ..BackendServices: _launch_ka, _sync_cpu_ka!
 using ..Boundaries:
     BounceBackBoundary,
     ConductingWallBoundary,
@@ -114,7 +115,6 @@ using ..KernelsHydroCPU:
     hrr_pull_moments_hydro_cpu!,
     step_hydro_cpu!
 using ..KernelsHydroKA:
-    compute_grad_u_ka!,
     hrr_collide_hydro_ka!,
     hrr_pull_moments_hydro_ka!,
     step_hydro_ka!
@@ -128,7 +128,7 @@ using ..KernelsMHDKA:
     hrr_collide_mhd_ka!,
     hrr_pull_moments_mhd_ka!,
     step_mhd_ka!
-using ..Lattices: D1Q3, D1Q3_mag, D2Q5, D2Q9, D3Q7, D3Q19, VelocitySet
+using ..Lattices: D1Q3, D1Q3_mag, D2Q5, D2Q9, D3Q7, D3Q19, VelocitySet, _gpu_lat
 using ..NestedRefinement:
     CoarseStageSim,
     NestedInactiveLevel,

@@ -180,9 +180,9 @@ function apply_obstacle_pop_bcs!(
             _link_pop_bc_raw!(f_src, rho_arr, larrs, n_sp, lat, mode_code, l)
         end
     else
-        k = _obstacle_pop_bc_kernel!(backend)
-        k(f_src, rho_arr, links, lat, mode_code; ndrange = links.n_links)
-        synchronize(backend)
+        k = _launch_ka(_obstacle_pop_bc_kernel!, backend, Val(1))
+        k(f_src, rho_arr, links, _gpu_lat(backend, lat), mode_code; ndrange = links.n_links)
+        _sync_cpu_ka!(backend)
     end
     return nothing
 end
@@ -266,9 +266,9 @@ function apply_obstacle_transverse_bcs!(
             _link_transverse_bc_raw!(phi_src, rho_arr, larrs, n_sp, lat_t, a_comp, use_curved, l)
         end
     else
-        k = _obstacle_trans_bc_kernel!(backend)
-        k(phi_src, rho_arr, links, lat_t, a_comp, use_curved; ndrange = links.n_links)
-        synchronize(backend)
+        k = _launch_ka(_obstacle_trans_bc_kernel!, backend, Val(1))
+        k(phi_src, rho_arr, links, _gpu_lat(backend, lat_t), a_comp, use_curved; ndrange = links.n_links)
+        _sync_cpu_ka!(backend)
     end
     return nothing
 end
@@ -411,9 +411,9 @@ function apply_obstacle_energy_bcs!(
             _link_energy_bc_raw!(h_src, p_arr, B_arr, B0_arr, larrs, n_sp, lat, cparams, use_curved, mode_code, l)
         end
     else
-        k = _obstacle_energy_bc_kernel!(backend)
-        k(h_src, p_arr, B_arr, B0_arr, links, lat, cparams, use_curved, mode_code; ndrange = links.n_links)
-        synchronize(backend)
+        k = _launch_ka(_obstacle_energy_bc_kernel!, backend, Val(1))
+        k(h_src, p_arr, B_arr, B0_arr, links, _gpu_lat(backend, lat), cparams, use_curved, mode_code; ndrange = links.n_links)
+        _sync_cpu_ka!(backend)
     end
     return nothing
 end
@@ -589,9 +589,9 @@ function apply_obstacle_magnetic_bcs!(
             _link_magnetic_bc_raw!(g_src, B_arr, B0_arr, larrs, n_sp, lat_m, use_curved, vc, l)
         end
     else
-        k = _obstacle_mag_bc_kernel!(backend)
-        k(g_src, B_arr, B0_arr, links, lat_m, use_curved, vc; ndrange = links.n_links)
-        synchronize(backend)
+        k = _launch_ka(_obstacle_mag_bc_kernel!, backend, Val(1))
+        k(g_src, B_arr, B0_arr, links, _gpu_lat(backend, lat_m), use_curved, vc; ndrange = links.n_links)
+        _sync_cpu_ka!(backend)
     end
     return nothing
 end

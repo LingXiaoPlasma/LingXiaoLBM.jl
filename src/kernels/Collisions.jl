@@ -21,7 +21,7 @@ using ..Equilibrium:
     equilibrium_transverse,
     hermite3_compressible_equilibrium_term,
     hermite3_hrr_term
-using ..TimerUtils: @_fma
+using ..TimerUtils: @_fma, _fast_sqrt
 
 export AbstractCollisionModel,
     BGKCollision,
@@ -167,9 +167,18 @@ recovering physical shear viscosity `ν = c_s² (τ - 1/2)`.
 struct EntropicCollision{FT <: AbstractFloat} <: AbstractCollisionModel{FT}
     tau::FT
     beta::FT
-    mode::Symbol
+    is_kbc::Bool
     alpha_min::FT
     alpha_max::FT
+end
+
+Base.propertynames(::EntropicCollision) = (:tau, :beta, :mode, :alpha_min, :alpha_max)
+
+@inline function Base.getproperty(c::EntropicCollision, s::Symbol)
+    if s === :mode
+        return getfield(c, :is_kbc) ? :kbc : :elbm
+    end
+    return getfield(c, s)
 end
 
 function EntropicCollision(
@@ -183,7 +192,7 @@ function EntropicCollision(
     mode in (:kbc, :elbm) || throw(ArgumentError("EntropicCollision mode must be :kbc or :elbm, got :$mode"))
     0.0 < alpha_min < alpha_max || throw(ArgumentError("Expected 0 < alpha_min < alpha_max, got ($alpha_min, $alpha_max)"))
     t = FT(tau)
-    return EntropicCollision{FT}(t, FT(0.5) / t, mode, FT(alpha_min), FT(alpha_max))
+    return EntropicCollision{FT}(t, FT(0.5) / t, mode === :kbc, FT(alpha_min), FT(alpha_max))
 end
 EntropicCollision(;
     tau::Real = 0.8,
@@ -222,19 +231,25 @@ higher-order ghost modes).
     s_ghost = coll.s_ghost
     n_shear_end = 1 + D + (D * (D + 1)) ÷ 2
     return SVector{Q, FT}(
-        ntuple(Val(Q)) do r
-            if r <= 1 + D
-                zero(FT)
-            elseif D == 1 && r == 3
-                omega_shear
-            elseif D >= 2 && r == D + 2
-                omega_bulk
-            elseif r <= n_shear_end
-                omega_shear
-            else
-                s_ghost
-            end
-        end,
+        ntuple(
+            (
+                @inline function (r)
+
+                    return if r <= 1 + D
+                        zero(FT)
+                    elseif D == 1 && r == 3
+                        omega_shear
+                    elseif D >= 2 && r == D + 2
+                        omega_bulk
+                    elseif r <= n_shear_end
+                        omega_shear
+                    else
+                        s_ghost
+                    end
+
+                end
+            ), Val(Q)
+        ),
     )
 end
 
@@ -249,7 +264,7 @@ end
         end
         s = @_fma(acc, acc, s)
     end
-    return sqrt(s)
+    return _fast_sqrt(s)
 end
 
 @inline function _effective_tau(
@@ -301,9 +316,15 @@ or `EDMForcing`).
         rho, u_eq, p, B, B0, inv_mu0, lat.cs2, Val(D), Val(HasMHD), Val(SplitB0)
     )
     f_eq = SVector{Q, FT}(
-        ntuple(Val(Q)) do i
-            equilibrium_hydro(lat, i, rho, u_eq, pi_dev, Val(false))
-        end,
+        ntuple(
+            (
+                @inline function (i)
+
+                    return equilibrium_hydro(lat, i, rho, u_eq, pi_dev, Val(false))
+
+                end
+            ), Val(Q)
+        ),
     )
 
     tau_eff = _effective_tau(les, coll.tau, rho, lat, f_loc, f_eq)
@@ -311,19 +332,31 @@ or `EDMForcing`).
 
     if !has_forcing(forcing)
         return SVector{Q, FT}(
-            ntuple(Val(Q)) do i
-                @inbounds @_fma(-omega, f_loc[i] - f_eq[i], f_loc[i])
-            end,
+            ntuple(
+                (
+                    @inline function (i)
+
+                        return @inbounds @_fma(-omega, f_loc[i] - f_eq[i], f_loc[i])
+
+                    end
+                ), Val(Q)
+            ),
         )
     elseif scheme isa GuoForcing
         fac = one(FT) - FT(0.5) * omega
         return SVector{Q, FT}(
-            ntuple(Val(Q)) do i
-                @inbounds begin
-                    s_i = fac * guo_raw_term(lat, i, u, F)
-                    @_fma(-omega, f_loc[i] - f_eq[i], f_loc[i] + s_i)
-                end
-            end,
+            ntuple(
+                (
+                    @inline function (i)
+
+                        return @inbounds begin
+                            s_i = fac * guo_raw_term(lat, i, u, F)
+                            @_fma(-omega, f_loc[i] - f_eq[i], f_loc[i] + s_i)
+                        end
+
+                    end
+                ), Val(Q)
+            ),
         )
     else
         u_shift = u + (FT(0.5) / rho) * F
@@ -331,13 +364,19 @@ or `EDMForcing`).
             rho, u_shift, p, B, B0, inv_mu0, lat.cs2, Val(D), Val(HasMHD), Val(SplitB0)
         )
         return SVector{Q, FT}(
-            ntuple(Val(Q)) do i
-                @inbounds begin
-                    f_eq_shift = equilibrium_hydro(lat, i, rho, u_shift, pi_shift, Val(false))
-                    s_i = f_eq_shift - f_eq[i]
-                    @_fma(-omega, f_loc[i] - f_eq[i], f_loc[i] + s_i)
-                end
-            end,
+            ntuple(
+                (
+                    @inline function (i)
+
+                        return @inbounds begin
+                            f_eq_shift = equilibrium_hydro(lat, i, rho, u_shift, pi_shift, Val(false))
+                            s_i = f_eq_shift - f_eq[i]
+                            @_fma(-omega, f_loc[i] - f_eq[i], f_loc[i] + s_i)
+                        end
+
+                    end
+                ), Val(Q)
+            ),
         )
     end
 end
@@ -345,6 +384,18 @@ end
 # ------------------------------------------------------------------------------
 # TRT collision
 # ------------------------------------------------------------------------------
+@inline _opp_idx(::VelocitySet{1, 3, FT, :D1Q3}, i::Int) where {FT} = @inbounds (1, 3, 2)[i]
+@inline _opp_idx(::VelocitySet{2, 5, FT, :D2Q5}, i::Int) where {FT} = @inbounds (1, 4, 5, 2, 3)[i]
+@inline _opp_idx(::VelocitySet{2, 9, FT, :D2Q9}, i::Int) where {FT} = @inbounds (1, 4, 5, 2, 3, 8, 9, 6, 7)[i]
+@inline _opp_idx(::VelocitySet{3, 7, FT, :D3Q7}, i::Int) where {FT} = @inbounds (1, 3, 2, 5, 4, 7, 6)[i]
+@inline _opp_idx(::VelocitySet{3, 15, FT, :D3Q15}, i::Int) where {FT} =
+    @inbounds (1, 3, 2, 5, 4, 7, 6, 15, 14, 13, 12, 11, 10, 9, 8)[i]
+@inline _opp_idx(::VelocitySet{3, 19, FT, :D3Q19}, i::Int) where {FT} =
+    @inbounds (1, 3, 2, 5, 4, 7, 6, 11, 10, 9, 8, 15, 14, 13, 12, 19, 18, 17, 16)[i]
+@inline _opp_idx(::VelocitySet{3, 27, FT, :D3Q27}, i::Int) where {FT} =
+    @inbounds (1, 3, 2, 5, 4, 7, 6, 11, 10, 9, 8, 15, 14, 13, 12, 19, 18, 17, 16, 27, 26, 25, 24, 23, 22, 21, 20)[i]
+@inline _opp_idx(lat::VelocitySet, i::Int) = @inbounds Int(lat.opp[i])
+
 @inline function collide_cell(
         coll::TRTCollision{FT},
         lat::VelocitySet{D, Q, FT},
@@ -369,9 +420,15 @@ end
         rho, u_eq, p, B, B0, inv_mu0, lat.cs2, Val(D), Val(HasMHD), Val(SplitB0)
     )
     f_eq = SVector{Q, FT}(
-        ntuple(Val(Q)) do i
-            equilibrium_hydro(lat, i, rho, u_eq, pi_dev, Val(false))
-        end,
+        ntuple(
+            (
+                @inline function (i)
+
+                    return equilibrium_hydro(lat, i, rho, u_eq, pi_dev, Val(false))
+
+                end
+            ), Val(Q)
+        ),
     )
 
     omega_p, omega_m = if les isa NoTurbulenceModel
@@ -383,30 +440,42 @@ end
 
     if !has_forcing(forcing)
         return SVector{Q, FT}(
-            ntuple(Val(Q)) do i
-                @inbounds begin
-                    oi = lat.opp[i]
-                    df_p = FT(0.5) * ((f_loc[i] - f_eq[i]) + (f_loc[oi] - f_eq[oi]))
-                    df_m = FT(0.5) * ((f_loc[i] - f_eq[i]) - (f_loc[oi] - f_eq[oi]))
-                    f_loc[i] - omega_p * df_p - omega_m * df_m
-                end
-            end,
+            ntuple(
+                (
+                    @inline function (i)
+
+                        return @inbounds begin
+                            oi = _opp_idx(lat, i)
+                            df_p = FT(0.5) * ((f_loc[i] - f_eq[i]) + (f_loc[oi] - f_eq[oi]))
+                            df_m = FT(0.5) * ((f_loc[i] - f_eq[i]) - (f_loc[oi] - f_eq[oi]))
+                            f_loc[i] - omega_p * df_p - omega_m * df_m
+                        end
+
+                    end
+                ), Val(Q)
+            ),
         )
     elseif scheme isa GuoForcing
         fac_p = one(FT) - FT(0.5) * omega_p
         fac_m = one(FT) - FT(0.5) * omega_m
-        g_raw = SVector{Q, FT}(ntuple(i -> guo_raw_term(lat, i, u, F), Val(Q)))
+        g_raw = SVector{Q, FT}(ntuple(@inline(i -> guo_raw_term(lat, i, u, F)), Val(Q)))
         return SVector{Q, FT}(
-            ntuple(Val(Q)) do i
-                @inbounds begin
-                    oi = lat.opp[i]
-                    df_p = FT(0.5) * ((f_loc[i] - f_eq[i]) + (f_loc[oi] - f_eq[oi]))
-                    df_m = FT(0.5) * ((f_loc[i] - f_eq[i]) - (f_loc[oi] - f_eq[oi]))
-                    s_p = FT(0.5) * (g_raw[i] + g_raw[oi])
-                    s_m = FT(0.5) * (g_raw[i] - g_raw[oi])
-                    f_loc[i] - omega_p * df_p - omega_m * df_m + fac_p * s_p + fac_m * s_m
-                end
-            end,
+            ntuple(
+                (
+                    @inline function (i)
+
+                        return @inbounds begin
+                            oi = _opp_idx(lat, i)
+                            df_p = FT(0.5) * ((f_loc[i] - f_eq[i]) + (f_loc[oi] - f_eq[oi]))
+                            df_m = FT(0.5) * ((f_loc[i] - f_eq[i]) - (f_loc[oi] - f_eq[oi]))
+                            s_p = FT(0.5) * (g_raw[i] + g_raw[oi])
+                            s_m = FT(0.5) * (g_raw[i] - g_raw[oi])
+                            f_loc[i] - omega_p * df_p - omega_m * df_m + fac_p * s_p + fac_m * s_m
+                        end
+
+                    end
+                ), Val(Q)
+            ),
         )
     else
         u_shift = u + (FT(0.5) / rho) * F
@@ -414,15 +483,21 @@ end
             rho, u_shift, p, B, B0, inv_mu0, lat.cs2, Val(D), Val(HasMHD), Val(SplitB0)
         )
         return SVector{Q, FT}(
-            ntuple(Val(Q)) do i
-                @inbounds begin
-                    oi = lat.opp[i]
-                    df_p = FT(0.5) * ((f_loc[i] - f_eq[i]) + (f_loc[oi] - f_eq[oi]))
-                    df_m = FT(0.5) * ((f_loc[i] - f_eq[i]) - (f_loc[oi] - f_eq[oi]))
-                    f_eq_shift = equilibrium_hydro(lat, i, rho, u_shift, pi_shift, Val(false))
-                    f_loc[i] - omega_p * df_p - omega_m * df_m + (f_eq_shift - f_eq[i])
-                end
-            end,
+            ntuple(
+                (
+                    @inline function (i)
+
+                        return @inbounds begin
+                            oi = _opp_idx(lat, i)
+                            df_p = FT(0.5) * ((f_loc[i] - f_eq[i]) + (f_loc[oi] - f_eq[oi]))
+                            df_m = FT(0.5) * ((f_loc[i] - f_eq[i]) - (f_loc[oi] - f_eq[oi]))
+                            f_eq_shift = equilibrium_hydro(lat, i, rho, u_shift, pi_shift, Val(false))
+                            f_loc[i] - omega_p * df_p - omega_m * df_m + (f_eq_shift - f_eq[i])
+                        end
+
+                    end
+                ), Val(Q)
+            ),
         )
     end
 end
@@ -434,22 +509,34 @@ end
         M::SMatrix{Q, Q, FT}, M_inv::SMatrix{Q, Q, FT}, rates::SVector{Q, FT}, df::SVector{Q, FT}
     ) where {Q, FT}
     m_star = SVector{Q, FT}(
-        ntuple(Val(Q)) do r
-            acc = zero(FT)
-            @inbounds for j in 1:Q
-                acc = @_fma(M[r, j], df[j], acc)
-            end
-            @inbounds -rates[r] * acc
-        end,
+        ntuple(
+            (
+                @inline function (r)
+
+                    acc = zero(FT)
+                    @inbounds for j in 1:Q
+                        acc = @_fma(M[r, j], df[j], acc)
+                    end
+                    return @inbounds -rates[r] * acc
+
+                end
+            ), Val(Q)
+        ),
     )
     return SVector{Q, FT}(
-        ntuple(Val(Q)) do i
-            delta = zero(FT)
-            @inbounds for r in 1:Q
-                delta = @_fma(M_inv[i, r], m_star[r], delta)
-            end
-            delta
-        end,
+        ntuple(
+            (
+                @inline function (i)
+
+                    delta = zero(FT)
+                    @inbounds for r in 1:Q
+                        delta = @_fma(M_inv[i, r], m_star[r], delta)
+                    end
+                    return delta
+
+                end
+            ), Val(Q)
+        ),
     )
 end
 
@@ -461,26 +548,38 @@ end
         g_raw::SVector{Q, FT},
     ) where {Q, FT}
     m_star = SVector{Q, FT}(
-        ntuple(Val(Q)) do r
-            acc_df = zero(FT)
-            acc_f = zero(FT)
-            @inbounds for j in 1:Q
-                m_rj = M[r, j]
-                acc_df = @_fma(m_rj, df[j], acc_df)
-                acc_f = @_fma(m_rj, g_raw[j], acc_f)
-            end
-            @inbounds s_r = rates[r]
-            @_fma(-s_r, acc_df, (one(FT) - FT(0.5) * s_r) * acc_f)
-        end,
+        ntuple(
+            (
+                @inline function (r)
+
+                    acc_df = zero(FT)
+                    acc_f = zero(FT)
+                    @inbounds for j in 1:Q
+                        m_rj = M[r, j]
+                        acc_df = @_fma(m_rj, df[j], acc_df)
+                        acc_f = @_fma(m_rj, g_raw[j], acc_f)
+                    end
+                    @inbounds s_r = rates[r]
+                    return @_fma(-s_r, acc_df, (one(FT) - FT(0.5) * s_r) * acc_f)
+
+                end
+            ), Val(Q)
+        ),
     )
     return SVector{Q, FT}(
-        ntuple(Val(Q)) do i
-            delta = zero(FT)
-            @inbounds for r in 1:Q
-                delta = @_fma(M_inv[i, r], m_star[r], delta)
-            end
-            delta
-        end,
+        ntuple(
+            (
+                @inline function (i)
+
+                    delta = zero(FT)
+                    @inbounds for r in 1:Q
+                        delta = @_fma(M_inv[i, r], m_star[r], delta)
+                    end
+                    return delta
+
+                end
+            ), Val(Q)
+        ),
     )
 end
 
@@ -508,9 +607,15 @@ end
         rho, u_eq, p, B, B0, inv_mu0, lat.cs2, Val(D), Val(HasMHD), Val(SplitB0)
     )
     f_eq = SVector{Q, FT}(
-        ntuple(Val(Q)) do i
-            equilibrium_hydro(lat, i, rho, u_eq, pi_dev, Val(false))
-        end,
+        ntuple(
+            (
+                @inline function (i)
+
+                    return equilibrium_hydro(lat, i, rho, u_eq, pi_dev, Val(false))
+
+                end
+            ), Val(Q)
+        ),
     )
     df = f_loc - f_eq
     tau_eff = _effective_tau(les, coll.tau, rho, lat, f_loc, f_eq)
@@ -520,7 +625,7 @@ end
         delta_plain = _mrt_transform_relax(lat.M, lat.M_inv, rates, df)
         return f_loc + delta_plain
     elseif scheme isa GuoForcing
-        g_raw = SVector{Q, FT}(ntuple(i -> guo_raw_term(lat, i, u, F), Val(Q)))
+        g_raw = SVector{Q, FT}(ntuple(@inline(i -> guo_raw_term(lat, i, u, F)), Val(Q)))
         delta_guo = _mrt_transform_guo(lat.M, lat.M_inv, rates, df, g_raw)
         return f_loc + delta_guo
     else
@@ -530,10 +635,16 @@ end
         )
         delta_edm = _mrt_transform_relax(lat.M, lat.M_inv, rates, df)
         return SVector{Q, FT}(
-            ntuple(Val(Q)) do i
-                f_eq_shift = equilibrium_hydro(lat, i, rho, u_shift, pi_shift, Val(false))
-                @inbounds f_loc[i] + delta_edm[i] + (f_eq_shift - f_eq[i])
-            end,
+            ntuple(
+                (
+                    @inline function (i)
+
+                        f_eq_shift = equilibrium_hydro(lat, i, rho, u_shift, pi_shift, Val(false))
+                        return @inbounds f_loc[i] + delta_edm[i] + (f_eq_shift - f_eq[i])
+
+                    end
+                ), Val(Q)
+            ),
         )
     end
 end
@@ -566,9 +677,15 @@ end
         rho, u, p, B, B0, inv_mu0, cs2, Val(D), Val(HasMHD), Val(SplitB0)
     )
     f_eq = SVector{Q, FT}(
-        ntuple(Val(Q)) do i
-            equilibrium_hydro(lat, i, rho, u, pi_dev, Val(D > 1))
-        end,
+        ntuple(
+            (
+                @inline function (i)
+
+                    return equilibrium_hydro(lat, i, rho, u, pi_dev, Val(D > 1))
+
+                end
+            ), Val(Q)
+        ),
     )
 
     tau_eff = _effective_tau(les, coll.tau, rho, lat, f_loc, f_eq)
@@ -578,43 +695,55 @@ end
 
     # Blend LBM non-equilibrium second moment with -2 ρ τ_eff cs^2 S_{αβ}^{FD}
     a1 = SMatrix{D, D, FT}(
-        ntuple(Val(D * D)) do idx
-            α = mod1(idx, D)
-            β = fld1(idx, D)
-            pi_lbm = zero(FT)
-            @inbounds for i in 1:Q
-                pi_lbm = @_fma(FT(lat.c[α, i] * lat.c[β, i]), f_loc[i] - f_eq[i], pi_lbm)
-            end
-            if has_f
-                pi_lbm += FT(0.5) * (u[α] * F[β] + F[α] * u[β])
-            end
-            @inbounds S_ab = FT(0.5) * (grad_u[α, β] + grad_u[β, α])
-            pi_fd = -FT(2) * rho * tau_eff * cs2 * S_ab
-            @_fma(σ, pi_lbm, (one(FT) - σ) * pi_fd)
-        end,
+        ntuple(
+            (
+                @inline function (idx)
+
+                    α = mod1(idx, D)
+                    β = fld1(idx, D)
+                    pi_lbm = zero(FT)
+                    @inbounds for i in 1:Q
+                        pi_lbm = @_fma(FT(lat.c[α, i] * lat.c[β, i]), f_loc[i] - f_eq[i], pi_lbm)
+                    end
+                    if has_f
+                        pi_lbm += FT(0.5) * (u[α] * F[β] + F[α] * u[β])
+                    end
+                    @inbounds S_ab = FT(0.5) * (grad_u[α, β] + grad_u[β, α])
+                    pi_fd = -FT(2) * rho * tau_eff * cs2 * S_ab
+                    return @_fma(σ, pi_lbm, (one(FT) - σ) * pi_fd)
+
+                end
+            ), Val(D * D)
+        ),
     )
 
     one_minus_omega = one(FT) - omega
     fac_guo = one(FT) - FT(0.5) * omega
 
     return SVector{Q, FT}(
-        ntuple(Val(Q)) do i
-            # 2nd-order Hermite off-equilibrium (subtracting 0.5*(uF + Fu) from a1 gives raw f_neq stress)
-            h2_sum = zero(FT)
-            @inbounds for α in 1:D, β in 1:D
-                cα = FT(lat.c[α, i])
-                cβ = FT(lat.c[β, i])
-                h2 = @_fma(cα, cβ, α == β ? -cs2 : zero(FT))
-                a1_raw = has_f ? (a1[α, β] - FT(0.5) * (u[α] * F[β] + F[α] * u[β])) : a1[α, β]
-                h2_sum = @_fma(a1_raw, h2, h2_sum)
-            end
+        ntuple(
+            (
+                @inline function (i)
 
-            h3_sum = D > 1 ? hermite3_hrr_term(lat, i, u, a1) : zero(FT)
+                    # 2nd-order Hermite off-equilibrium (subtracting 0.5*(uF + Fu) from a1 gives raw f_neq stress)
+                    h2_sum = zero(FT)
+                    @inbounds for α in 1:D, β in 1:D
+                        cα = FT(lat.c[α, i])
+                        cβ = FT(lat.c[β, i])
+                        h2 = @_fma(cα, cβ, α == β ? -cs2 : zero(FT))
+                        a1_raw = has_f ? (a1[α, β] - FT(0.5) * (u[α] * F[β] + F[α] * u[β])) : a1[α, β]
+                        h2_sum = @_fma(a1_raw, h2, h2_sum)
+                    end
 
-            @inbounds f_neq_hrr = lat.w[i] * @_fma(FT(0.5) * inv_cs4, h2_sum, h3_sum)
-            s_i = has_f ? (fac_guo * guo_raw_term(lat, i, u, F)) : zero(FT)
-            @inbounds @_fma(one_minus_omega, f_neq_hrr, f_eq[i] + s_i)
-        end,
+                    h3_sum = D > 1 ? hermite3_hrr_term(lat, i, u, a1) : zero(FT)
+
+                    @inbounds f_neq_hrr = lat.w[i] * @_fma(FT(0.5) * inv_cs4, h2_sum, h3_sum)
+                    s_i = has_f ? (fac_guo * guo_raw_term(lat, i, u, F)) : zero(FT)
+                    return @inbounds @_fma(one_minus_omega, f_neq_hrr, f_eq[i] + s_i)
+
+                end
+            ), Val(Q)
+        ),
     )
 end
 
@@ -646,25 +775,31 @@ and the even mode at `omega_minus` (`Λ = coll.magic`) for exact halfway wall pl
     fac = one(FT) - FT(0.5) * omega_phi
     inv_cs2 = lat_t.inv_cs2
     return SVector{Qt, FT}(
-        ntuple(Val(Qt)) do k
-            @inbounds begin
-                phi_eq_k = equilibrium_transverse(lat_t, k, rho_ua, flux_a)
-                s_k = if has_f
-                    c_dot_fu = zero(FT)
-                    for β in 1:D
-                        c_dot_fu = @_fma(
-                            FT(lat_t.c[β, k]),
-                            @_fma(F_a, u[β], u_a * F[β]),
-                            c_dot_fu,
-                        )
+        ntuple(
+            (
+                @inline function (k)
+
+                    return @inbounds begin
+                        phi_eq_k = equilibrium_transverse(lat_t, k, rho_ua, flux_a)
+                        s_k = if has_f
+                            c_dot_fu = zero(FT)
+                            for β in 1:D
+                                c_dot_fu = @_fma(
+                                    FT(lat_t.c[β, k]),
+                                    @_fma(F_a, u[β], u_a * F[β]),
+                                    c_dot_fu,
+                                )
+                            end
+                            fac * lat_t.w[k] * @_fma(inv_cs2, c_dot_fu, F_a)
+                        else
+                            zero(FT)
+                        end
+                        @_fma(-omega_phi, phi_loc[k] - phi_eq_k, phi_loc[k] + s_k)
                     end
-                    fac * lat_t.w[k] * @_fma(inv_cs2, c_dot_fu, F_a)
-                else
-                    zero(FT)
+
                 end
-                @_fma(-omega_phi, phi_loc[k] - phi_eq_k, phi_loc[k] + s_k)
-            end
-        end,
+            ), Val(Qt)
+        ),
     )
 end
 
@@ -687,31 +822,37 @@ end
     fac_odd = one(FT) - FT(0.5) * omega_odd
     inv_cs2 = lat_t.inv_cs2
     df = SVector{Qt, FT}(
-        ntuple(k -> @inbounds(phi_loc[k]) - equilibrium_transverse(lat_t, k, rho_ua, flux_a), Val(Qt)),
+        ntuple(@inline(k -> @inbounds(phi_loc[k]) - equilibrium_transverse(lat_t, k, rho_ua, flux_a)), Val(Qt)),
     )
     return SVector{Qt, FT}(
-        ntuple(Val(Qt)) do k
-            @inbounds begin
-                ok = lat_t.opp[k]
-                df_p = FT(0.5) * (df[k] + df[ok])
-                df_m = FT(0.5) * (df[k] - df[ok])
-                s_k = if has_f
-                    c_dot_fu = zero(FT)
-                    for β in 1:D
-                        c_dot_fu = @_fma(
-                            FT(lat_t.c[β, k]),
-                            @_fma(F_a, u[β], u_a * F[β]),
-                            c_dot_fu,
-                        )
+        ntuple(
+            (
+                @inline function (k)
+
+                    return @inbounds begin
+                        ok = _opp_idx(lat_t, k)
+                        df_p = FT(0.5) * (df[k] + df[ok])
+                        df_m = FT(0.5) * (df[k] - df[ok])
+                        s_k = if has_f
+                            c_dot_fu = zero(FT)
+                            for β in 1:D
+                                c_dot_fu = @_fma(
+                                    FT(lat_t.c[β, k]),
+                                    @_fma(F_a, u[β], u_a * F[β]),
+                                    c_dot_fu,
+                                )
+                            end
+                            w_k = lat_t.w[k]
+                            @_fma(fac_even * w_k, F_a, fac_odd * w_k * inv_cs2 * c_dot_fu)
+                        else
+                            zero(FT)
+                        end
+                        phi_loc[k] - omega_even * df_p - omega_odd * df_m + s_k
                     end
-                    w_k = lat_t.w[k]
-                    @_fma(fac_even * w_k, F_a, fac_odd * w_k * inv_cs2 * c_dot_fu)
-                else
-                    zero(FT)
+
                 end
-                phi_loc[k] - omega_even * df_p - omega_odd * df_m + s_k
-            end
-        end,
+            ), Val(Qt)
+        ),
     )
 end
 
@@ -751,13 +892,19 @@ Perform vector BGK relaxation on Dellar's magnetic distribution `g_k` toward `g_
         U0_ft::SVector{NU, FT} = zero(SVector{D, FT}),
     ) where {D, Qm, C, NU, FT <: AbstractFloat}
     omega_g = one(FT) / tau_g
-    g_eq_vecs = ntuple(k -> equilibrium_magnetic(lat_m, k, u, B_evol, B_tot, U0_ft), Val(Qm))
+    g_eq_vecs = ntuple(@inline(k -> equilibrium_magnetic(lat_m, k, u, B_evol, B_tot, U0_ft)), Val(Qm))
     return SMatrix{Qm, C, FT, Qm * C}(
-        ntuple(Val(Qm * C)) do idx
-            k = mod1(idx, Qm)
-            a = fld1(idx, Qm)
-            @inbounds @_fma(-omega_g, g_loc[k, a] - g_eq_vecs[k][a], g_loc[k, a])
-        end,
+        ntuple(
+            (
+                @inline function (idx)
+
+                    k = mod1(idx, Qm)
+                    a = fld1(idx, Qm)
+                    return @inbounds @_fma(-omega_g, g_loc[k, a] - g_eq_vecs[k][a], g_loc[k, a])
+
+                end
+            ), Val(Qm * C)
+        ),
     )
 end
 
@@ -802,14 +949,20 @@ stress, cubic-moment/bulk-trace correction `Phi_corr`, and shock-sensor blending
         rho, u_tilde, p, B_evol, B0, inv_mu0, cs2, Val(D), Val(HasMHD), Val(SplitB0),
     )
     f_eq = SVector{Q, FT}(
-        ntuple(Val(Q)) do i
-            base = equilibrium_hydro(lat, i, rho, u_tilde, pi_dev, Val(false))
-            if D > 1
-                @inbounds base + lat.w[i] * hermite3_compressible_equilibrium_term(lat, i, rho, u_tilde, p)
-            else
-                base
-            end
-        end,
+        ntuple(
+            (
+                @inline function (i)
+
+                    base = equilibrium_hydro(lat, i, rho, u_tilde, pi_dev, Val(false))
+                    return if D > 1
+                        @inbounds base + lat.w[i] * hermite3_compressible_equilibrium_term(lat, i, rho, u_tilde, p)
+                    else
+                        base
+                    end
+
+                end
+            ), Val(Q)
+        ),
     )
 
     omega = one(FT) / tau_eff
@@ -821,43 +974,55 @@ stress, cubic-moment/bulk-trace correction `Phi_corr`, and shock-sensor blending
     tau_ratio = -tau_eff / max(tau_eff - FT(0.5), FT(1.0e-6))
 
     a1 = SMatrix{D, D, FT, D * D}(
-        ntuple(Val(D * D)) do idx
-            α = mod1(idx, D)
-            β = fld1(idx, D)
-            pi_lbm = zero(FT)
-            @inbounds for i in 1:Q
-                pi_lbm = @_fma(FT(lat.c[α, i] * lat.c[β, i]), f_loc[i] - f_eq[i], pi_lbm)
-            end
-            @inbounds if has_f
-                pi_lbm += FT(0.5) * (u_tilde[α] * F[β] + F[α] * u_tilde[β])
-            end
-            @inbounds pi_lbm -= FT(0.5) * Phi_corr[α, β]
-            @inbounds S_ab = FT(0.5) * (grad_u[α, β] + grad_u[β, α])
-            @inbounds tau_v = FT(2) * mu_eff * S_ab +
-                (α == β ? (zeta_eff - FT(2) / FT(3) * mu_eff) * div_u : zero(FT))
-            pi_fd = tau_ratio * tau_v
-            @_fma(sigma_eff, pi_lbm, (one(FT) - sigma_eff) * pi_fd)
-        end,
+        ntuple(
+            (
+                @inline function (idx)
+
+                    α = mod1(idx, D)
+                    β = fld1(idx, D)
+                    pi_lbm = zero(FT)
+                    @inbounds for i in 1:Q
+                        pi_lbm = @_fma(FT(lat.c[α, i] * lat.c[β, i]), f_loc[i] - f_eq[i], pi_lbm)
+                    end
+                    @inbounds if has_f
+                        pi_lbm += FT(0.5) * (u_tilde[α] * F[β] + F[α] * u_tilde[β])
+                    end
+                    @inbounds pi_lbm -= FT(0.5) * Phi_corr[α, β]
+                    @inbounds S_ab = FT(0.5) * (grad_u[α, β] + grad_u[β, α])
+                    @inbounds tau_v = FT(2) * mu_eff * S_ab +
+                        (α == β ? (zeta_eff - FT(2) / FT(3) * mu_eff) * div_u : zero(FT))
+                    pi_fd = tau_ratio * tau_v
+                    return @_fma(sigma_eff, pi_lbm, (one(FT) - sigma_eff) * pi_fd)
+
+                end
+            ), Val(D * D)
+        ),
     )
 
     return SVector{Q, FT}(
-        ntuple(Val(Q)) do i
-            h2_sum = zero(FT)
-            phi_h2_sum = zero(FT)
-            @inbounds for α in 1:D, β in 1:D
-                cα = FT(lat.c[α, i])
-                cβ = FT(lat.c[β, i])
-                h2 = @_fma(cα, cβ, α == β ? -cs2 : zero(FT))
-                a1_raw = has_f ? (a1[α, β] - FT(0.5) * (u_tilde[α] * F[β] + F[α] * u_tilde[β])) : a1[α, β]
-                h2_sum = @_fma(a1_raw, h2, h2_sum)
-                phi_h2_sum = @_fma(Phi_corr[α, β], h2, phi_h2_sum)
-            end
-            h3_sum = D > 1 ? hermite3_hrr_term(lat, i, u_tilde, a1) : zero(FT)
-            @inbounds f_neq_hrr = lat.w[i] * @_fma(FT(0.5) * inv_cs4, h2_sum, h3_sum)
-            @inbounds psi_half = -lat.w[i] * (FT(0.25) * inv_cs4) * phi_h2_sum
-            s_i = has_f ? (fac_guo * guo_raw_term(lat, i, u_tilde, F)) : zero(FT)
-            @inbounds @_fma(one_minus_omega, f_neq_hrr, f_eq[i] + psi_half + s_i)
-        end,
+        ntuple(
+            (
+                @inline function (i)
+
+                    h2_sum = zero(FT)
+                    phi_h2_sum = zero(FT)
+                    @inbounds for α in 1:D, β in 1:D
+                        cα = FT(lat.c[α, i])
+                        cβ = FT(lat.c[β, i])
+                        h2 = @_fma(cα, cβ, α == β ? -cs2 : zero(FT))
+                        a1_raw = has_f ? (a1[α, β] - FT(0.5) * (u_tilde[α] * F[β] + F[α] * u_tilde[β])) : a1[α, β]
+                        h2_sum = @_fma(a1_raw, h2, h2_sum)
+                        phi_h2_sum = @_fma(Phi_corr[α, β], h2, phi_h2_sum)
+                    end
+                    h3_sum = D > 1 ? hermite3_hrr_term(lat, i, u_tilde, a1) : zero(FT)
+                    @inbounds f_neq_hrr = lat.w[i] * @_fma(FT(0.5) * inv_cs4, h2_sum, h3_sum)
+                    @inbounds psi_half = -lat.w[i] * (FT(0.25) * inv_cs4) * phi_h2_sum
+                    s_i = has_f ? (fac_guo * guo_raw_term(lat, i, u_tilde, F)) : zero(FT)
+                    return @inbounds @_fma(one_minus_omega, f_neq_hrr, f_eq[i] + psi_half + s_i)
+
+                end
+            ), Val(Q)
+        ),
     )
 end
 
@@ -895,74 +1060,92 @@ relaxation time `tau_phi`, `∇ρ` diffusive flux compensation, and HRR shock st
     rho_ua = rho * u_a
 
     phi_eq = SVector{Qt, FT}(
-        ntuple(k -> equilibrium_transverse(lat_t, k, rho_ua, flux_a), Val(Qt)),
+        ntuple(@inline(k -> equilibrium_transverse(lat_t, k, rho_ua, flux_a)), Val(Qt)),
     )
 
     if sigma_phi >= FT(0.999999)
         return SVector{Qt, FT}(
-            ntuple(Val(Qt)) do k
-                @inbounds begin
-                    c_dot_xi = zero(FT)
-                    for β in 1:D
-                        xi_b = nu_eff * u_a * grad_rho[β]
-                        c_dot_xi = @_fma(FT(lat_t.c[β, k]), xi_b, c_dot_xi)
-                    end
-                    xi_k = omega_phi * lat_t.w[k] * inv_cs2 * c_dot_xi
-                    s_k = if has_f
-                        c_dot_fu = zero(FT)
-                        for β in 1:D
-                            c_dot_fu = @_fma(
-                                FT(lat_t.c[β, k]),
-                                @_fma(F_a, u_tilde[β], u_a * F[β]),
-                                c_dot_fu,
-                            )
+            ntuple(
+                (
+                    @inline function (k)
+
+                        return @inbounds begin
+                            c_dot_xi = zero(FT)
+                            for β in 1:D
+                                xi_b = nu_eff * u_a * grad_rho[β]
+                                c_dot_xi = @_fma(FT(lat_t.c[β, k]), xi_b, c_dot_xi)
+                            end
+                            xi_k = omega_phi * lat_t.w[k] * inv_cs2 * c_dot_xi
+                            s_k = if has_f
+                                c_dot_fu = zero(FT)
+                                for β in 1:D
+                                    c_dot_fu = @_fma(
+                                        FT(lat_t.c[β, k]),
+                                        @_fma(F_a, u_tilde[β], u_a * F[β]),
+                                        c_dot_fu,
+                                    )
+                                end
+                                fac * lat_t.w[k] * @_fma(inv_cs2, c_dot_fu, F_a)
+                            else
+                                zero(FT)
+                            end
+                            @_fma(-omega_phi, phi_loc[k] - phi_eq[k], phi_loc[k] + xi_k + s_k)
                         end
-                        fac * lat_t.w[k] * @_fma(inv_cs2, c_dot_fu, F_a)
-                    else
-                        zero(FT)
+
                     end
-                    @_fma(-omega_phi, phi_loc[k] - phi_eq[k], phi_loc[k] + xi_k + s_k)
-                end
-            end,
+                ), Val(Qt)
+            ),
         )
     else
         q_blend = SVector{D, FT}(
-            ntuple(Val(D)) do β
-                q_lbm = zero(FT)
-                @inbounds for k in 1:Qt
-                    q_lbm = @_fma(FT(lat_t.c[β, k]), phi_loc[k] - phi_eq[k], q_lbm)
-                end
-                @inbounds q_fd = -(tau_phi / max(tau_phi - FT(0.5), FT(1.0e-6))) * (mu_eff * grad_u_a[β])
-                @_fma(sigma_phi, q_lbm, (one(FT) - sigma_phi) * q_fd)
-            end,
+            ntuple(
+                (
+                    @inline function (β)
+
+                        q_lbm = zero(FT)
+                        @inbounds for k in 1:Qt
+                            q_lbm = @_fma(FT(lat_t.c[β, k]), phi_loc[k] - phi_eq[k], q_lbm)
+                        end
+                        @inbounds q_fd = -(tau_phi / max(tau_phi - FT(0.5), FT(1.0e-6))) * (mu_eff * grad_u_a[β])
+                        return @_fma(sigma_phi, q_lbm, (one(FT) - sigma_phi) * q_fd)
+
+                    end
+                ), Val(D)
+            ),
         )
         return SVector{Qt, FT}(
-            ntuple(Val(Qt)) do k
-                @inbounds begin
-                    c_dot_q = zero(FT)
-                    c_dot_xi = zero(FT)
-                    for β in 1:D
-                        cβ = FT(lat_t.c[β, k])
-                        c_dot_q = @_fma(cβ, q_blend[β], c_dot_q)
-                        c_dot_xi = @_fma(cβ, nu_eff * u_a * grad_rho[β], c_dot_xi)
-                    end
-                    xi_k = sigma_phi * omega_phi * lat_t.w[k] * inv_cs2 * c_dot_xi
-                    s_k = if has_f
-                        c_dot_fu = zero(FT)
-                        for β in 1:D
-                            c_dot_fu = @_fma(
-                                FT(lat_t.c[β, k]),
-                                @_fma(F_a, u_tilde[β], u_a * F[β]),
-                                c_dot_fu,
-                            )
+            ntuple(
+                (
+                    @inline function (k)
+
+                        return @inbounds begin
+                            c_dot_q = zero(FT)
+                            c_dot_xi = zero(FT)
+                            for β in 1:D
+                                cβ = FT(lat_t.c[β, k])
+                                c_dot_q = @_fma(cβ, q_blend[β], c_dot_q)
+                                c_dot_xi = @_fma(cβ, nu_eff * u_a * grad_rho[β], c_dot_xi)
+                            end
+                            xi_k = sigma_phi * omega_phi * lat_t.w[k] * inv_cs2 * c_dot_xi
+                            s_k = if has_f
+                                c_dot_fu = zero(FT)
+                                for β in 1:D
+                                    c_dot_fu = @_fma(
+                                        FT(lat_t.c[β, k]),
+                                        @_fma(F_a, u_tilde[β], u_a * F[β]),
+                                        c_dot_fu,
+                                    )
+                                end
+                                fac * lat_t.w[k] * @_fma(inv_cs2, c_dot_fu, F_a)
+                            else
+                                zero(FT)
+                            end
+                            @_fma(one_minus_omega, lat_t.w[k] * inv_cs2 * c_dot_q, phi_eq[k] + xi_k + s_k)
                         end
-                        fac * lat_t.w[k] * @_fma(inv_cs2, c_dot_fu, F_a)
-                    else
-                        zero(FT)
+
                     end
-                    @_fma(one_minus_omega, lat_t.w[k] * inv_cs2 * c_dot_q, phi_eq[k] + xi_k + s_k)
-                end
-            end,
+                ), Val(Qt)
+            ),
         )
     end
 end
@@ -1017,7 +1200,7 @@ viscous heating, resistive Poynting flux, and body-force work.
         q_E_base
     end
     h_eq = SVector{Q, FT}(
-        ntuple(i -> equilibrium_energy(lat, i, E_tot_tilde, q_E, R_E_dev), Val(Q)),
+        ntuple(@inline(i -> equilibrium_energy(lat, i, E_tot_tilde, q_E, R_E_dev)), Val(Q)),
     )
 
     omega_h = one(FT) / tau_h_eff
@@ -1025,35 +1208,41 @@ viscous heating, resistive Poynting flux, and body-force work.
     div_u = _grad_u_trace(grad_u)
 
     delta_q_diss = SVector{D, FT}(
-        ntuple(Val(D)) do α
-            @inbounds begin
-                q_work = zero(FT)
-                q_spur_sum = zero(FT)
-                for β in 1:D
-                    tau_ab = mu_eff * (grad_u[α, β] + grad_u[β, α]) +
-                        (α == β ? (zeta_eff - FT(2) / FT(3) * mu_eff) * div_u : zero(FT))
-                    q_work = @_fma(-u_tilde[β], tau_ab, q_work)
-                    spur_coeff = grad_u[α, β] + grad_u[β, α] +
-                        (α == β ? (one(FT) - gamma) * div_u : zero(FT))
-                    q_spur_sum = @_fma(u_tilde[β], spur_coeff, q_spur_sum)
-                end
-                for a in (D + 1):C
-                    q_work = @_fma(-u_tilde[a], mu_eff * grad_u[α, a], q_work)
-                    q_spur_sum = @_fma(u_tilde[a], grad_u[α, a], q_spur_sum)
-                end
-                q_spur = -p * tau_h_m_half * q_spur_sum
-                q_res = zero(FT)
-                if HasMHD
-                    res_sum = zero(FT)
-                    for b in 1:C
-                        db_Ba = b <= D ? grad_B[b, α] : zero(FT)
-                        res_sum = @_fma(B_evol[b], db_Ba - grad_B[α, b], res_sum)
+        ntuple(
+            (
+                @inline function (α)
+
+                    return @inbounds begin
+                        q_work = zero(FT)
+                        q_spur_sum = zero(FT)
+                        for β in 1:D
+                            tau_ab = mu_eff * (grad_u[α, β] + grad_u[β, α]) +
+                                (α == β ? (zeta_eff - FT(2) / FT(3) * mu_eff) * div_u : zero(FT))
+                            q_work = @_fma(-u_tilde[β], tau_ab, q_work)
+                            spur_coeff = grad_u[α, β] + grad_u[β, α] +
+                                (α == β ? (one(FT) - gamma) * div_u : zero(FT))
+                            q_spur_sum = @_fma(u_tilde[β], spur_coeff, q_spur_sum)
+                        end
+                        for a in (D + 1):C
+                            q_work = @_fma(-u_tilde[a], mu_eff * grad_u[α, a], q_work)
+                            q_spur_sum = @_fma(u_tilde[a], grad_u[α, a], q_spur_sum)
+                        end
+                        q_spur = -p * tau_h_m_half * q_spur_sum
+                        q_res = zero(FT)
+                        if HasMHD
+                            res_sum = zero(FT)
+                            for b in 1:C
+                                db_Ba = b <= D ? grad_B[b, α] : zero(FT)
+                                res_sum = @_fma(B_evol[b], db_Ba - grad_B[α, b], res_sum)
+                            end
+                            q_res = eta_eff * inv_mu0 * res_sum
+                        end
+                        (q_work + q_res - q_spur)
                     end
-                    q_res = eta_eff * inv_mu0 * res_sum
+
                 end
-                (q_work + q_res - q_spur)
-            end
-        end,
+            ), Val(D)
+        ),
     )
 
     f_work = if has_forcing(forcing)
@@ -1068,56 +1257,74 @@ viscous heating, resistive Poynting flux, and body-force work.
 
     if sigma_h >= FT(0.999999)
         return SVector{Q, FT}(
-            ntuple(Val(Q)) do i
-                @inbounds begin
-                    c_dot_dq = zero(FT)
-                    for α in 1:D
-                        c_dot_dq = @_fma(FT(lat.c[α, i]), delta_q_diss[α], c_dot_dq)
+            ntuple(
+                (
+                    @inline function (i)
+
+                        return @inbounds begin
+                            c_dot_dq = zero(FT)
+                            for α in 1:D
+                                c_dot_dq = @_fma(FT(lat.c[α, i]), delta_q_diss[α], c_dot_dq)
+                            end
+                            ups = omega_h * lat.w[i] * inv_cs2 * c_dot_dq + lat.w[i] * f_work
+                            @_fma(-omega_h, h_loc[i] - h_eq[i], h_loc[i] + ups)
+                        end
+
                     end
-                    ups = omega_h * lat.w[i] * inv_cs2 * c_dot_dq + lat.w[i] * f_work
-                    @_fma(-omega_h, h_loc[i] - h_eq[i], h_loc[i] + ups)
-                end
-            end,
+                ), Val(Q)
+            ),
         )
     else
         one_minus_omega_h = one(FT) - omega_h
         tau_h_ratio = tau_h_eff / max(tau_h_m_half, FT(1.0e-6))
         q_reg = SVector{D, FT}(
-            ntuple(Val(D)) do α
-                @inbounds begin
-                    q_lbm = zero(FT)
-                    for j in 1:Q
-                        q_lbm = @_fma(FT(lat.c[α, j]), h_loc[j] - h_eq[j], q_lbm)
+            ntuple(
+                (
+                    @inline function (α)
+
+                        return @inbounds begin
+                            q_lbm = zero(FT)
+                            for j in 1:Q
+                                q_lbm = @_fma(FT(lat.c[α, j]), h_loc[j] - h_eq[j], q_lbm)
+                            end
+                            q_spur_sum = zero(FT)
+                            for β in 1:D
+                                spur_coeff = grad_u[α, β] + grad_u[β, α] +
+                                    (α == β ? (one(FT) - gamma) * div_u : zero(FT))
+                                q_spur_sum = @_fma(u_tilde[β], spur_coeff, q_spur_sum)
+                            end
+                            for a in (D + 1):C
+                                q_spur_sum = @_fma(u_tilde[a], grad_u[α, a], q_spur_sum)
+                            end
+                            q_spur = -p * tau_h_m_half * q_spur_sum
+                            q_fd = -tau_h_ratio * kappa_eff * grad_T[α] + tau_h_ratio * q_spur + delta_q_diss[α]
+                            @_fma(sigma_h, q_lbm, (one(FT) - sigma_h) * q_fd)
+                        end
+
                     end
-                    q_spur_sum = zero(FT)
-                    for β in 1:D
-                        spur_coeff = grad_u[α, β] + grad_u[β, α] +
-                            (α == β ? (one(FT) - gamma) * div_u : zero(FT))
-                        q_spur_sum = @_fma(u_tilde[β], spur_coeff, q_spur_sum)
-                    end
-                    for a in (D + 1):C
-                        q_spur_sum = @_fma(u_tilde[a], grad_u[α, a], q_spur_sum)
-                    end
-                    q_spur = -p * tau_h_m_half * q_spur_sum
-                    q_fd = -tau_h_ratio * kappa_eff * grad_T[α] + tau_h_ratio * q_spur + delta_q_diss[α]
-                    @_fma(sigma_h, q_lbm, (one(FT) - sigma_h) * q_fd)
-                end
-            end,
+                ), Val(D)
+            ),
         )
         return SVector{Q, FT}(
-            ntuple(Val(Q)) do i
-                @inbounds begin
-                    c_dot_q = zero(FT)
-                    c_dot_dq = zero(FT)
-                    for α in 1:D
-                        cα = FT(lat.c[α, i])
-                        c_dot_q = @_fma(cα, q_reg[α], c_dot_q)
-                        c_dot_dq = @_fma(cα, delta_q_diss[α], c_dot_dq)
+            ntuple(
+                (
+                    @inline function (i)
+
+                        return @inbounds begin
+                            c_dot_q = zero(FT)
+                            c_dot_dq = zero(FT)
+                            for α in 1:D
+                                cα = FT(lat.c[α, i])
+                                c_dot_q = @_fma(cα, q_reg[α], c_dot_q)
+                                c_dot_dq = @_fma(cα, delta_q_diss[α], c_dot_dq)
+                            end
+                            ups = omega_h * lat.w[i] * inv_cs2 * c_dot_dq + lat.w[i] * f_work
+                            @_fma(one_minus_omega_h, lat.w[i] * inv_cs2 * c_dot_q, h_eq[i] + ups)
+                        end
+
                     end
-                    ups = omega_h * lat.w[i] * inv_cs2 * c_dot_dq + lat.w[i] * f_work
-                    @_fma(one_minus_omega_h, lat.w[i] * inv_cs2 * c_dot_q, h_eq[i] + ups)
-                end
-            end,
+                ), Val(Q)
+            ),
         )
     end
 end
@@ -1242,13 +1449,27 @@ end
 # Compile-time constant D3Q27 (ix+2, iy+2, iz+2) -> q index lookup matching Lattices.D3Q27
 const _D3Q27_LUT = let
     cols = NTuple{3, Int}[(0, 0, 0)]
-    for s in (1, -1); push!(cols, (s, 0, 0)); end
-    for s in (1, -1); push!(cols, (0, s, 0)); end
-    for s in (1, -1); push!(cols, (0, 0, s)); end
-    for sx in (1, -1), sy in (1, -1); push!(cols, (sx, sy, 0)); end
-    for sx in (1, -1), sz in (1, -1); push!(cols, (sx, 0, sz)); end
-    for sy in (1, -1), sz in (1, -1); push!(cols, (0, sy, sz)); end
-    for sx in (1, -1), sy in (1, -1), sz in (1, -1); push!(cols, (sx, sy, sz)); end
+    for s in (1, -1)
+        push!(cols, (s, 0, 0))
+    end
+    for s in (1, -1)
+        push!(cols, (0, s, 0))
+    end
+    for s in (1, -1)
+        push!(cols, (0, 0, s))
+    end
+    for sx in (1, -1), sy in (1, -1)
+        push!(cols, (sx, sy, 0))
+    end
+    for sx in (1, -1), sz in (1, -1)
+        push!(cols, (sx, 0, sz))
+    end
+    for sy in (1, -1), sz in (1, -1)
+        push!(cols, (0, sy, sz))
+    end
+    for sx in (1, -1), sy in (1, -1), sz in (1, -1)
+        push!(cols, (sx, sy, sz))
+    end
     ntuple(3) do ax
         ntuple(3) do ay
             ntuple(3) do az
@@ -1326,13 +1547,13 @@ end
 
     c222 = k222 - (
         c200 * c022 + c020 * c202 + c002 * c220 +
-        FT(4) * (c110 * c112 + c101 * c121 + c011 * c211) +
-        FT(2) * (c210 * c012 + c201 * c021 + c120 * c102) +
-        FT(4) * c111 * c111
+            FT(4) * (c110 * c112 + c101 * c121 + c011 * c211) +
+            FT(2) * (c210 * c012 + c201 * c021 + c120 * c102) +
+            FT(4) * c111 * c111
     ) * inv_rho - (
         c200 * c020 * c002 +
-        FT(2) * (c200 * c011 * c011 + c020 * c101 * c101 + c002 * c110 * c110) +
-        FT(8) * c110 * c101 * c011
+            FT(2) * (c200 * c011 * c011 + c020 * c101 * c101 + c002 * c110 * c110) +
+            FT(8) * c110 * c101 * c011
     ) * inv_rho2
 
     # Relax 2nd-order cumulants (trace with omega_b, deviatoric & off-diagonal with omega_s)
@@ -1388,13 +1609,13 @@ end
 
     k222_s = c222_s + (
         c200_s * c022_s + c020_s * c202_s + c002_s * c220_s +
-        FT(4) * (c110_s * c112_s + c101_s * c121_s + c011_s * c211_s) +
-        FT(2) * (c210_s * c012_s + c201_s * c021_s + c120_s * c102_s) +
-        FT(4) * c111_s * c111_s
+            FT(4) * (c110_s * c112_s + c101_s * c121_s + c011_s * c211_s) +
+            FT(2) * (c210_s * c012_s + c201_s * c021_s + c120_s * c102_s) +
+            FT(4) * c111_s * c111_s
     ) * inv_rho + (
         c200_s * c020_s * c002_s +
-        FT(2) * (c200_s * c011_s * c011_s + c020_s * c101_s * c101_s + c002_s * c110_s * c110_s) +
-        FT(8) * c110_s * c101_s * c011_s
+            FT(2) * (c200_s * c011_s * c011_s + c020_s * c101_s * c101_s + c002_s * c110_s * c110_s) +
+            FT(8) * c110_s * c101_s * c011_s
     ) * inv_rho2
 
     # Inverse Pass 1: x
@@ -1478,7 +1699,7 @@ end
     tau_eff = if les isa NoTurbulenceModel
         coll.tau
     else
-        f_eq = SVector{Q, FT}(ntuple(i -> equilibrium_hydro(lat, i, rho, u_eq, pi_dev, Val(false)), Val(Q)))
+        f_eq = SVector{Q, FT}(ntuple(@inline(i -> equilibrium_hydro(lat, i, rho, u_eq, pi_dev, Val(false))), Val(Q)))
         _effective_tau(les, coll.tau, rho, lat, f_loc, f_eq)
     end
     omega_s = one(FT) / tau_eff
@@ -1506,12 +1727,18 @@ end
             rho, u_shift, p, B, B0, inv_mu0, lat.cs2, Val(D), Val(HasMHD), Val(SplitB0)
         )
         return SVector{Q, FT}(
-            ntuple(Val(Q)) do i
-                @inbounds f_post[i] + (
-                    equilibrium_hydro(lat, i, rho, u_shift, pi_shift, Val(false)) -
-                    equilibrium_hydro(lat, i, rho, u_eq, pi_dev, Val(false))
-                )
-            end,
+            ntuple(
+                (
+                    @inline function (i)
+
+                        return @inbounds f_post[i] + (
+                            equilibrium_hydro(lat, i, rho, u_shift, pi_shift, Val(false)) -
+                                equilibrium_hydro(lat, i, rho, u_eq, pi_dev, Val(false))
+                        )
+
+                    end
+                ), Val(Q)
+            ),
         )
     end
 end
@@ -1556,7 +1783,7 @@ end
             wi = w[i]
             di = f_eq[i] - fi
             gi = fi + alpha * di
-            gi > eps(FT) || (gval = FT(1e30); break)
+            gi > eps(FT) || (gval = FT(1.0e30); break)
             lv = log(gi / wi)
             gval += gi * lv
             gprime += di * (lv + one(FT))
@@ -1600,35 +1827,59 @@ end
         rho, u_eq, p, B, B0, inv_mu0, lat.cs2, Val(D), Val(HasMHD), Val(SplitB0)
     )
     f_eq = SVector{Q, FT}(
-        ntuple(Val(Q)) do i
-            equilibrium_hydro(lat, i, rho, u_eq, pi_dev, Val(false))
-        end,
+        ntuple(
+            (
+                @inline function (i)
+
+                    return equilibrium_hydro(lat, i, rho, u_eq, pi_dev, Val(false))
+
+                end
+            ), Val(Q)
+        ),
     )
 
     tau_eff = _effective_tau(les, coll.tau, rho, lat, f_loc, f_eq)
     beta = FT(0.5) / tau_eff
 
-    f_col = if coll.mode === :kbc
+    f_col = if getfield(coll, :is_kbc)
         # Split non-equilibrium into 2nd-order Hermite stress Δs and higher-order Δh
         df = f_loc - f_eq
-        pi1 = ntuple(Val(D)) do α
-            ntuple(Val(D)) do β
-                acc = zero(FT)
-                @inbounds for i in 1:Q
-                    acc = @_fma(hermite2(lat, i, α, β), df[i], acc)
+        pi1 = ntuple(
+            (
+                @inline function (α)
+
+                    return ntuple(
+                        (
+                            @inline function (β)
+
+                                acc = zero(FT)
+                                @inbounds for i in 1:Q
+                                    acc = @_fma(hermite2(lat, i, α, β), df[i], acc)
+                                end
+                                return acc
+
+                            end
+                        ), Val(D)
+                    )
+
                 end
-                acc
-            end
-        end
+            ), Val(D)
+        )
         coeff_h2 = FT(0.5) * lat.inv_cs4
         ds = SVector{Q, FT}(
-            ntuple(Val(Q)) do i
-                acc = zero(FT)
-                @inbounds for α in 1:D, β in 1:D
-                    acc = @_fma(pi1[α][β], hermite2(lat, i, α, β), acc)
-                end
-                @inbounds lat.w[i] * coeff_h2 * acc
-            end,
+            ntuple(
+                (
+                    @inline function (i)
+
+                        acc = zero(FT)
+                        @inbounds for α in 1:D, β in 1:D
+                            acc = @_fma(pi1[α][β], hermite2(lat, i, α, β), acc)
+                        end
+                        return @inbounds lat.w[i] * coeff_h2 * acc
+
+                    end
+                ), Val(Q)
+            ),
         )
         dh = df - ds
         num = zero(FT)
@@ -1657,9 +1908,15 @@ end
     elseif scheme isa GuoForcing
         fac = one(FT) - beta
         return SVector{Q, FT}(
-            ntuple(Val(Q)) do i
-                @inbounds f_col[i] + fac * guo_raw_term(lat, i, u, F)
-            end,
+            ntuple(
+                (
+                    @inline function (i)
+
+                        return @inbounds f_col[i] + fac * guo_raw_term(lat, i, u, F)
+
+                    end
+                ), Val(Q)
+            ),
         )
     else
         u_shift = u + (FT(0.5) / rho) * F
@@ -1667,11 +1924,17 @@ end
             rho, u_shift, p, B, B0, inv_mu0, lat.cs2, Val(D), Val(HasMHD), Val(SplitB0)
         )
         return SVector{Q, FT}(
-            ntuple(Val(Q)) do i
-                @inbounds f_col[i] + (
-                    equilibrium_hydro(lat, i, rho, u_shift, pi_shift, Val(false)) - f_eq[i]
-                )
-            end,
+            ntuple(
+                (
+                    @inline function (i)
+
+                        return @inbounds f_col[i] + (
+                            equilibrium_hydro(lat, i, rho, u_shift, pi_shift, Val(false)) - f_eq[i]
+                        )
+
+                    end
+                ), Val(Q)
+            ),
         )
     end
 end

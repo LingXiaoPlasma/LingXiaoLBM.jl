@@ -31,15 +31,16 @@ Collision operator comparison at `2D2C 256 × 256` (`1T` / `4T` MLUPS): `BGK` $1
 
 ## 3. GPU Speedup & Multi-Pass Roof-Line (`benchmark/gpu_kernels.jl`)
 
-Measured on NVIDIA GeForce RTX 5070 (`N = 96 × 96 × 96`, `CUDA.allowscalar(false)`):
+Measured on NVIDIA GeForce RTX 5070 (`N = 96 × 96 × 96` vs `48³` CPU 4-thread reference on host, `CUDA.allowscalar(false)`):
 
 | 3D3C Physics (`N = 96³`) | `Float32` MLUPS (Speedup vs CPU 4T) | `Float64` MLUPS (Speedup vs CPU 4T) | `Float32` GB/s (Ideal / Multi-pass) |
 | :--- | :---: | :---: | :---: |
-| Isothermal Hydro (`D3Q19 BGK`) | $58.45$ ($4.5\times$) | $25.08$ ($1.7\times$) | $8.9\text{ GB/s}$ |
-| Isothermal MHD (`D3Q19+Q7×3 BGK`) | $34.83$ ($3.9\times$) | $16.98$ ($1.7\times$) | $11.1\text{ GB/s}$ |
-| Compressible MHD+GLM (`D3Q27×2+Q7×4`) | $10.83$ ($5.9\times$) | $5.91$ ($3.8\times$) | $7.1 / 16.2\text{ GB/s}$ |
+| Isothermal Hydro (`D3Q19 BGK`) | $1732.43$ ($22.6\times$) | $396.52$ ($6.3\times$) | $263.3\text{ GB/s}$ ($39.2\%$ peak) |
+| Isothermal Hydro (`D3Q19 HRR`) | $876.26$ ($52.0\times$) | $119.53$ ($8.2\times$) | $133.2\text{ GB/s}$ ($19.8\%$ peak) |
+| Isothermal MHD (`D3Q19+Q7×3 BGK`) | $521.06$ ($12.0\times$) | $254.80$ ($7.7\times$) | $166.7\text{ GB/s}$ ($24.8\%$ peak) |
+| Compressible MHD+GLM (`D3Q27×2+Q7×4`) | $151.86$ ($41.4\times$) | $27.02$ ($7.8\times$) | $99.6 / 168.9\text{ GB/s}$ |
 
-**Diagnostic note:** An isolated single-pass SoA `SlimLat` KA kernel prototype with explicit `workgroupsize = (64, 2, 1)` reaches $256\text{ GB/s}$ on the same RTX 5070 hardware. Current production `KA` kernels prioritize multi-pass generality and register reuse across all `VelocitySet` variants, leaving single-pass kernel specialization and explicit workgroup tuning as high-impact future optimization targets.
+Production CUDA kernels use warp-coalesced `KernelAbstractions` workgroups, compact `Int8` device `VelocitySet` descriptors, zero intra-step host-device synchronizations, fused single-pass isothermal HRR with register finite-difference gradients, streaming compressible pull and split collision kernels (`0 B` local-memory spills and `0` device-call branches), and split `Float64` MHD kernels.
 
 ## 4. Distributed MS-MPI Scaling (`benchmark/mpi_scaling.jl`)
 

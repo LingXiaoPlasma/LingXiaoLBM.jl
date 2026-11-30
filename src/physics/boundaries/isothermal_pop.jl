@@ -412,7 +412,7 @@ function _apply_face_pop_bc!(
             _cell_bounce_back!(pop_src, rho_arr, I_b, lat, u_w, axis, inward)
         end
     else
-        k = _bb_face_2d_kernel!(backend)
+        k = _launch_ka(_bb_face_2d_kernel!, backend, Val(1))
         k(pop_src, rho_arr, lat, u_w, h, N_ax, axis, side, inward; ndrange = (Nt,))
     end
     return nothing
@@ -446,7 +446,7 @@ function _apply_face_pop_bc!(
             _cell_bounce_back!(pop_src, rho_arr, I_b, lat, u_w, axis, inward)
         end
     else
-        k = _bb_face_3d_kernel!(backend)
+        k = _launch_ka(_bb_face_3d_kernel!, backend, Val(2))
         k(pop_src, rho_arr, lat, u_w, h, N_ax, axis, side, inward; ndrange = (N1, N2))
     end
     return nothing
@@ -515,7 +515,7 @@ function _apply_face_pop_bc!(
             )
         end
     else
-        k = _fs_face_2d_kernel!(backend)
+        k = _launch_ka(_fs_face_2d_kernel!, backend, Val(1))
         k(pop_src, lat, refl, h, N_ax, axis, side, inward; ndrange = (Nt_tot,))
     end
     return nothing
@@ -551,7 +551,7 @@ function _apply_face_pop_bc!(
             )
         end
     else
-        k = _fs_face_3d_kernel!(backend)
+        k = _launch_ka(_fs_face_3d_kernel!, backend, Val(2))
         k(pop_src, lat, refl, h, N_ax, axis, side, inward; ndrange = (N1_tot, N2_tot))
     end
     return nothing
@@ -621,7 +621,7 @@ function _apply_face_pop_bc!(
             _cell_regularized_bc!(pop_src, u_arr, I_b, lat, spec, axis, inward, kt, 1, vc)
         end
     else
-        k = spec isa AbstractArray ? _reg_arr_face_2d_kernel!(backend) : _reg_const_face_2d_kernel!(backend)
+        k = spec isa AbstractArray ? _launch_ka(_reg_arr_face_2d_kernel!, backend, Val(1)) : _launch_ka(_reg_const_face_2d_kernel!, backend, Val(1))
         k(pop_src, u_arr, lat, spec, h, N_ax, axis, side, inward, vc; ndrange = (Nt,))
     end
     return nothing
@@ -655,7 +655,7 @@ function _apply_face_pop_bc!(
             _cell_regularized_bc!(pop_src, u_arr, I_b, lat, spec, axis, inward, k1, k2, vc)
         end
     else
-        k = spec isa AbstractArray ? _reg_arr_face_3d_kernel!(backend) : _reg_const_face_3d_kernel!(backend)
+        k = spec isa AbstractArray ? _launch_ka(_reg_arr_face_3d_kernel!, backend, Val(2)) : _launch_ka(_reg_const_face_3d_kernel!, backend, Val(2))
         k(pop_src, u_arr, lat, spec, h, N_ax, axis, side, inward, vc; ndrange = (N1, N2))
     end
     return nothing
@@ -696,14 +696,15 @@ function apply_population_bcs!(
         use_ka::Bool = false,
     ) where {Q, FT, C}
     _validate_periodic_pairs(bcs)
+    lat_k = _gpu_lat(backend, lat)
     if bcs.faces[1] isa PeriodicBoundary
         _apply_periodic_sweep!(pop_src, grid, Q, backend, use_ka)
     else
-        _apply_face_pop_bc!(bcs.faces[1], pop_src, rho_arr, u_arr, grid, lat, 1, 1, vc, backend, use_ka)
-        _apply_face_pop_bc!(bcs.faces[2], pop_src, rho_arr, u_arr, grid, lat, 1, 2, vc, backend, use_ka)
+        _apply_face_pop_bc!(bcs.faces[1], pop_src, rho_arr, u_arr, grid, lat_k, 1, 1, vc, backend, use_ka)
+        _apply_face_pop_bc!(bcs.faces[2], pop_src, rho_arr, u_arr, grid, lat_k, 1, 2, vc, backend, use_ka)
     end
-    if use_ka || !(backend isa CPU)
-        synchronize(backend)
+    if use_ka
+        _sync_cpu_ka!(backend)
     end
     return nothing
 end
@@ -720,22 +721,23 @@ function apply_population_bcs!(
         use_ka::Bool = false,
     ) where {Q, FT, C}
     _validate_periodic_pairs(bcs)
+    lat_k = _gpu_lat(backend, lat)
     per_x = bcs.faces[1] isa PeriodicBoundary
     per_y = bcs.faces[3] isa PeriodicBoundary
     if per_x || per_y
         _apply_periodic_sweep!(pop_src, grid, Q, backend, use_ka; per_x = per_x, per_y = per_y)
     end
     # Unroll heterogeneous tuple faces literally for 0 B type-stable dispatch
-    _apply_wall_only!(bcs.faces[1], pop_src, rho_arr, u_arr, grid, lat, 1, 1, vc, backend, use_ka)
-    _apply_wall_only!(bcs.faces[2], pop_src, rho_arr, u_arr, grid, lat, 1, 2, vc, backend, use_ka)
-    _apply_wall_only!(bcs.faces[3], pop_src, rho_arr, u_arr, grid, lat, 2, 1, vc, backend, use_ka)
-    _apply_wall_only!(bcs.faces[4], pop_src, rho_arr, u_arr, grid, lat, 2, 2, vc, backend, use_ka)
-    _apply_open_only!(bcs.faces[1], pop_src, rho_arr, u_arr, grid, lat, 1, 1, vc, backend, use_ka)
-    _apply_open_only!(bcs.faces[2], pop_src, rho_arr, u_arr, grid, lat, 1, 2, vc, backend, use_ka)
-    _apply_open_only!(bcs.faces[3], pop_src, rho_arr, u_arr, grid, lat, 2, 1, vc, backend, use_ka)
-    _apply_open_only!(bcs.faces[4], pop_src, rho_arr, u_arr, grid, lat, 2, 2, vc, backend, use_ka)
-    if use_ka || !(backend isa CPU)
-        synchronize(backend)
+    _apply_wall_only!(bcs.faces[1], pop_src, rho_arr, u_arr, grid, lat_k, 1, 1, vc, backend, use_ka)
+    _apply_wall_only!(bcs.faces[2], pop_src, rho_arr, u_arr, grid, lat_k, 1, 2, vc, backend, use_ka)
+    _apply_wall_only!(bcs.faces[3], pop_src, rho_arr, u_arr, grid, lat_k, 2, 1, vc, backend, use_ka)
+    _apply_wall_only!(bcs.faces[4], pop_src, rho_arr, u_arr, grid, lat_k, 2, 2, vc, backend, use_ka)
+    _apply_open_only!(bcs.faces[1], pop_src, rho_arr, u_arr, grid, lat_k, 1, 1, vc, backend, use_ka)
+    _apply_open_only!(bcs.faces[2], pop_src, rho_arr, u_arr, grid, lat_k, 1, 2, vc, backend, use_ka)
+    _apply_open_only!(bcs.faces[3], pop_src, rho_arr, u_arr, grid, lat_k, 2, 1, vc, backend, use_ka)
+    _apply_open_only!(bcs.faces[4], pop_src, rho_arr, u_arr, grid, lat_k, 2, 2, vc, backend, use_ka)
+    if use_ka
+        _sync_cpu_ka!(backend)
     end
     return nothing
 end
@@ -752,6 +754,7 @@ function apply_population_bcs!(
         use_ka::Bool = false,
     ) where {Q, FT, C}
     _validate_periodic_pairs(bcs)
+    lat_k = _gpu_lat(backend, lat)
     per_x = bcs.faces[1] isa PeriodicBoundary
     per_y = bcs.faces[3] isa PeriodicBoundary
     per_z = bcs.faces[5] isa PeriodicBoundary
@@ -760,20 +763,20 @@ function apply_population_bcs!(
             pop_src, grid, Q, backend, use_ka; per_x = per_x, per_y = per_y, per_z = per_z
         )
     end
-    _apply_wall_only!(bcs.faces[1], pop_src, rho_arr, u_arr, grid, lat, 1, 1, vc, backend, use_ka)
-    _apply_wall_only!(bcs.faces[2], pop_src, rho_arr, u_arr, grid, lat, 1, 2, vc, backend, use_ka)
-    _apply_wall_only!(bcs.faces[3], pop_src, rho_arr, u_arr, grid, lat, 2, 1, vc, backend, use_ka)
-    _apply_wall_only!(bcs.faces[4], pop_src, rho_arr, u_arr, grid, lat, 2, 2, vc, backend, use_ka)
-    _apply_wall_only!(bcs.faces[5], pop_src, rho_arr, u_arr, grid, lat, 3, 1, vc, backend, use_ka)
-    _apply_wall_only!(bcs.faces[6], pop_src, rho_arr, u_arr, grid, lat, 3, 2, vc, backend, use_ka)
-    _apply_open_only!(bcs.faces[1], pop_src, rho_arr, u_arr, grid, lat, 1, 1, vc, backend, use_ka)
-    _apply_open_only!(bcs.faces[2], pop_src, rho_arr, u_arr, grid, lat, 1, 2, vc, backend, use_ka)
-    _apply_open_only!(bcs.faces[3], pop_src, rho_arr, u_arr, grid, lat, 2, 1, vc, backend, use_ka)
-    _apply_open_only!(bcs.faces[4], pop_src, rho_arr, u_arr, grid, lat, 2, 2, vc, backend, use_ka)
-    _apply_open_only!(bcs.faces[5], pop_src, rho_arr, u_arr, grid, lat, 3, 1, vc, backend, use_ka)
-    _apply_open_only!(bcs.faces[6], pop_src, rho_arr, u_arr, grid, lat, 3, 2, vc, backend, use_ka)
-    if use_ka || !(backend isa CPU)
-        synchronize(backend)
+    _apply_wall_only!(bcs.faces[1], pop_src, rho_arr, u_arr, grid, lat_k, 1, 1, vc, backend, use_ka)
+    _apply_wall_only!(bcs.faces[2], pop_src, rho_arr, u_arr, grid, lat_k, 1, 2, vc, backend, use_ka)
+    _apply_wall_only!(bcs.faces[3], pop_src, rho_arr, u_arr, grid, lat_k, 2, 1, vc, backend, use_ka)
+    _apply_wall_only!(bcs.faces[4], pop_src, rho_arr, u_arr, grid, lat_k, 2, 2, vc, backend, use_ka)
+    _apply_wall_only!(bcs.faces[5], pop_src, rho_arr, u_arr, grid, lat_k, 3, 1, vc, backend, use_ka)
+    _apply_wall_only!(bcs.faces[6], pop_src, rho_arr, u_arr, grid, lat_k, 3, 2, vc, backend, use_ka)
+    _apply_open_only!(bcs.faces[1], pop_src, rho_arr, u_arr, grid, lat_k, 1, 1, vc, backend, use_ka)
+    _apply_open_only!(bcs.faces[2], pop_src, rho_arr, u_arr, grid, lat_k, 1, 2, vc, backend, use_ka)
+    _apply_open_only!(bcs.faces[3], pop_src, rho_arr, u_arr, grid, lat_k, 2, 1, vc, backend, use_ka)
+    _apply_open_only!(bcs.faces[4], pop_src, rho_arr, u_arr, grid, lat_k, 2, 2, vc, backend, use_ka)
+    _apply_open_only!(bcs.faces[5], pop_src, rho_arr, u_arr, grid, lat_k, 3, 1, vc, backend, use_ka)
+    _apply_open_only!(bcs.faces[6], pop_src, rho_arr, u_arr, grid, lat_k, 3, 2, vc, backend, use_ka)
+    if use_ka
+        _sync_cpu_ka!(backend)
     end
     return nothing
 end

@@ -147,9 +147,9 @@ function apply_obstacle_vectorial_bcs!(
             )
         end
     else
-        k = _obstacle_vectorial_bc_kernel!(backend)
-        k(f_src, rho_arr, p_arr, B_arr, B0_arr, links, lat, cparams, use_curved, mode_code; ndrange = links.n_links)
-        synchronize(backend)
+        k = _launch_ka(_obstacle_vectorial_bc_kernel!, backend, Val(1))
+        k(f_src, rho_arr, p_arr, B_arr, B0_arr, links, _gpu_lat(backend, lat), cparams, use_curved, mode_code; ndrange = links.n_links)
+        _sync_cpu_ka!(backend)
     end
     return nothing
 end
@@ -307,9 +307,9 @@ function apply_obstacle_macro_bcs!(
             )
         end
     else
-        k = _obstacle_macro_bc_kernel!(backend)
+        k = _launch_ka(_obstacle_macro_bc_kernel!, backend, Val(1))
         k(rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, psi_arr, smap, vc, vmhd, vcomp; ndrange = smap.n_cells)
-        synchronize(backend)
+        _sync_cpu_ka!(backend)
     end
     return nothing
 end

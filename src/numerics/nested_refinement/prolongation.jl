@@ -745,10 +745,10 @@ function _launch_prolongate_pop!(
             _prolongate_pop_slab_cpu!(dst, f_old, c_new, alpha_t, r, h_f, h_c, starts, n_last)
         end
     else
-        _prolongate_pop_kernel!(backend)(
+        _launch_ka(_prolongate_pop_kernel!, backend, Val(D))(
             dst, f_old, c_new, alpha_t, h_f, N_f, h_c, starts, n_last, cf_mask; ndrange = grid_f.N_tot,
         )
-        synchronize(backend)
+        _sync_cpu_ka!(backend)
     end
     return nothing
 end
@@ -770,11 +770,11 @@ function _launch_prolongate_pop_iso!(
             )
         end
     else
-        _prolongate_pop_iso_kernel!(backend)(
-            dst, f_old, c_rho, c_u, alpha_t, lat, tau_f, F_f, use_force, h_f, N_f, h_c, starts, cf_mask;
+        _launch_ka(_prolongate_pop_iso_kernel!, backend, Val(D))(
+            dst, f_old, c_rho, c_u, alpha_t, _gpu_lat(backend, lat), tau_f, F_f, use_force, h_f, N_f, h_c, starts, cf_mask;
             ndrange = grid_f.N_tot,
         )
-        synchronize(backend)
+        _sync_cpu_ka!(backend)
     end
     return nothing
 end
@@ -792,10 +792,10 @@ function _launch_prolongate_mag!(
             _prolongate_mag_slab_cpu!(dst, f_old, c_new, alpha_t, r, h_f, h_c, starts, n1, n2)
         end
     else
-        _prolongate_mag_kernel!(backend)(
+        _launch_ka(_prolongate_mag_kernel!, backend, Val(D))(
             dst, f_old, c_new, alpha_t, h_f, N_f, h_c, starts, n1, n2, cf_mask; ndrange = grid_f.N_tot,
         )
-        synchronize(backend)
+        _sync_cpu_ka!(backend)
     end
     return nothing
 end
@@ -807,10 +807,10 @@ function _launch_prolongate_scalar!(
     length(dst) == 0 && return nothing
     h_f = grid_f.halo
     N_f = grid_f.N
-    _prolongate_scalar_kernel!(backend)(
+    _launch_ka(_prolongate_scalar_kernel!, backend, Val(D))(
         dst, c_arr, alpha_t, h_f, N_f, h_c, starts, cf_mask; ndrange = grid_f.N_tot,
     )
-    synchronize(backend)
+    _sync_cpu_ka!(backend)
     return nothing
 end
 
@@ -821,10 +821,10 @@ function _launch_prolongate_vec!(
     length(dst) == 0 && return nothing
     h_f = grid_f.halo
     N_f = grid_f.N
-    _prolongate_vec_kernel!(backend)(
+    _launch_ka(_prolongate_vec_kernel!, backend, Val(D))(
         dst, c_arr, alpha_t, h_f, N_f, h_c, starts, n_c, cf_mask; ndrange = grid_f.N_tot,
     )
-    synchronize(backend)
+    _sync_cpu_ka!(backend)
     return nothing
 end
 

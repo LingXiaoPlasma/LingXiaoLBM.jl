@@ -170,50 +170,115 @@ end
     return out
 end
 
+@inline _solid_device(sim::Simulation) = sim.obstacles === nothing ? nothing : sim.obstacles.solid_mask
+
+function _device_sum_scalar(arr, ir, mask)
+    if mask === nothing
+        return mapreduce(Float64, +, @view(arr[ir...]); init = 0.0)
+    else
+        return mapreduce(
+            (v, mk) -> ifelse(mk, 0.0, Float64(v)), +,
+            @view(arr[ir...]), @view(mask[ir...]); init = 0.0,
+        )
+    end
+end
+
 function _local_total_mass(sim::Simulation{D, C, FT}, multilevel::Bool) where {D, C, FT}
-    rho = _as_host(sim.state.fields.rho)
-    mask = _solid_host(sim)
     cov = _covered_host_mask(sim, multilevel)
-    acc = 0.0
-    for I in CartesianIndices(interior_ranges(sim.grid))
-        (_is_solid_cell(mask, I) || _is_covered_cell(cov, I)) && continue
-        acc += Float64(_read_s(rho, I))
+    acc = if !(sim.state.fields.rho isa Array) && cov === nothing
+        ir = interior_ranges(sim.grid)
+        _device_sum_scalar(sim.state.fields.rho, ir, _solid_device(sim))
+    else
+        rho = _as_host(sim.state.fields.rho)
+        mask = _solid_host(sim)
+        s = 0.0
+        for I in CartesianIndices(interior_ranges(sim.grid))
+            (_is_solid_cell(mask, I) || _is_covered_cell(cov, I)) && continue
+            s += Float64(_read_s(rho, I))
+        end
+        s
     end
     val = acc * (Float64(sim.grid.dx)^D)
     return _accum_fine_levels(_local_total_mass, sim, val, multilevel)
 end
 
 function _local_total_momentum(sim::Simulation{D, C, FT}, multilevel::Bool) where {D, C, FT}
-    rho = _as_host(sim.state.fields.rho)
-    u = _as_host(sim.state.fields.u)
-    mask = _solid_host(sim)
     cov = _covered_host_mask(sim, multilevel)
-    acc = zero(SVector{C, Float64})
-    for I in CartesianIndices(interior_ranges(sim.grid))
-        (_is_solid_cell(mask, I) || _is_covered_cell(cov, I)) && continue
-        r = Float64(_read_s(rho, I))
-        uv = SVector{C, Float64}(ntuple(a -> Float64(_read_vc(u, I, a)), Val(C)))
-        acc += r * uv
+    acc = if !(sim.state.fields.rho isa Array) && cov === nothing
+        ir = interior_ranges(sim.grid)
+        rho_d = sim.state.fields.rho
+        u_d = sim.state.fields.u
+        mask_d = _solid_device(sim)
+        SVector{C, Float64}(
+            ntuple(Val(C)) do a
+                if mask_d === nothing
+                    mapreduce(
+                        (r, ua) -> Float64(r) * Float64(ua), +,
+                        @view(rho_d[ir...]), @view(u_d[ir..., a]); init = 0.0,
+                    )
+                else
+                    mapreduce(
+                        (r, ua, mk) -> ifelse(mk, 0.0, Float64(r) * Float64(ua)), +,
+                        @view(rho_d[ir...]), @view(u_d[ir..., a]), @view(mask_d[ir...]); init = 0.0,
+                    )
+                end
+            end,
+        )
+    else
+        rho = _as_host(sim.state.fields.rho)
+        u = _as_host(sim.state.fields.u)
+        mask = _solid_host(sim)
+        s = zero(SVector{C, Float64})
+        for I in CartesianIndices(interior_ranges(sim.grid))
+            (_is_solid_cell(mask, I) || _is_covered_cell(cov, I)) && continue
+            r = Float64(_read_s(rho, I))
+            uv = SVector{C, Float64}(ntuple(a -> Float64(_read_vc(u, I, a)), Val(C)))
+            s += r * uv
+        end
+        s
     end
     val = acc * (Float64(sim.grid.dx)^D)
     return _accum_fine_levels(_local_total_momentum, sim, val, multilevel)
 end
 
 function _local_kinetic_energy(sim::Simulation{D, C, FT}, multilevel::Bool) where {D, C, FT}
-    rho = _as_host(sim.state.fields.rho)
-    u = _as_host(sim.state.fields.u)
-    mask = _solid_host(sim)
     cov = _covered_host_mask(sim, multilevel)
-    acc = 0.0
-    for I in CartesianIndices(interior_ranges(sim.grid))
-        (_is_solid_cell(mask, I) || _is_covered_cell(cov, I)) && continue
-        r = Float64(_read_s(rho, I))
-        usq = 0.0
+    acc = if !(sim.state.fields.rho isa Array) && cov === nothing
+        ir = interior_ranges(sim.grid)
+        rho_d = sim.state.fields.rho
+        u_d = sim.state.fields.u
+        mask_d = _solid_device(sim)
+        s = 0.0
         for a in 1:C
-            ua = Float64(_read_vc(u, I, a))
-            usq += ua * ua
+            s += if mask_d === nothing
+                mapreduce(
+                    (r, ua) -> Float64(r) * Float64(ua) * Float64(ua), +,
+                    @view(rho_d[ir...]), @view(u_d[ir..., a]); init = 0.0,
+                )
+            else
+                mapreduce(
+                    (r, ua, mk) -> ifelse(mk, 0.0, Float64(r) * Float64(ua) * Float64(ua)), +,
+                    @view(rho_d[ir...]), @view(u_d[ir..., a]), @view(mask_d[ir...]); init = 0.0,
+                )
+            end
         end
-        acc += 0.5 * r * usq
+        0.5 * s
+    else
+        rho = _as_host(sim.state.fields.rho)
+        u = _as_host(sim.state.fields.u)
+        mask = _solid_host(sim)
+        s = 0.0
+        for I in CartesianIndices(interior_ranges(sim.grid))
+            (_is_solid_cell(mask, I) || _is_covered_cell(cov, I)) && continue
+            r = Float64(_read_s(rho, I))
+            usq = 0.0
+            for a in 1:C
+                ua = Float64(_read_vc(u, I, a))
+                usq += ua * ua
+            end
+            s += 0.5 * r * usq
+        end
+        s
     end
     val = acc * (Float64(sim.grid.dx)^D)
     return _accum_fine_levels(_local_kinetic_energy, sim, val, multilevel)
@@ -221,22 +286,56 @@ end
 
 function _local_magnetic_energy(sim::Simulation{D, C, FT, HasMHD, SplitB0}, total_field::Bool, multilevel::Bool) where {D, C, FT, HasMHD, SplitB0}
     HasMHD || return 0.0
-    B = _as_host(sim.state.fields.B)
-    B0 = (SplitB0 && total_field) ? _as_host(sim.state.fields.B0) : nothing
-    mask = _solid_host(sim)
     cov = _covered_host_mask(sim, multilevel)
-    acc = 0.0
-    for I in CartesianIndices(interior_ranges(sim.grid))
-        (_is_solid_cell(mask, I) || _is_covered_cell(cov, I)) && continue
-        bsq = 0.0
+    acc = if !(sim.state.fields.rho isa Array) && cov === nothing
+        ir = interior_ranges(sim.grid)
+        B_d = sim.state.fields.B
+        B0_d = (SplitB0 && total_field) ? sim.state.fields.B0 : nothing
+        mask_d = _solid_device(sim)
+        s = 0.0
         for a in 1:C
-            ba = Float64(_read_vc(B, I, a))
-            if B0 !== nothing
-                ba += Float64(_read_vc(B0, I, a))
+            s += if B0_d === nothing
+                if mask_d === nothing
+                    mapreduce(b -> Float64(b) * Float64(b), +, @view(B_d[ir..., a]); init = 0.0)
+                else
+                    mapreduce(
+                        (b, mk) -> ifelse(mk, 0.0, Float64(b) * Float64(b)), +,
+                        @view(B_d[ir..., a]), @view(mask_d[ir...]); init = 0.0,
+                    )
+                end
+            else
+                if mask_d === nothing
+                    mapreduce(
+                        (b, b0) -> (Float64(b) + Float64(b0))^2, +,
+                        @view(B_d[ir..., a]), @view(B0_d[ir..., a]); init = 0.0,
+                    )
+                else
+                    mapreduce(
+                        (b, b0, mk) -> ifelse(mk, 0.0, (Float64(b) + Float64(b0))^2), +,
+                        @view(B_d[ir..., a]), @view(B0_d[ir..., a]), @view(mask_d[ir...]); init = 0.0,
+                    )
+                end
             end
-            bsq += ba * ba
         end
-        acc += 0.5 * Float64(sim.inv_mu0) * bsq
+        0.5 * Float64(sim.inv_mu0) * s
+    else
+        B = _as_host(sim.state.fields.B)
+        B0 = (SplitB0 && total_field) ? _as_host(sim.state.fields.B0) : nothing
+        mask = _solid_host(sim)
+        s = 0.0
+        for I in CartesianIndices(interior_ranges(sim.grid))
+            (_is_solid_cell(mask, I) || _is_covered_cell(cov, I)) && continue
+            bsq = 0.0
+            for a in 1:C
+                ba = Float64(_read_vc(B, I, a))
+                if B0 !== nothing
+                    ba += Float64(_read_vc(B0, I, a))
+                end
+                bsq += ba * ba
+            end
+            s += 0.5 * Float64(sim.inv_mu0) * bsq
+        end
+        s
     end
     val = acc * (Float64(sim.grid.dx)^D)
     if multilevel && sim.fine !== nothing && !(sim.fine isa NestedInactiveLevel)
@@ -252,27 +351,39 @@ end
 function _local_internal_energy(sim::Simulation{D, C, FT}, multilevel::Bool) where {D, C, FT}
     cparams = sim.comp_params
     cparams === nothing && return 0.0
-    p = _as_host(sim.state.fields.p)
-    mask = _solid_host(sim)
     cov = _covered_host_mask(sim, multilevel)
     inv_gm1 = 1.0 / Float64(cparams.gamma - one(FT))
-    acc = 0.0
-    for I in CartesianIndices(interior_ranges(sim.grid))
-        (_is_solid_cell(mask, I) || _is_covered_cell(cov, I)) && continue
-        acc += Float64(_read_s(p, I)) * inv_gm1
+    acc = if !(sim.state.fields.rho isa Array) && cov === nothing
+        ir = interior_ranges(sim.grid)
+        _device_sum_scalar(sim.state.fields.p, ir, _solid_device(sim)) * inv_gm1
+    else
+        p = _as_host(sim.state.fields.p)
+        mask = _solid_host(sim)
+        s = 0.0
+        for I in CartesianIndices(interior_ranges(sim.grid))
+            (_is_solid_cell(mask, I) || _is_covered_cell(cov, I)) && continue
+            s += Float64(_read_s(p, I)) * inv_gm1
+        end
+        s
     end
     val = acc * (Float64(sim.grid.dx)^D)
     return _accum_fine_levels(_local_internal_energy, sim, val, multilevel)
 end
 
 function _local_total_energy(sim::Simulation{D, C, FT}, multilevel::Bool) where {D, C, FT}
-    Etot = _as_host(sim.state.fields.E_tot)
-    mask = _solid_host(sim)
     cov = _covered_host_mask(sim, multilevel)
-    acc = 0.0
-    for I in CartesianIndices(interior_ranges(sim.grid))
-        (_is_solid_cell(mask, I) || _is_covered_cell(cov, I)) && continue
-        acc += Float64(_read_s(Etot, I))
+    acc = if !(sim.state.fields.rho isa Array) && cov === nothing
+        ir = interior_ranges(sim.grid)
+        _device_sum_scalar(sim.state.fields.E_tot, ir, _solid_device(sim))
+    else
+        Etot = _as_host(sim.state.fields.E_tot)
+        mask = _solid_host(sim)
+        s = 0.0
+        for I in CartesianIndices(interior_ranges(sim.grid))
+            (_is_solid_cell(mask, I) || _is_covered_cell(cov, I)) && continue
+            s += Float64(_read_s(Etot, I))
+        end
+        s
     end
     val = acc * (Float64(sim.grid.dx)^D)
     return _accum_fine_levels(_local_total_energy, sim, val, multilevel)

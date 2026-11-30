@@ -181,7 +181,7 @@ function _apply_face_phi_bc!(
             _cell_phi_abb!(phi_src, rho_arr, I_b, lat_t, u_wa, axis, inward)
         end
     else
-        k = _phi_abb_face_2d_kernel!(backend)
+        k = _launch_ka(_phi_abb_face_2d_kernel!, backend, Val(1))
         k(phi_src, rho_arr, lat_t, u_wa, h, N_ax, axis, side, inward; ndrange = (Nt,))
     end
     return nothing
@@ -266,7 +266,7 @@ function _apply_face_phi_bc!(
             )
         end
     else
-        k = spec isa AbstractArray ? _phi_reg_arr_2d_kernel!(backend) : _phi_reg_const_2d_kernel!(backend)
+        k = spec isa AbstractArray ? _launch_ka(_phi_reg_arr_2d_kernel!, backend, Val(1)) : _launch_ka(_phi_reg_const_2d_kernel!, backend, Val(1))
         k(
             phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, lat_t, spec,
             h, N_ax, axis, side, inward, 1, a_comp, vc, vmhd, vsplit; ndrange = (Nt,),
@@ -322,16 +322,17 @@ function apply_transverse_bcs!(
         use_ka::Bool = false,
         u_shift::SVector{C, FT} = zero(SVector{C, FT}),
     ) where {Qt, FT, C, HasMHD, SplitB0}
+    lat_tk = _gpu_lat(backend, lat_t)
     if bcs.faces[1] isa PeriodicBoundary
         _apply_periodic_sweep!(phi_src, grid, Qt, backend, use_ka)
     else
-        _apply_phi_open_only!(bcs.faces[1], phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_t, 1, 1, a_comp, vc, vmhd, vsplit, backend, use_ka, u_shift)
-        _apply_phi_open_only!(bcs.faces[2], phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_t, 1, 2, a_comp, vc, vmhd, vsplit, backend, use_ka, u_shift)
-        _apply_phi_wall_only!(bcs.faces[1], phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_t, 1, 1, a_comp, vc, vmhd, vsplit, backend, use_ka)
-        _apply_phi_wall_only!(bcs.faces[2], phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_t, 1, 2, a_comp, vc, vmhd, vsplit, backend, use_ka)
+        _apply_phi_open_only!(bcs.faces[1], phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_tk, 1, 1, a_comp, vc, vmhd, vsplit, backend, use_ka, u_shift)
+        _apply_phi_open_only!(bcs.faces[2], phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_tk, 1, 2, a_comp, vc, vmhd, vsplit, backend, use_ka, u_shift)
+        _apply_phi_wall_only!(bcs.faces[1], phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_tk, 1, 1, a_comp, vc, vmhd, vsplit, backend, use_ka)
+        _apply_phi_wall_only!(bcs.faces[2], phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_tk, 1, 2, a_comp, vc, vmhd, vsplit, backend, use_ka)
     end
-    if use_ka || !(backend isa CPU)
-        synchronize(backend)
+    if use_ka
+        _sync_cpu_ka!(backend)
     end
     return nothing
 end
@@ -354,21 +355,22 @@ function apply_transverse_bcs!(
         use_ka::Bool = false,
         u_shift::SVector{C, FT} = zero(SVector{C, FT}),
     ) where {Qt, FT, C, HasMHD, SplitB0}
+    lat_tk = _gpu_lat(backend, lat_t)
     per_x = bcs.faces[1] isa PeriodicBoundary
     per_y = bcs.faces[3] isa PeriodicBoundary
     if per_x || per_y
         _apply_periodic_sweep!(phi_src, grid, Qt, backend, use_ka; per_x = per_x, per_y = per_y)
     end
-    _apply_phi_wall_only!(bcs.faces[1], phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_t, 1, 1, a_comp, vc, vmhd, vsplit, backend, use_ka)
-    _apply_phi_wall_only!(bcs.faces[2], phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_t, 1, 2, a_comp, vc, vmhd, vsplit, backend, use_ka)
-    _apply_phi_wall_only!(bcs.faces[3], phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_t, 2, 1, a_comp, vc, vmhd, vsplit, backend, use_ka)
-    _apply_phi_wall_only!(bcs.faces[4], phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_t, 2, 2, a_comp, vc, vmhd, vsplit, backend, use_ka)
-    _apply_phi_open_only!(bcs.faces[1], phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_t, 1, 1, a_comp, vc, vmhd, vsplit, backend, use_ka, u_shift)
-    _apply_phi_open_only!(bcs.faces[2], phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_t, 1, 2, a_comp, vc, vmhd, vsplit, backend, use_ka, u_shift)
-    _apply_phi_open_only!(bcs.faces[3], phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_t, 2, 1, a_comp, vc, vmhd, vsplit, backend, use_ka, u_shift)
-    _apply_phi_open_only!(bcs.faces[4], phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_t, 2, 2, a_comp, vc, vmhd, vsplit, backend, use_ka, u_shift)
-    if use_ka || !(backend isa CPU)
-        synchronize(backend)
+    _apply_phi_wall_only!(bcs.faces[1], phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_tk, 1, 1, a_comp, vc, vmhd, vsplit, backend, use_ka)
+    _apply_phi_wall_only!(bcs.faces[2], phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_tk, 1, 2, a_comp, vc, vmhd, vsplit, backend, use_ka)
+    _apply_phi_wall_only!(bcs.faces[3], phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_tk, 2, 1, a_comp, vc, vmhd, vsplit, backend, use_ka)
+    _apply_phi_wall_only!(bcs.faces[4], phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_tk, 2, 2, a_comp, vc, vmhd, vsplit, backend, use_ka)
+    _apply_phi_open_only!(bcs.faces[1], phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_tk, 1, 1, a_comp, vc, vmhd, vsplit, backend, use_ka, u_shift)
+    _apply_phi_open_only!(bcs.faces[2], phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_tk, 1, 2, a_comp, vc, vmhd, vsplit, backend, use_ka, u_shift)
+    _apply_phi_open_only!(bcs.faces[3], phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_tk, 2, 1, a_comp, vc, vmhd, vsplit, backend, use_ka, u_shift)
+    _apply_phi_open_only!(bcs.faces[4], phi_src, rho_arr, u_arr, B_arr, B0_arr, inv_mu0, grid, lat_tk, 2, 2, a_comp, vc, vmhd, vsplit, backend, use_ka, u_shift)
+    if use_ka
+        _sync_cpu_ka!(backend)
     end
     return nothing
 end

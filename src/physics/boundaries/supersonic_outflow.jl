@@ -155,7 +155,7 @@ function _fill_const_pop_face!(
             end
         end
     else
-        k = _const_pop_2d_kernel!(backend)
+        k = _launch_ka(_const_pop_2d_kernel!, backend, Val(1))
         k(pop_src, pop_eq, h, N_ax, axis, side; ndrange = (Nt_tot,))
     end
     return nothing
@@ -178,7 +178,7 @@ function _fill_const_pop_face!(
             end
         end
     else
-        k = _const_pop_3d_kernel!(backend)
+        k = _launch_ka(_const_pop_3d_kernel!, backend, Val(2))
         k(pop_src, pop_eq, h, N_ax, axis, side; ndrange = (N1_tot, N2_tot))
     end
     return nothing
@@ -225,7 +225,7 @@ function _extrap_pop_face!(
             end
         end
     else
-        k = _extrap_pop_2d_kernel!(backend)
+        k = _launch_ka(_extrap_pop_2d_kernel!, backend, Val(1))
         k(pop_src, Q, h, N_ax, axis, side; ndrange = (Nt_tot,))
     end
     return nothing
@@ -250,7 +250,7 @@ function _extrap_pop_face!(
             end
         end
     else
-        k = _extrap_pop_3d_kernel!(backend)
+        k = _launch_ka(_extrap_pop_3d_kernel!, backend, Val(2))
         k(pop_src, Q, h, N_ax, axis, side; ndrange = (N1_tot, N2_tot))
     end
     return nothing
@@ -465,7 +465,7 @@ function _sponge_pop_face!(
             end
         end
     else
-        k = _sponge_pop_2d_kernel!(backend)
+        k = _launch_ka(_sponge_pop_2d_kernel!, backend, Val(1))
         k(pop_src, rho_arr, u_arr, lat, sigma, rho_ref, cfg, vc; ndrange = (Nt,))
     end
     return nothing
@@ -509,7 +509,7 @@ function _sponge_pop_face!(
             end
         end
     else
-        k = _sponge_pop_3d_kernel!(backend)
+        k = _launch_ka(_sponge_pop_3d_kernel!, backend, Val(2))
         k(pop_src, rho_arr, u_arr, lat, sigma, rho_ref, cfg, vc; ndrange = (N1, N2))
     end
     return nothing
@@ -607,7 +607,7 @@ function _sponge_comp_pop_face!(
             end
         end
     else
-        k = _sponge_comp_pop_2d_kernel!(backend)
+        k = _launch_ka(_sponge_comp_pop_2d_kernel!, backend, Val(1))
         k(pop_src, rho_arr, u_arr, p_arr, lat, cparams, sigma, cfg, vc; ndrange = (Nt,))
     end
     return nothing
@@ -641,7 +641,7 @@ function _sponge_comp_pop_face!(
             end
         end
     else
-        k = _sponge_comp_pop_3d_kernel!(backend)
+        k = _launch_ka(_sponge_comp_pop_3d_kernel!, backend, Val(2))
         k(pop_src, rho_arr, u_arr, p_arr, lat, cparams, sigma, cfg, vc; ndrange = (N1, N2))
     end
     return nothing
@@ -775,7 +775,7 @@ function _apply_split_supersonic_comp_pop_face!(
             end
         end
     else
-        k = _supersonic_split_comp_pop_2d_kernel!(backend)
+        k = _launch_ka(_supersonic_split_comp_pop_2d_kernel!, backend, Val(1))
         k(pop_src, B0_arr, bc, lat, cparams, h, N_ax, axis, side, vc; ndrange = (Nt_tot,))
     end
     return nothing
@@ -805,7 +805,7 @@ function _apply_split_supersonic_comp_pop_face!(
             end
         end
     else
-        k = _supersonic_split_comp_pop_3d_kernel!(backend)
+        k = _launch_ka(_supersonic_split_comp_pop_3d_kernel!, backend, Val(2))
         k(pop_src, B0_arr, bc, lat, cparams, h, N_ax, axis, side, vc; ndrange = (N1_tot, N2_tot))
     end
     return nothing
@@ -936,7 +936,7 @@ function _apply_split_supersonic_energy_face!(
             end
         end
     else
-        k = _supersonic_split_energy_2d_kernel!(backend)
+        k = _launch_ka(_supersonic_split_energy_2d_kernel!, backend, Val(1))
         k(h_src, B0_arr, bc, lat, cparams, h, N_ax, axis, side, vc; ndrange = (Nt_tot,))
     end
     return nothing
@@ -964,7 +964,7 @@ function _apply_split_supersonic_energy_face!(
             end
         end
     else
-        k = _supersonic_split_energy_3d_kernel!(backend)
+        k = _launch_ka(_supersonic_split_energy_3d_kernel!, backend, Val(2))
         k(h_src, B0_arr, bc, lat, cparams, h, N_ax, axis, side, vc; ndrange = (N1_tot, N2_tot))
     end
     return nothing
@@ -1135,7 +1135,7 @@ function _apply_face_mag_bc!(
             end
         end
     else
-        k = _extrap_mag_2d_kernel!(backend)
+        k = _launch_ka(_extrap_mag_2d_kernel!, backend, Val(1))
         k(g_src, Qm, C_mag, h, N_ax, axis, side; ndrange = (Nt_tot,))
     end
     return nothing
@@ -1162,7 +1162,7 @@ function _apply_face_mag_bc!(
             end
         end
     else
-        k = _extrap_mag_3d_kernel!(backend)
+        k = _launch_ka(_extrap_mag_3d_kernel!, backend, Val(2))
         k(g_src, Qm, C_mag, h, N_ax, axis, side; ndrange = (N1_tot, N2_tot))
     end
     return nothing
@@ -1288,7 +1288,7 @@ function _apply_split_supersonic_mag_face!(
             end
         end
     else
-        k = _supersonic_split_mag_2d_kernel!(backend)
+        k = _launch_ka(_supersonic_split_mag_2d_kernel!, backend, Val(1))
         k(g_src, B0_arr, bc, lat_m, h, N_ax, axis, side, ch2, u_shift, vc, vc_mag; ndrange = (Nt_tot,))
     end
     return nothing
@@ -1317,7 +1317,7 @@ function _apply_split_supersonic_mag_face!(
             end
         end
     else
-        k = _supersonic_split_mag_3d_kernel!(backend)
+        k = _launch_ka(_supersonic_split_mag_3d_kernel!, backend, Val(2))
         k(g_src, B0_arr, bc, lat_m, h, N_ax, axis, side, ch2, u_shift, vc, vc_mag; ndrange = (N1_tot, N2_tot))
     end
     return nothing
@@ -1385,7 +1385,7 @@ function _apply_face_mag_bc!(
             end
         end
     else
-        k = _const_mag_2d_kernel!(backend)
+        k = _launch_ka(_const_mag_2d_kernel!, backend, Val(1))
         k(g_src, g_mat, h, N_ax, axis, side; ndrange = (Nt_tot,))
     end
     return nothing
@@ -1421,7 +1421,7 @@ function _apply_face_mag_bc!(
             end
         end
     else
-        k = _const_mag_3d_kernel!(backend)
+        k = _launch_ka(_const_mag_3d_kernel!, backend, Val(2))
         k(g_src, g_mat, h, N_ax, axis, side; ndrange = (N1_tot, N2_tot))
     end
     return nothing
@@ -1528,7 +1528,7 @@ function _apply_face_vel_bc!(
             end
         end
     else
-        k = _open_vel_2d_kernel!(backend)
+        k = _launch_ka(_open_vel_2d_kernel!, backend, Val(1))
         k(u, bc, h, N_ax, axis, side, vc; ndrange = (Nt_tot,))
     end
     return nothing
@@ -1559,7 +1559,7 @@ function _apply_face_vel_bc!(
             end
         end
     else
-        k = _open_vel_3d_kernel!(backend)
+        k = _launch_ka(_open_vel_3d_kernel!, backend, Val(2))
         k(u, bc, h, N_ax, axis, side, vc; ndrange = (N1_tot, N2_tot))
     end
     return nothing
@@ -1672,7 +1672,7 @@ function _apply_face_comp_macro_bc!(
             end
         end
     else
-        k = _open_macro_2d_kernel!(backend)
+        k = _launch_ka(_open_macro_2d_kernel!, backend, Val(1))
         k(rho_arr, u_arr, p_arr, T_arr, B_arr, bc, cparams, h, N_ax, axis, side, vc; ndrange = (Nt_tot,))
     end
     return nothing
@@ -1700,7 +1700,7 @@ function _apply_face_comp_macro_bc!(
             end
         end
     else
-        k = _open_macro_3d_kernel!(backend)
+        k = _launch_ka(_open_macro_3d_kernel!, backend, Val(2))
         k(rho_arr, u_arr, p_arr, T_arr, B_arr, bc, cparams, h, N_ax, axis, side, vc; ndrange = (N1_tot, N2_tot))
     end
     return nothing

@@ -828,6 +828,347 @@ function _run_cuda_device_tests(cuda_mod)
             _compare_sim_parity(finest_level(sc), finest_level(sg), tol)
         end
 
+        # 14. Fused Isothermal HRR Hydro (2D2C & 3D3C)
+        let
+            build14_2d(be) = begin
+                s = Simulation(
+                    be;
+                    dim = 2, n_comp = 2, N = (24, 16),
+                    bounds = ((FT(0), FT(1.5)), (FT(0), FT(1))),
+                    collision = HRRCollision(; tau = FT(0.58), sigma = FT(0.98), FT = FT),
+                    use_ka_on_cpu = true, FT = FT,
+                )
+                init_fields!(
+                    s;
+                    rho = x -> FT(1) + FT(0.02) * sin(FT(2 * pi) * x[1]),
+                    u = x -> (FT(0.03) * cos(FT(2 * pi) * x[2]), FT(-0.02) * sin(FT(2 * pi) * x[1])),
+                )
+                s
+            end
+            sc2 = build14_2d(cpu)
+            sg2 = build14_2d(gpu)
+            run_simulation!(sc2; nsteps = 8)
+            run_simulation!(sg2; nsteps = 8)
+            sync_backend(gpu)
+            _compare_sim_parity(sc2, sg2, tol)
+
+            build14_3d(be) = begin
+                s = Simulation(
+                    be;
+                    dim = 3, n_comp = 3, N = (12, 12, 12),
+                    bounds = ((FT(0), FT(1)), (FT(0), FT(1)), (FT(0), FT(1))),
+                    collision = HRRCollision(; tau = FT(0.58), sigma = FT(0.98), FT = FT),
+                    use_ka_on_cpu = true, FT = FT,
+                )
+                init_fields!(
+                    s;
+                    rho = x -> FT(1) + FT(0.01) * cos(FT(2 * pi) * x[1]),
+                    u = x -> (FT(0.02), FT(-0.01) * sin(FT(2 * pi) * x[3]), FT(0.01) * cos(FT(2 * pi) * x[2])),
+                )
+                s
+            end
+            sc3 = build14_3d(cpu)
+            sg3 = build14_3d(gpu)
+            run_simulation!(sc3; nsteps = 6)
+            run_simulation!(sg3; nsteps = 6)
+            sync_backend(gpu)
+            _compare_sim_parity(sc3, sg3, tol)
+        end
+
+        # 15. Fused Isothermal HRR MHD (2D3C)
+        let
+            build15(be) = begin
+                s = Simulation(
+                    be;
+                    dim = 2, n_comp = 3, N = (24, 16),
+                    bounds = ((FT(0), FT(1.5)), (FT(0), FT(1))),
+                    collision = HRRCollision(; tau = FT(0.6), sigma = FT(0.98), FT = FT),
+                    mhd = true, tau_g = FT(0.62), glm = true,
+                    use_ka_on_cpu = true, FT = FT,
+                )
+                init_fields!(
+                    s;
+                    rho = FT(1),
+                    u = x -> (FT(0.02) * sin(FT(2 * pi) * x[2]), FT(0.01) * cos(FT(2 * pi) * x[1]), FT(0.01)),
+                    B = x -> (FT(0.03), FT(0.02) * sin(FT(2 * pi) * x[1]), FT(-0.01)),
+                )
+                s
+            end
+            sc = build15(cpu)
+            sg = build15(gpu)
+            run_simulation!(sc; nsteps = 6)
+            run_simulation!(sg; nsteps = 6)
+            sync_backend(gpu)
+            _compare_sim_parity(sc, sg, tol)
+        end
+
+        # 16. 3D3C Iso MHD BGK (split Float64 / fused Float32 GPU paths)
+        let
+            build16(be) = begin
+                s = Simulation(
+                    be;
+                    dim = 3, n_comp = 3, N = (12, 12, 12),
+                    bounds = ((FT(0), FT(1)), (FT(0), FT(1)), (FT(0), FT(1))),
+                    collision = BGKCollision(; tau = FT(0.7), FT = FT),
+                    mhd = true, tau_g = FT(0.72), glm = true,
+                    use_ka_on_cpu = true, FT = FT,
+                )
+                init_fields!(
+                    s;
+                    rho = FT(1),
+                    u = x -> (FT(0.02), FT(-0.01) * sin(FT(2 * pi) * x[1]), FT(0.01) * cos(FT(2 * pi) * x[2])),
+                    B = x -> (FT(0.03), FT(0.02) * cos(FT(2 * pi) * x[3]), FT(-0.01)),
+                )
+                s
+            end
+            sc = build16(cpu)
+            sg = build16(gpu)
+            run_simulation!(sc; nsteps = 6)
+            run_simulation!(sg; nsteps = 6)
+            sync_backend(gpu)
+            _compare_sim_parity(sc, sg, tol)
+        end
+
+        # 17. 3D3C Comp MHD+GLM HRR with c_hyper > 0 (streaming pull + split collide)
+        let
+            build17(be) = begin
+                s = Simulation(
+                    be;
+                    dim = 3, n_comp = 3, N = (12, 12, 12),
+                    bounds = ((FT(0), FT(1)), (FT(0), FT(1)), (FT(0), FT(1))),
+                    lattice = D3Q27(FT),
+                    collision = HRRCollision(; tau = FT(0.56), FT = FT),
+                    mhd = true, tau_g = FT(0.56),
+                    compressible = true, gamma = FT(5 / 3),
+                    cubic_defect = true, shock_sensor = true,
+                    c_hyper = FT(0.05), glm = true,
+                    use_ka_on_cpu = true, FT = FT,
+                )
+                init_fields!(
+                    s;
+                    rho = x -> FT(1) + FT(0.05) * sin(FT(2 * pi) * x[1]),
+                    u = (FT(0.04), FT(-0.02), FT(0.01)),
+                    p = FT(0.25),
+                    B = (FT(0.04), FT(0.02), FT(-0.01)),
+                )
+                s
+            end
+            sc = build17(cpu)
+            sg = build17(gpu)
+            run_simulation!(sc; nsteps = 5)
+            run_simulation!(sg; nsteps = 5)
+            sync_backend(gpu)
+            _compare_sim_parity(sc, sg, tol)
+        end
+
+        # 18. MRTCollision on GPU (2D2C)
+        let
+            build18(be) = begin
+                s = Simulation(
+                    be;
+                    dim = 2, n_comp = 2, N = (20, 16),
+                    bounds = ((FT(0), FT(1.25)), (FT(0), FT(1))),
+                    collision = MRTCollision(; tau = FT(0.65), FT = FT),
+                    use_ka_on_cpu = true, FT = FT,
+                )
+                init_fields!(
+                    s;
+                    rho = x -> FT(1) + FT(0.02) * cos(FT(2 * pi) * x[2]),
+                    u = (FT(0.02), FT(-0.01)),
+                )
+                s
+            end
+            sc = build18(cpu)
+            sg = build18(gpu)
+            run_simulation!(sc; nsteps = 8)
+            run_simulation!(sg; nsteps = 8)
+            sync_backend(gpu)
+            _compare_sim_parity(sc, sg, tol)
+        end
+
+        # 19. Adapt for ExosphereMassLoading
+        let
+            src = ExosphereMassLoading((density_scale = FT[1, 2, 3],), (:photo,); FT = FT)
+            src_dev = Adapt.adapt(cuda_mod.CuArray, src)
+            @test src_dev isa ExosphereMassLoading
+            @test src_dev.model.density_scale isa cuda_mod.CuArray
+            @test Array(src_dev.model.density_scale) == FT[1, 2, 3]
+        end
+
+        # 20. divergence_B_l2 on CuArray (1D, 2D, 3D)
+        for D_div in 1:3
+            N_div = D_div == 1 ? 16 : (D_div == 2 ? (12, 10) : (10, 8, 8))
+            bnds_div = D_div == 1 ? ((FT(0), FT(1)),) : ntuple(d -> (FT(0), FT(N_div[d]) / FT(10)), Val(D_div))
+            g_div = UniformGrid(N_div; bounds = bnds_div, halo = 1, FT = FT)
+            B_h = zeros(FT, g_div.N_tot..., 3)
+            for I in CartesianIndices(g_div.N_tot)
+                B_h[I, 1] = FT(0.02) * sin(FT(0.3) * FT(I[1]))
+                if D_div >= 2
+                    B_h[I, 2] = FT(-0.015) * cos(FT(0.4) * FT(I[2]))
+                end
+                if D_div == 3
+                    B_h[I, 3] = FT(0.01) * sin(FT(0.25) * FT(I[3]))
+                end
+            end
+            B_g = cuda_mod.CuArray(B_h)
+            res_c = divergence_B_l2(B_h, g_div)
+            res_g = divergence_B_l2(B_g, g_div)
+            @test res_g isa Tuple{FT, FT, FT}
+            @test abs(res_c[1] - res_g[1]) <= tol
+            @test abs(res_c[2] - res_g[2]) <= tol
+            @test abs(res_c[3] - res_g[3]) <= tol
+        end
+
+        # 21. Bouzidi force & torque GPU parity (2D rotating cylinder & 3D magnetized sphere)
+        let
+            bcs_2d = DomainBoundaries(
+                2;
+                faces = (
+                    RegularizedInflowBoundary((FT(0.04), FT(0)); FT = FT),
+                    ExtrapolationOutflowBoundary(; FT = FT),
+                    BounceBackBoundary((FT(0), FT(0)); FT = FT),
+                    BounceBackBoundary((FT(0), FT(0)); FT = FT),
+                ),
+            )
+            obs_2d = CylinderObstacle((FT(0.4), FT(0.5)), FT(0.14); omega = FT(0.05), FT = FT)
+            build21_2d(be) = begin
+                s = Simulation(
+                    be;
+                    dim = 2, n_comp = 2, N = (24, 16),
+                    bounds = ((FT(0), FT(1.5)), (FT(0), FT(1))),
+                    bcs = bcs_2d, obstacles = obs_2d,
+                    use_ka_on_cpu = true, FT = FT,
+                )
+                init_fields!(s; rho = FT(1), u = (FT(0.04), FT(0)))
+                s
+            end
+            sc2 = build21_2d(cpu)
+            sg2 = build21_2d(gpu)
+            run_simulation!(sc2; nsteps = 6)
+            run_simulation!(sg2; nsteps = 6)
+            sync_backend(gpu)
+            @test maximum(abs, compute_obstacle_force(sc2) .- compute_obstacle_force(sg2)) <= tol
+            @test abs(compute_obstacle_torque(sc2) - compute_obstacle_torque(sg2)) <= tol
+
+            obs_3d = SphereObstacle(
+                (FT(0.5), FT(0.5), FT(0.5)), FT(0.18);
+                omega = (FT(0), FT(0), FT(0.04)), magnetic_bc = :insulating, FT = FT,
+            )
+            build21_3d(be) = begin
+                s = Simulation(
+                    be;
+                    dim = 3, n_comp = 3, N = (12, 12, 12),
+                    bounds = ((FT(0), FT(1)), (FT(0), FT(1)), (FT(0), FT(1))),
+                    mhd = true, tau_g = FT(0.65),
+                    obstacles = obs_3d, use_ka_on_cpu = true, FT = FT,
+                )
+                init_fields!(s; rho = FT(1), u = (FT(0.02), FT(0), FT(0)), B = (FT(0.03), FT(0.02), FT(-0.01)))
+                s
+            end
+            sc3 = build21_3d(cpu)
+            sg3 = build21_3d(gpu)
+            run_simulation!(sc3; nsteps = 5)
+            run_simulation!(sg3; nsteps = 5)
+            sync_backend(gpu)
+            for inc_m in (true, false)
+                @test maximum(
+                    abs, compute_obstacle_force(sc3; include_maxwell = inc_m) .-
+                        compute_obstacle_force(sg3; include_maxwell = inc_m)
+                ) <= tol
+                @test maximum(
+                    abs, compute_obstacle_torque(sc3; include_maxwell = inc_m) .-
+                        compute_obstacle_torque(sg3; include_maxwell = inc_m)
+                ) <= tol
+            end
+        end
+
+        # 22. rescale_forcing_2to1 for FieldForcing on CuArray
+        let
+            F_c = reshape(FT.(1:(8 * 8 * 2)) ./ FT(100), 8, 8, 2)
+            ff_c = FieldForcing(F_c; scale = FT(0.4))
+            ff_g = FieldForcing(cuda_mod.CuArray(F_c); scale = FT(0.4))
+            ref_c = LingXiaoLBM.NestedRefinement.rescale_forcing_2to1(ff_c, (3:6, 3:6), 1, 1, (8, 8))
+            ref_g = LingXiaoLBM.NestedRefinement.rescale_forcing_2to1(ff_g, (3:6, 3:6), 1, 1, (8, 8))
+            @test ref_g.F isa cuda_mod.CuArray
+            @test ref_g.scale == ref_c.scale
+            @test Array(ref_g.F) == ref_c.F
+        end
+
+        # 23. Diagnostics & Callbacks on GPU (with & without solid_mask)
+        let
+            obs_d = SphereObstacle((FT(0.5), FT(0.5), FT(0.5)), FT(0.18); FT = FT)
+            build23(be) = begin
+                s = Simulation(
+                    be;
+                    dim = 3, n_comp = 3, N = (12, 12, 12),
+                    bounds = ((FT(0), FT(1)), (FT(0), FT(1)), (FT(0), FT(1))),
+                    lattice = D3Q27(FT), collision = HRRCollision(; tau = FT(0.6), FT = FT),
+                    mhd = true, tau_g = FT(0.6),
+                    compressible = true, gamma = FT(5 / 3), glm = true,
+                    obstacles = obs_d, use_ka_on_cpu = true, FT = FT,
+                )
+                init_fields!(
+                    s;
+                    rho = x -> FT(1) + FT(0.03) * sin(FT(2 * pi) * x[1]),
+                    u = (FT(0.03), FT(-0.02), FT(0.01)),
+                    p = FT(0.25),
+                    B = (FT(0.03), FT(0.02), FT(-0.01)),
+                )
+                s
+            end
+            sc = build23(cpu)
+            sg = build23(gpu)
+            cb_cons = ConservationCallback(2)
+            cb_sum = SummaryCallback(2; io = devnull)
+            run_simulation!(sc; nsteps = 4)
+            run_simulation!(sg; nsteps = 4, callbacks = (cb_cons, cb_sum))
+            sync_backend(gpu)
+            @test length(cb_cons.history) == 2
+            @test abs(compute_total_mass(sc) - compute_total_mass(sg)) <= tol
+            @test maximum(abs, compute_total_momentum(sc) .- compute_total_momentum(sg)) <= tol
+            @test abs(compute_kinetic_energy(sc) - compute_kinetic_energy(sg)) <= tol
+            @test abs(compute_magnetic_energy(sc) - compute_magnetic_energy(sg)) <= tol
+            @test abs(compute_internal_energy(sc) - compute_internal_energy(sg)) <= tol
+            @test abs(compute_total_energy(sc) - compute_total_energy(sg)) <= tol
+        end
+
+        # 24. EntropicCollision (:kbc) & D3Q19 TRTCollision + GuoForcing GPU parity
+        let
+            for coll in (
+                    EntropicCollision(; tau = FT(0.7), mode = :kbc, FT = FT),
+                    TRTCollision(; tau = FT(0.8), FT = FT),
+                )
+                frc = ConstantBodyForce((FT(1.0e-4), FT(-0.5e-4), FT(0)); FT = FT)
+                build24(be) = begin
+                    s = Simulation(
+                        be;
+                        dim = 3,
+                        n_comp = 3,
+                        N = (8, 8, 8),
+                        bounds = ((FT(0), FT(8)), (FT(0), FT(8)), (FT(0), FT(8))),
+                        lattice = D3Q19(FT),
+                        collision = coll,
+                        forcing = frc,
+                        forcing_scheme = GuoForcing(),
+                        use_ka_on_cpu = true,
+                        FT = FT,
+                    )
+                    init_fields!(
+                        s;
+                        rho = x -> FT(1) + FT(0.02) * sin(FT(2 * pi / 8) * x[1]),
+                        u = (FT(0.02), FT(-0.01), FT(0.01)),
+                    )
+                    s
+                end
+                sc = build24(cpu)
+                sg = build24(gpu)
+                run_simulation!(sc; nsteps = 6)
+                run_simulation!(sg; nsteps = 6)
+                sync_backend(gpu)
+                _compare_sim_parity(sc, sg, tol)
+            end
+        end
+
         GC.gc(true)
         cuda_mod.reclaim()
     end
@@ -864,6 +1205,7 @@ end
         @test isbitstype(typeof(TRTCollision()))
         @test isbitstype(typeof(MRTCollision()))
         @test isbitstype(typeof(HRRCollision()))
+        @test isbitstype(typeof(EntropicCollision(; mode = :kbc)))
         @test isbitstype(typeof(UniformBackgroundField((0.1, 0.0, 0.0))))
         @test isbitstype(typeof(LineDipole2D((0.0, -0.01))))
         @test isbitstype(typeof(DipoleField((0.0, 0.0, -0.01))))
