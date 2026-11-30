@@ -1,6 +1,6 @@
 module SimulationModule
 
-using KernelAbstractions: CPU, synchronize
+using KernelAbstractions: @index, @kernel, CPU, synchronize
 using LingXiaoBase: AbstractPlasmaSimulation
 import LingXiaoBase: step!
 using StaticArrays: SMatrix, SVector
@@ -76,7 +76,16 @@ using ..Ionosphere:
     update_ionosphere!
 using ..Obstacles: SphereObstacle
 using ..Forcing:
-    AbstractForcing, AbstractForcingScheme, GuoForcing, NoForcing
+    AbstractForcing,
+    AbstractForcingScheme,
+    AbstractSourceModel,
+    FieldForcing,
+    GuoForcing,
+    NoForcing,
+    NoSource,
+    _cell_x,
+    eval_source,
+    has_source
 using ..Grids: UniformGrid, interior_ranges
 using ..LatticeGLM: equilibrium_magnetic_glm
 using ..KernelsCompressible:
@@ -94,6 +103,9 @@ using ..KernelsVectorial:
     vectorial_pull_moments_cpu!,
     vectorial_pull_moments_ka!
 using ..KernelsHydroCPU:
+    _read_pop,
+    _read_scalar,
+    _read_vec,
     _write_pop!,
     _write_scalar!,
     _write_vec!,
@@ -107,6 +119,7 @@ using ..KernelsHydroKA:
     hrr_pull_moments_hydro_ka!,
     step_hydro_ka!
 using ..KernelsMHDCPU:
+    _read_mag,
     _write_mag!,
     hrr_collide_mhd_cpu!,
     hrr_pull_moments_mhd_cpu!,
@@ -138,6 +151,7 @@ using ..NestedRefinement:
     repartition_sync_stage_u!,
     rescale_collision_2to1,
     rescale_forcing_2to1,
+    rescale_source_2to1,
     resolve_nested_ranges,
     restrict_to_coarse!,
     validate_sibling_ranges

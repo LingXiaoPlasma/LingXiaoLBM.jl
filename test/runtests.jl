@@ -40,6 +40,7 @@ const LBM_TEST_GROUPS = [
         "test_alloc_scaling.jl",
         "test_nested_refinement.jl",
         "test_mpi_distributed.jl",
+        "test_phase3_m3f.jl",
     ],
 ]
 

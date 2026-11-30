@@ -26,6 +26,9 @@
         psi_arr,
         floor_hits,
         halo::Int,
+        origin::NTuple{D, FT},
+        dx::FT,
+        t::FT,
         lat::VelocitySet{D, Q, FT},
         lat_t::VelocitySet{D, Qt, FT},
         lat_m::VelocitySet{D, Qm, FT},
@@ -39,7 +42,7 @@
     _cell_pull_moments_all!(
         f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, h_dst, h_src, g_dst, g_src,
         rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, B0_arr, psi_arr, floor_hits,
-        I, lat, lat_t, lat_m, cparams, forcing, vc, solid_mask,
+        I, lat, lat_t, lat_m, cparams, forcing, vc, solid_mask, origin, dx, halo, t,
     )
 end
 
@@ -64,6 +67,9 @@ end
         sensor_arr,
         filt_arr,
         halo::Int,
+        origin::NTuple{D, FT},
+        dx::FT,
+        t::FT,
         lat::VelocitySet{D, Q, FT},
         lat_t::VelocitySet{D, Qt, FT},
         lat_m::VelocitySet{D, Qm, FT},
@@ -80,6 +86,7 @@ end
         f_out, f_in, phi1_out, phi1_in, phi2_out, phi2_in, h_out, h_in, g_out, g_in,
         rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, psi_arr, sensor_arr, filt_arr,
         I, lat, lat_t, lat_m, cparams, coll, forcing, les, vc, solid_mask,
+        origin, dx, halo, t,
     )
 end
 
@@ -158,13 +165,15 @@ function compressible_pull_moments_ka!(
         cparams::CompressibleParams{D, C, FT},
         forcing::AbstractForcing,
         vc::Val{C},
-        solid_mask = nothing,
+        solid_mask = nothing;
+        t::FT = zero(FT),
     ) where {D, Q, Qt, Qm, C, FT}
     k = _compressible_pull_moments_kernel!(backend)
     k(
         f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, h_dst, h_src, g_dst, g_src,
         rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, B0_arr, psi_arr, floor_hits,
-        grid.halo, lat, lat_t, lat_m, cparams, forcing, vc, solid_mask; ndrange = grid.N,
+        grid.halo, grid.origin, grid.dx, t, lat, lat_t, lat_m, cparams, forcing, vc, solid_mask;
+        ndrange = grid.N,
     )
     synchronize(backend)
     return nothing
@@ -200,13 +209,15 @@ function compressible_collide_ka!(
         forcing::AbstractForcing,
         les::AbstractTurbulenceModel,
         vc::Val{C},
-        solid_mask = nothing,
+        solid_mask = nothing;
+        t::FT = zero(FT),
     ) where {D, Q, Qt, Qm, C, FT}
     k = _compressible_collide_kernel!(backend)
     k(
         f_out, f_in, phi1_out, phi1_in, phi2_out, phi2_in, h_out, h_in, g_out, g_in,
         rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, psi_arr, sensor_arr, filt_arr,
-        grid.halo, lat, lat_t, lat_m, cparams, coll, forcing, les, vc, solid_mask; ndrange = grid.N,
+        grid.halo, grid.origin, grid.dx, t, lat, lat_t, lat_m, cparams, coll, forcing, les, vc, solid_mask;
+        ndrange = grid.N,
     )
     synchronize(backend)
     return nothing
@@ -238,12 +249,13 @@ function compressible_collide_ka!(
         forcing::AbstractForcing,
         les::AbstractTurbulenceModel,
         vc::Val{C},
-        solid_mask = nothing,
+        solid_mask = nothing;
+        t::FT = zero(FT),
     ) where {D, Q, Qt, Qm, C, FT}
     return compressible_collide_ka!(
         backend, f_out, f_in, phi1_dst, phi1_dst, phi2_dst, phi2_dst, h_out, h_in, g_dst, g_dst,
         rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, psi_arr, sensor_arr, nothing,
-        grid, lat, lat_t, lat_m, cparams, coll, forcing, les, vc, solid_mask,
+        grid, lat, lat_t, lat_m, cparams, coll, forcing, les, vc, solid_mask; t = t,
     )
 end
 
@@ -271,12 +283,13 @@ function compressible_collide_ka!(
         forcing::AbstractForcing,
         les::AbstractTurbulenceModel,
         vc::Val{C},
-        solid_mask = nothing,
+        solid_mask = nothing;
+        t::FT = zero(FT),
     ) where {D, Q, Qt, Qm, C, FT}
     return compressible_collide_ka!(
         backend, f_dst, f_dst, phi1_dst, phi1_dst, phi2_dst, phi2_dst, h_dst, h_dst, g_dst, g_dst,
         rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, psi_arr, sensor_arr, nothing,
-        grid, lat, lat_t, lat_m, cparams, coll, forcing, les, vc, solid_mask,
+        grid, lat, lat_t, lat_m, cparams, coll, forcing, les, vc, solid_mask; t = t,
     )
 end
 

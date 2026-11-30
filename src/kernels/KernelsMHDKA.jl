@@ -34,6 +34,9 @@ export step_mhd_ka!,
         B_arr,
         @Const(B0_arr),
         halo::Int,
+        origin::NTuple{D, FT},
+        dx::FT,
+        t::FT,
         lat::VelocitySet{D, Q, FT},
         lat_t::VelocitySet{D, Qt, FT},
         lat_m::VelocitySet{D, Qm, FT},
@@ -60,6 +63,7 @@ export step_mhd_ka!,
         rho_arr, u_arr, p_arr, B_arr, B0_arr, I,
         lat, lat_t, lat_m, coll, tau_g, inv_mu0, forcing, scheme, les,
         vc, vmhd, vsplit, solid_mask, zero(FT), psi_arr, tau_psi, glm_ch2, d_psi_half, vglm,
+        origin, dx, halo, t,
     )
 end
 
@@ -77,6 +81,9 @@ end
         p_arr,
         B_arr,
         halo::Int,
+        origin::NTuple{D, FT},
+        dx::FT,
+        t::FT,
         lat::VelocitySet{D, Q, FT},
         lat_t::VelocitySet{D, Qt, FT},
         lat_m::VelocitySet{D, Qm, FT},
@@ -94,6 +101,7 @@ end
         f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src,
         rho_arr, u_arr, p_arr, B_arr, I,
         lat, lat_t, lat_m, forcing, vc, vmhd, solid_mask, psi_arr, d_psi_half, vglm,
+        origin, dx, halo, t,
     )
 end
 
@@ -109,6 +117,9 @@ end
         @Const(B0_arr),
         @Const(grad_u),
         halo::Int,
+        origin::NTuple{D, FT},
+        dx::FT,
+        t::FT,
         lat::VelocitySet{D, Q, FT},
         lat_t::VelocitySet{D, Qt, FT},
         lat_m::VelocitySet{D, Qm, FT},
@@ -135,6 +146,7 @@ end
         f_dst, phi1_dst, phi2_dst, g_dst, rho_arr, u_arr, p_arr, B_arr, B0_arr, grad_u, I,
         lat, lat_t, lat_m, coll, tau_g, inv_mu0, forcing, scheme, les,
         vc, vmhd, vsplit, solid_mask, hall_di, psi_arr, tau_psi, glm_ch2, d_psi_half, vglm,
+        origin, dx, halo, t,
     )
 end
 
@@ -171,12 +183,13 @@ function step_mhd_ka!(
         tau_psi::FT = one(FT),
         glm_ch2::FT = lat_m.cs2,
         d_psi_half::FT = one(FT),
-        vglm::Val{HasGLM} = Val(false),
+        vglm::Val{HasGLM} = Val(false);
+        t::FT = zero(FT),
     ) where {D, Q, Qt, Qm, FT, C, HasMHD, SplitB0, HasGLM}
     k = _mhd_pull_collide_kernel!(backend)
     k(
         f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src,
-        rho_arr, u_arr, p_arr, B_arr, B0_arr, grid.halo,
+        rho_arr, u_arr, p_arr, B_arr, B0_arr, grid.halo, grid.origin, grid.dx, t,
         lat, lat_t, lat_m, coll, tau_g, inv_mu0, forcing, scheme, les,
         vc, vmhd, vsplit, solid_mask, psi_arr, tau_psi, glm_ch2, d_psi_half, vglm;
         ndrange = grid.N,
@@ -209,12 +222,13 @@ function hrr_pull_moments_mhd_ka!(
         solid_mask = nothing,
         psi_arr = nothing,
         d_psi_half::FT = one(FT),
-        vglm::Val{HasGLM} = Val(false),
+        vglm::Val{HasGLM} = Val(false);
+        t::FT = zero(FT),
     ) where {D, Q, Qt, Qm, FT, C, HasMHD, HasGLM}
     k = _hrr_pull_moments_mhd_kernel!(backend)
     k(
         f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src,
-        rho_arr, u_arr, p_arr, B_arr, grid.halo,
+        rho_arr, u_arr, p_arr, B_arr, grid.halo, grid.origin, grid.dx, t,
         lat, lat_t, lat_m, forcing, vc, vmhd, solid_mask, psi_arr, d_psi_half, vglm;
         ndrange = grid.N,
     )
@@ -253,12 +267,13 @@ function hrr_collide_mhd_ka!(
         tau_psi::FT = one(FT),
         glm_ch2::FT = lat_m.cs2,
         d_psi_half::FT = one(FT),
-        vglm::Val{HasGLM} = Val(false),
+        vglm::Val{HasGLM} = Val(false);
+        t::FT = zero(FT),
     ) where {D, Q, Qt, Qm, FT, C, HasMHD, SplitB0, HasGLM}
     k = _hrr_collide_mhd_kernel!(backend)
     k(
         f_dst, phi1_dst, phi2_dst, g_dst, rho_arr, u_arr, p_arr, B_arr, B0_arr, grad_u,
-        grid.halo, lat, lat_t, lat_m, coll, tau_g, inv_mu0, forcing, scheme, les,
+        grid.halo, grid.origin, grid.dx, t, lat, lat_t, lat_m, coll, tau_g, inv_mu0, forcing, scheme, les,
         vc, vmhd, vsplit, solid_mask, hall_di, psi_arr, tau_psi, glm_ch2, d_psi_half, vglm;
         ndrange = grid.N,
     )

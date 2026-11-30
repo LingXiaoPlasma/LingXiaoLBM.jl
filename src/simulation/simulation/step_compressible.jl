@@ -119,14 +119,14 @@ function _step_compressible!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
                 f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, h_dst, h_src, g_dst, g_src,
                 fields.rho, fields.u, fields.p, fields.T, fields.E_tot, fields.B, fields.B0,
                 fields.psi, sim.work.floor_hits, grid, lat, lat_t, lat_m, cparams, sim.forcing, vc,
-                solid_mask,
+                solid_mask; t = sim.t,
             )
         else
             compressible_pull_moments_ka!(
                 sim.backend, f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, h_dst, h_src,
                 g_dst, g_src, fields.rho, fields.u, fields.p, fields.T, fields.E_tot, fields.B,
                 fields.B0, fields.psi, sim.work.floor_hits, grid, lat, lat_t, lat_m, cparams,
-                sim.forcing, vc, solid_mask,
+                sim.forcing, vc, solid_mask; t = sim.t,
             )
         end
     end
@@ -169,7 +169,7 @@ function _step_compressible!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
                     fields.rho, fields.u, fields.p, fields.T, fields.B, fields.B0,
                     fields.psi, fields.shock_sensor,
                     grid, lat, lat_t, lat_m, cparams, sim.collision, sim.forcing, sim.les, vc,
-                    solid_mask,
+                    solid_mask; t = sim.t,
                 )
                 if sim.dist !== nothing
                     @optional_timeit sim.timer "mpi_halo" begin
@@ -187,7 +187,7 @@ function _step_compressible!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
                     fields.rho, fields.u, fields.p, fields.T, fields.B, fields.B0,
                     fields.psi, fields.shock_sensor,
                     grid, lat, lat_t, lat_m, cparams, sim.collision, sim.forcing, sim.les, vc,
-                    solid_mask,
+                    solid_mask; t = sim.t,
                 )
                 if sim.dist !== nothing
                     @optional_timeit sim.timer "mpi_halo" begin
@@ -208,7 +208,7 @@ function _step_compressible!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
                     fields.rho, fields.u, fields.p, fields.T, fields.B, fields.B0,
                     fields.psi, fields.shock_sensor, sim.work.filt_weight,
                     grid, lat, lat_t, lat_m, cparams, sim.collision, sim.forcing, sim.les, vc,
-                    solid_mask,
+                    solid_mask; t = sim.t,
                 )
             else
                 compressible_collide_ka!(
@@ -216,7 +216,7 @@ function _step_compressible!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
                     fields.rho, fields.u, fields.p, fields.T, fields.B, fields.B0,
                     fields.psi, fields.shock_sensor, sim.work.filt_weight,
                     grid, lat, lat_t, lat_m, cparams, sim.collision, sim.forcing, sim.les, vc,
-                    solid_mask,
+                    solid_mask; t = sim.t,
                 )
             end
             if sim.dist !== nothing
@@ -255,7 +255,7 @@ function _step_compressible!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
                     fields.rho, fields.u, fields.p, fields.T, fields.B, fields.B0,
                     fields.psi, fields.shock_sensor,
                     grid, lat, lat_t, lat_m, cparams, sim.collision, sim.forcing, sim.les, vc,
-                    solid_mask,
+                    solid_mask; t = sim.t,
                 )
             else
                 compressible_collide_ka!(
@@ -263,7 +263,7 @@ function _step_compressible!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
                     fields.rho, fields.u, fields.p, fields.T, fields.B, fields.B0,
                     fields.psi, fields.shock_sensor,
                     grid, lat, lat_t, lat_m, cparams, sim.collision, sim.forcing, sim.les, vc,
-                    solid_mask,
+                    solid_mask; t = sim.t,
                 )
             end
         end
@@ -329,14 +329,14 @@ function _step_vectorial!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, 
                 f_dst, f_src, g_dst, g_src,
                 fields.rho, fields.u, fields.p, fields.T, fields.E_tot, fields.B,
                 fields.B0, fields.psi, sim.work.floor_hits, grid, lat, lat_m, cparams, sim.forcing, vc,
-                solid_mask,
+                solid_mask; t = sim.t,
             )
         else
             vectorial_pull_moments_ka!(
                 sim.backend, f_dst, f_src, g_dst, g_src,
                 fields.rho, fields.u, fields.p, fields.T, fields.E_tot, fields.B,
                 fields.B0, fields.psi, sim.work.floor_hits, grid, lat, lat_m, cparams, sim.forcing, vc,
-                solid_mask,
+                solid_mask; t = sim.t,
             )
         end
     end
@@ -375,13 +375,13 @@ function _step_vectorial!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, 
             vectorial_collide_cpu!(
                 f_dst, g_dst, fields.rho, fields.u, fields.p, fields.T, fields.B, fields.B0,
                 fields.psi, fields.shock_sensor, grid, lat, lat_m, cparams, sim.forcing, vc,
-                solid_mask,
+                solid_mask; t = sim.t,
             )
         else
             vectorial_collide_ka!(
                 sim.backend, f_dst, g_dst, fields.rho, fields.u, fields.p, fields.T, fields.B, fields.B0,
                 fields.psi, fields.shock_sensor, grid, lat, lat_m, cparams, sim.forcing, vc,
-                solid_mask,
+                solid_mask; t = sim.t,
             )
         end
     end

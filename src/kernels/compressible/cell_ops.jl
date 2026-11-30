@@ -107,12 +107,20 @@ end
         cparams::CompressibleParams{D, C, FT, HasMHD, SplitB0},
         forcing::AbstractForcing,
         vc::Val{C},
+        origin::NTuple{D, FT} = ntuple(_ -> zero(FT), Val(D)),
+        dx::FT = one(FT),
+        halo::Int = 1,
+        t::FT = zero(FT),
     ) where {D, Q, Qt, C, FT, HasMHD, SplitB0}
     U0 = cparams.U0
     U0_ft = cparams.U0_ft
     f_loc = _pull_pop_shifted(f_src, lat, I, U0)
     _write_pop!(f_dst, I, f_loc)
-    F_vec = eval_body_force(forcing, vc, FT)
+    B_prev = HasMHD ? _read_vec(B_arr, I, vc, FT) : zero(SVector{C, FT})
+    F_vec = _resolve_force(
+        forcing, I, origin, dx, halo, max(sum(f_loc), cparams.rho_floor),
+        _read_vec(u_arr, I, vc, FT) - U0_ft, B_prev, t, vc, FT,
+    )
     rho, u_in, hit_rho = extract_compressible_hydro_moments(lat, f_loc, F_vec, forcing, cparams.rho_floor)
 
     phi1_loc = (C - D >= 1 && phi1_src !== nothing) ? _pull_pop_shifted(phi1_src, lat_t, I, U0) :
@@ -207,6 +215,10 @@ end
         forcing::AbstractForcing,
         vc::Val{C},
         solid_mask = nothing,
+        origin::NTuple{D, FT} = ntuple(_ -> zero(FT), Val(D)),
+        dx::FT = one(FT),
+        halo::Int = 1,
+        t::FT = zero(FT),
     ) where {D, Q, Qt, Qm, C, FT, HasMHD, SplitB0}
     if solid_mask !== nothing && @inbounds(solid_mask[I])
         return nothing
@@ -217,7 +229,7 @@ end
     _cell_pull_moments_hydro_energy!(
         f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, h_dst, h_src,
         rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, B0_arr, floor_hits,
-        I, lat, lat_t, cparams, forcing, vc,
+        I, lat, lat_t, cparams, forcing, vc, origin, dx, halo, t,
     )
     return nothing
 end
@@ -411,6 +423,10 @@ end
         vc::Val{C},
         solid_mask = nothing,
         filt_arr = nothing,
+        origin::NTuple{D, FT} = ntuple(_ -> zero(FT), Val(D)),
+        dx::FT = one(FT),
+        halo::Int = 1,
+        t::FT = zero(FT),
     ) where {D, Q, Qm, C, FT, HasMHD, SplitB0, HasGLM, HasSensor}
     f_loc = _read_pop(f_in, I, Val(Q), FT)
     h_loc = _read_pop(h_in, I, Val(Q), FT)
@@ -443,7 +459,7 @@ end
         _write_scalar!(filt_arr, I, fw)
     end
 
-    F_vec = eval_body_force(forcing, vc, FT)
+    F_vec = _resolve_force(forcing, I, origin, dx, halo, rho, u_tilde, B_evol, t, vc, FT)
     Phi_corr = if cparams.cubic_corr
         phi_raw = compute_cubic_defect_tensor(
             rho_arr, u_arr, p_arr, grad_u, p, I, lat.cs2, cparams.gamma, cparams.U0_ft, Val(D),
@@ -504,6 +520,10 @@ end
         cparams::CompressibleParams{D, C, FT, HasMHD, SplitB0, HasGLM, HasSensor},
         forcing::AbstractForcing,
         vc::Val{C},
+        origin::NTuple{D, FT} = ntuple(_ -> zero(FT), Val(D)),
+        dx::FT = one(FT),
+        halo::Int = 1,
+        t::FT = zero(FT),
     ) where {D, Qt, Qm, C, FT, HasMHD, SplitB0, HasGLM, HasSensor}
     rho = _read_scalar(rho_arr, I)
     p = _read_scalar(p_arr, I)
@@ -512,7 +532,7 @@ end
     B_evol = HasMHD ? _read_vec(B_arr, I, vc, FT) : zero(SVector{C, FT})
     B0_vec = (HasMHD && SplitB0) ? _read_vec(B0_arr, I, vc, FT) : zero(SVector{C, FT})
     B_tot = B_evol + B0_vec
-    F_vec = eval_body_force(forcing, vc, FT)
+    F_vec = _resolve_force(forcing, I, origin, dx, halo, rho, u_tilde, B_evol, t, vc, FT)
     grad_u = (C > D || HasSensor) ? _fd_grad_u(u_arr, I, vc, FT) : zero(SMatrix{D, C, FT, D * C})
 
     mu_base = cparams.constant_transport ? cparams.mu_0_visc : p * (cparams.tau_f - FT(0.5))
@@ -618,6 +638,10 @@ end
         les::AbstractTurbulenceModel,
         vc::Val{C},
         solid_mask = nothing,
+        origin::NTuple{D, FT} = ntuple(_ -> zero(FT), Val(D)),
+        dx::FT = one(FT),
+        halo::Int = 1,
+        t::FT = zero(FT),
     ) where {D, Q, Qt, Qm, C, FT, HasMHD, SplitB0}
     if solid_mask !== nothing && @inbounds(solid_mask[I])
         return nothing
@@ -625,12 +649,14 @@ end
     _cell_collide_hydro_energy!(
         f_out, f_in, h_out, h_in, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, sensor_arr,
         I, lat, lat_m, cparams, coll, forcing, les, vc, solid_mask, filt_arr,
+        origin, dx, halo, t,
     )
     if HasMHD || C > D
         _cell_collide_transverse_mag!(
             phi1_out, phi1_in, phi2_out, phi2_in, g_out, g_in,
             rho_arr, u_arr, p_arr, B_arr, B0_arr, psi_arr,
             I, lat_t, lat_m, cparams, forcing, vc,
+            origin, dx, halo, t,
         )
     end
     return nothing

@@ -26,6 +26,7 @@ using ..Distributions:
     StateBundle,
     allocate_state_bundle
 using ..FieldSplitting: populate_B0!
+using ..Forcing: NoSource
 using ..Grids: UniformGrid, cell_coords, interior_ranges
 using ..Ionosphere: IonosphereCoupler
 using ..NestedRefinement:
@@ -185,6 +186,7 @@ function _pack_sim_dict(
         "collision" => sim.collision,
         "forcing" => sim.forcing,
         "forcing_scheme" => sim.forcing_scheme,
+        "source" => sim.source,
         "les" => sim.les,
         "bcs_host" => bcs_host,
         "obs_host" => obs_host,
@@ -340,6 +342,7 @@ function _unpack_sim_dict(
     coll = data["collision"]
     forcing = data["forcing"]
     forcing_scheme = data["forcing_scheme"]
+    source = get(data, "source", NoSource())
     les = data["les"]
     bcs_host = data["bcs_host"]
     obs_host = data["obs_host"]
@@ -559,6 +562,7 @@ function _unpack_sim_dict(
         typeof(coll),
         typeof(forcing),
         typeof(forcing_scheme),
+        typeof(source),
         typeof(les),
         typeof(bcs),
         typeof(obs),
@@ -579,6 +583,7 @@ function _unpack_sim_dict(
         coll,
         forcing,
         forcing_scheme,
+        source,
         les,
         bcs,
         obs,

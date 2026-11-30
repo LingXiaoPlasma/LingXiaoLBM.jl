@@ -173,20 +173,36 @@ using .Forcing:
     AbstractForcing,
     NoForcing,
     ConstantBodyForce,
+    AnalyticForcing,
+    FieldForcing,
     AbstractForcingScheme,
     GuoForcing,
     EDMForcing,
+    AbstractSourceModel,
+    NoSource,
+    AnalyticSource,
+    ExosphereMassLoading,
     has_forcing,
+    has_source,
     eval_body_force,
+    eval_source,
     guo_raw_term
 export AbstractForcing,
     NoForcing,
     ConstantBodyForce,
+    AnalyticForcing,
+    FieldForcing,
     AbstractForcingScheme,
     GuoForcing,
     EDMForcing,
+    AbstractSourceModel,
+    NoSource,
+    AnalyticSource,
+    ExosphereMassLoading,
     has_forcing,
+    has_source,
     eval_body_force,
+    eval_source,
     guo_raw_term
 
 include("numerics/TurbulenceLES.jl")
@@ -239,6 +255,8 @@ using .Collisions:
     TRTCollision,
     MRTCollision,
     HRRCollision,
+    CumulantCollision,
+    EntropicCollision,
     needs_grad_u,
     collision_tau,
     mrt_rates,
@@ -253,6 +271,8 @@ export AbstractCollisionModel,
     TRTCollision,
     MRTCollision,
     HRRCollision,
+    CumulantCollision,
+    EntropicCollision,
     needs_grad_u,
     collision_tau,
     mrt_rates,
@@ -290,7 +310,8 @@ using .NestedRefinement:
     num_patches,
     level_sim,
     finest_level,
-    is_level_active
+    is_level_active,
+    rescale_source_2to1
 export NestedBox,
     NestedRefinementConfig,
     NestedLevel,
@@ -299,7 +320,8 @@ export NestedBox,
     num_patches,
     level_sim,
     finest_level,
-    is_level_active
+    is_level_active,
+    rescale_source_2to1
 
 include("physics/FieldSplitting.jl")
 using .FieldSplitting:
@@ -558,13 +580,15 @@ using .Callbacks:
     ConservationCallback,
     DivergenceBCallback,
     ObstacleForceCallback,
-    VTKCallback
+    VTKCallback,
+    CheckpointCallback
 export AbstractCallback,
     SummaryCallback,
     ConservationCallback,
     DivergenceBCallback,
     ObstacleForceCallback,
-    VTKCallback
+    VTKCallback,
+    CheckpointCallback
 
 include("simulation/PrecompileWorkload.jl")
 

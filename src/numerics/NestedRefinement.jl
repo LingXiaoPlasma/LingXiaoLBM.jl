@@ -3,7 +3,14 @@ module NestedRefinement
 using Atomix: Atomix
 using KernelAbstractions: @Const, @index, @kernel, CPU, KernelAbstractions, synchronize
 using StaticArrays: SMatrix, SVector
-using ..Collisions: BGKCollision, HRRCollision, MRTCollision, TRTCollision, collision_tau
+using ..Collisions:
+    BGKCollision,
+    CumulantCollision,
+    EntropicCollision,
+    HRRCollision,
+    MRTCollision,
+    TRTCollision,
+    collision_tau
 using ..DistributedDomain: exchange_halos!, global_reduce!, mpi_p2p_exchange!
 using ..Distributions:
     MacroscopicFields,
@@ -11,7 +18,17 @@ using ..Distributions:
     active_dst,
     active_src
 using ..Equilibrium: boris_project, equilibrium_hydro
-using ..Forcing: ConstantBodyForce, NoForcing, eval_body_force, guo_raw_term, has_forcing
+using ..Forcing:
+    AnalyticForcing,
+    AnalyticSource,
+    ConstantBodyForce,
+    ExosphereMassLoading,
+    FieldForcing,
+    NoForcing,
+    NoSource,
+    eval_body_force,
+    guo_raw_term,
+    has_forcing
 using ..Grids: UniformGrid
 using ..Lattices: VelocitySet
 using ..TimerUtils: @_cpu_batch
@@ -24,6 +41,7 @@ export NestedBox,
     validate_sibling_ranges,
     rescale_collision_2to1,
     rescale_forcing_2to1,
+    rescale_source_2to1,
     prolongate_ghost_halo!,
     restrict_to_coarse!,
     num_levels,

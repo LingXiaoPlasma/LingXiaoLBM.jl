@@ -10,7 +10,7 @@ using ..Diagnostics:
     compute_total_energy,
     compute_total_mass,
     compute_total_momentum
-using ..SimulationIO: write_vtk_fields
+using ..SimulationIO: save_checkpoint, write_vtk_fields
 using ..SimulationModule: Simulation
 
 export AbstractCallback,
@@ -18,7 +18,8 @@ export AbstractCallback,
     ConservationCallback,
     DivergenceBCallback,
     ObstacleForceCallback,
-    VTKCallback
+    VTKCallback,
+    CheckpointCallback
 
 """
     SummaryCallback(every=100; io=stdout)
@@ -207,6 +208,73 @@ function (cb::VTKCallback)(sim::Simulation)
         vtk_name = isempty(written) ? default_name : basename(written[1])
         push!(cb.frames, (Float64(sim.t), vtk_name))
         _write_pvd(joinpath(cb.dir, "$(cb.prefix).pvd"), cb.frames)
+    end
+    return nothing
+end
+
+"""
+    CheckpointCallback(every=100, dir="checkpoints", prefix="ckpt"; keep_last=nothing, metadata=nothing)
+
+Save a full restart checkpoint via `save_checkpoint` every `every` steps into `dir`.
+When `keep_last !== nothing`, older checkpoint files (and distributed rank shards) beyond the
+latest `keep_last` entries are removed on rank 0.
+"""
+struct CheckpointCallback <: AbstractCallback
+    every::Int
+    dir::String
+    prefix::String
+    keep_last::Union{Nothing, Int}
+    metadata::Union{Nothing, Dict{String, Any}}
+    paths::Vector{String}
+end
+
+function CheckpointCallback(
+        every::Integer = 100,
+        dir::AbstractString = "checkpoints",
+        prefix::AbstractString = "ckpt";
+        keep_last::Union{Nothing, Integer} = nothing,
+        metadata::Union{Nothing, AbstractDict} = nothing,
+    )
+    every >= 1 || throw(ArgumentError("every must be >= 1, got $every"))
+    kl = if keep_last === nothing
+        nothing
+    else
+        keep_last >= 1 || throw(ArgumentError("keep_last must be >= 1, got $keep_last"))
+        Int(keep_last)
+    end
+    meta = metadata === nothing ? nothing : Dict{String, Any}(metadata)
+    return CheckpointCallback(Int(every), String(dir), String(prefix), kl, meta, String[])
+end
+
+function (cb::CheckpointCallback)(sim::Simulation)
+    sim.step % cb.every == 0 || return nothing
+    is_root = sim.dist === nothing || sim.dist.partition.rank == 0
+    if is_root
+        mkpath(cb.dir)
+    end
+    if sim.dist !== nothing && sim.dist.comm !== nothing
+        mpi_barrier(sim.dist.comm)
+    end
+    stem = "$(cb.prefix)_$(lpad(sim.step, 6, '0'))"
+    filepath = joinpath(cb.dir, "$(stem).jld2")
+    save_checkpoint(sim, filepath; metadata = cb.metadata)
+    if is_root
+        push!(cb.paths, filepath)
+        if cb.keep_last !== nothing
+            while length(cb.paths) > cb.keep_last
+                old_path = popfirst!(cb.paths)
+                rm(old_path; force = true)
+                if sim.dist !== nothing
+                    old_stem = old_path[1:(end - 5)]
+                    for rk in 0:(sim.dist.partition.n_ranks - 1)
+                        rm("$(old_stem)_rank$(lpad(rk, 4, '0')).jld2"; force = true)
+                    end
+                end
+            end
+        end
+    end
+    if sim.dist !== nothing && sim.dist.comm !== nothing
+        mpi_barrier(sim.dist.comm)
     end
     return nothing
 end

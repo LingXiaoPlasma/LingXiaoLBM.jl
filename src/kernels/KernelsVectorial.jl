@@ -10,7 +10,7 @@ using ..Equilibrium:
     compute_hall_drift,
     compute_hall_poynting_flux,
     vectorial_state_and_flux
-using ..Forcing: AbstractForcing, eval_body_force, has_forcing
+using ..Forcing: AbstractForcing, _resolve_force, has_forcing
 using ..Grids: UniformGrid, interior_range
 using ..KernelsCompressible: _fd_grad_scalar, _pull_mag_shifted
 using ..KernelsHydroCPU:
@@ -63,6 +63,10 @@ end
         forcing::AbstractForcing,
         vc::Val{C},
         solid_mask = nothing,
+        origin::NTuple{D, FT} = ntuple(_ -> zero(FT), Val(D)),
+        dx::FT = one(FT),
+        halo::Int = 1,
+        t::FT = zero(FT),
     ) where {D, Q, Qm, C, FT <: AbstractFloat, HasMHD, SplitB0, HasGLM}
     if solid_mask !== nothing && @inbounds(solid_mask[I])
         return nothing
@@ -117,7 +121,8 @@ end
     B_tot = (HasMHD && SplitB0) ? (B_evol + B0_vec) : B_evol
 
     has_frc = has_forcing(forcing)
-    F_vec = has_frc ? eval_body_force(forcing, vc, FT) : zero(SVector{C, FT})
+    F_vec = has_frc ? _resolve_force(forcing, I, origin, dx, halo, rho, _read_vec(u_arr, I, vc, FT), B_tot, t, vc, FT) :
+        zero(SVector{C, FT})
     m_tilde = has_frc ? (mB_raw + FT(0.5) * F_vec) : mB_raw
     u_tilde = m_tilde / rho
     has_boris = HasMHD && (cparams.boris_inv_cA2 > zero(FT))
@@ -174,16 +179,18 @@ function vectorial_pull_moments_cpu!(
         cparams::CompressibleParams{1, C, FT},
         forcing::AbstractForcing,
         vc::Val{C},
-        solid_mask = nothing,
+        solid_mask = nothing;
+        t::FT = zero(FT),
     ) where {Q, Qm, C, FT}
     xr = interior_range(grid, 1)
     bufs = (f_dst, f_src, g_dst, g_src, rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, B0_arr, psi_arr, floor_hits, solid_mask)
-    cfg = (lat, lat_m, cparams, forcing)
+    cfg = (lat, lat_m, cparams, forcing, grid.origin, grid.dx, grid.halo, t)
     @_cpu_batch for ix in xr
         _cell_pull_moments_vectorial!(
             bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8],
             bufs[9], bufs[10], bufs[11], bufs[12], bufs[13],
             CartesianIndex(ix), cfg[1], cfg[2], cfg[3], cfg[4], vc, bufs[14],
+            cfg[5], cfg[6], cfg[7], cfg[8],
         )
     end
     return nothing
@@ -209,18 +216,20 @@ function vectorial_pull_moments_cpu!(
         cparams::CompressibleParams{2, C, FT},
         forcing::AbstractForcing,
         vc::Val{C},
-        solid_mask = nothing,
+        solid_mask = nothing;
+        t::FT = zero(FT),
     ) where {Q, Qm, C, FT}
     xr = interior_range(grid, 1)
     yr = interior_range(grid, 2)
     bufs = (f_dst, f_src, g_dst, g_src, rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, B0_arr, psi_arr, floor_hits, solid_mask)
-    cfg = (lat, lat_m, cparams, forcing)
+    cfg = (lat, lat_m, cparams, forcing, grid.origin, grid.dx, grid.halo, t)
     @_cpu_batch for iy in yr
         for ix in xr
             _cell_pull_moments_vectorial!(
                 bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8],
                 bufs[9], bufs[10], bufs[11], bufs[12], bufs[13],
                 CartesianIndex(ix, iy), cfg[1], cfg[2], cfg[3], cfg[4], vc, bufs[14],
+                cfg[5], cfg[6], cfg[7], cfg[8],
             )
         end
     end
@@ -247,14 +256,15 @@ function vectorial_pull_moments_cpu!(
         cparams::CompressibleParams{3, C, FT},
         forcing::AbstractForcing,
         vc::Val{C},
-        solid_mask = nothing,
+        solid_mask = nothing;
+        t::FT = zero(FT),
     ) where {Q, Qm, C, FT}
     xr = interior_range(grid, 1)
     Ny = grid.N[2]
     nyz = Ny * grid.N[3]
     h = grid.halo
     bufs = (f_dst, f_src, g_dst, g_src, rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, B0_arr, psi_arr, floor_hits, solid_mask)
-    cfg = (lat, lat_m, cparams, forcing)
+    cfg = (lat, lat_m, cparams, forcing, grid.origin, grid.dx, h, t)
     @_cpu_batch for lin_yz in 1:nyz
         iy = h + mod1(lin_yz, Ny)
         iz = h + fld1(lin_yz, Ny)
@@ -263,6 +273,7 @@ function vectorial_pull_moments_cpu!(
                 bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8],
                 bufs[9], bufs[10], bufs[11], bufs[12], bufs[13],
                 CartesianIndex(ix, iy, iz), cfg[1], cfg[2], cfg[3], cfg[4], vc, bufs[14],
+                cfg[5], cfg[6], cfg[7], cfg[8],
             )
         end
     end
@@ -284,6 +295,9 @@ end
         psi_arr,
         floor_hits,
         h::Int,
+        origin::NTuple{D, FT},
+        dx::FT,
+        t::FT,
         lat::VelocitySet{D, Q, FT},
         lat_m::VelocitySet{D, Qm, FT},
         cparams::CompressibleParams{D, C, FT},
@@ -295,7 +309,7 @@ end
     I = CartesianIndex(ntuple(d -> @inbounds(I_raw[d]) + h, Val(D)))
     _cell_pull_moments_vectorial!(
         f_dst, f_src, g_dst, g_src, rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, B0_arr, psi_arr,
-        floor_hits, I, lat, lat_m, cparams, forcing, vc, solid_mask,
+        floor_hits, I, lat, lat_m, cparams, forcing, vc, solid_mask, origin, dx, h, t,
     )
 end
 
@@ -320,12 +334,14 @@ function vectorial_pull_moments_ka!(
         cparams::CompressibleParams{D, C, FT},
         forcing::AbstractForcing,
         vc::Val{C},
-        solid_mask = nothing,
+        solid_mask = nothing;
+        t::FT = zero(FT),
     ) where {D, Q, Qm, C, FT}
     k = _vectorial_pull_moments_kernel!(backend)
     k(
         f_dst, f_src, g_dst, g_src, rho_arr, u_arr, p_arr, T_arr, E_arr, B_arr, B0_arr, psi_arr,
-        floor_hits, grid.halo, lat, lat_m, cparams, forcing, vc, solid_mask; ndrange = grid.N,
+        floor_hits, grid.halo, grid.origin, grid.dx, t, lat, lat_m, cparams, forcing, vc, solid_mask;
+        ndrange = grid.N,
     )
     synchronize(backend)
     return nothing
@@ -361,6 +377,10 @@ end
         forcing::AbstractForcing,
         vc::Val{C},
         solid_mask = nothing,
+        origin::NTuple{D, FT} = ntuple(_ -> zero(FT), Val(D)),
+        dx::FT = one(FT),
+        halo::Int = 1,
+        t::FT = zero(FT),
     ) where {D, Q, Qm, C, FT <: AbstractFloat, HasMHD, SplitB0, HasGLM, HasSensor}
     if solid_mask !== nothing && @inbounds(solid_mask[I])
         return nothing
@@ -514,7 +534,8 @@ end
     )
 
     has_frc = has_forcing(forcing)
-    F_ext = has_frc ? eval_body_force(forcing, vc, FT) : zero(SVector{C, FT})
+    F_ext = has_frc ? _resolve_force(forcing, I, origin, dx, halo, rho, u, B_tot, t, vc, FT) :
+        zero(SVector{C, FT})
     f_dot_u = has_frc ? _svec_dot(u, F_ext) : zero(FT)
     S_vec = SVector{C + 2, FT}(
         ntuple(Val(C + 2)) do m
@@ -614,15 +635,17 @@ function vectorial_collide_cpu!(
         cparams::CompressibleParams{1, C, FT},
         forcing::AbstractForcing,
         vc::Val{C},
-        solid_mask = nothing,
+        solid_mask = nothing;
+        t::FT = zero(FT),
     ) where {Q, Qm, C, FT}
     xr = interior_range(grid, 1)
     bufs = (f_dst, g_dst, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, psi_arr, sensor_arr, solid_mask)
-    cfg = (lat, lat_m, cparams, forcing)
+    cfg = (lat, lat_m, cparams, forcing, grid.origin, grid.dx, grid.halo, t)
     @_cpu_batch for ix in xr
         _cell_collide_vectorial!(
             bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8], bufs[9], bufs[10],
             CartesianIndex(ix), cfg[1], cfg[2], cfg[3], cfg[4], vc, bufs[11],
+            cfg[5], cfg[6], cfg[7], cfg[8],
         )
     end
     return nothing
@@ -645,17 +668,19 @@ function vectorial_collide_cpu!(
         cparams::CompressibleParams{2, C, FT},
         forcing::AbstractForcing,
         vc::Val{C},
-        solid_mask = nothing,
+        solid_mask = nothing;
+        t::FT = zero(FT),
     ) where {Q, Qm, C, FT}
     xr = interior_range(grid, 1)
     yr = interior_range(grid, 2)
     bufs = (f_dst, g_dst, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, psi_arr, sensor_arr, solid_mask)
-    cfg = (lat, lat_m, cparams, forcing)
+    cfg = (lat, lat_m, cparams, forcing, grid.origin, grid.dx, grid.halo, t)
     @_cpu_batch for iy in yr
         for ix in xr
             _cell_collide_vectorial!(
                 bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8], bufs[9], bufs[10],
                 CartesianIndex(ix, iy), cfg[1], cfg[2], cfg[3], cfg[4], vc, bufs[11],
+                cfg[5], cfg[6], cfg[7], cfg[8],
             )
         end
     end
@@ -679,14 +704,15 @@ function vectorial_collide_cpu!(
         cparams::CompressibleParams{3, C, FT},
         forcing::AbstractForcing,
         vc::Val{C},
-        solid_mask = nothing,
+        solid_mask = nothing;
+        t::FT = zero(FT),
     ) where {Q, Qm, C, FT}
     xr = interior_range(grid, 1)
     Ny = grid.N[2]
     nyz = Ny * grid.N[3]
     h = grid.halo
     bufs = (f_dst, g_dst, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, psi_arr, sensor_arr, solid_mask)
-    cfg = (lat, lat_m, cparams, forcing)
+    cfg = (lat, lat_m, cparams, forcing, grid.origin, grid.dx, h, t)
     @_cpu_batch for lin_yz in 1:nyz
         iy = h + mod1(lin_yz, Ny)
         iz = h + fld1(lin_yz, Ny)
@@ -694,6 +720,7 @@ function vectorial_collide_cpu!(
             _cell_collide_vectorial!(
                 bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8], bufs[9], bufs[10],
                 CartesianIndex(ix, iy, iz), cfg[1], cfg[2], cfg[3], cfg[4], vc, bufs[11],
+                cfg[5], cfg[6], cfg[7], cfg[8],
             )
         end
     end
@@ -712,6 +739,9 @@ end
         @Const(psi_arr),
         sensor_arr,
         h::Int,
+        origin::NTuple{D, FT},
+        dx::FT,
+        t::FT,
         lat::VelocitySet{D, Q, FT},
         lat_m::VelocitySet{D, Qm, FT},
         cparams::CompressibleParams{D, C, FT},
@@ -723,7 +753,7 @@ end
     I = CartesianIndex(ntuple(d -> @inbounds(I_raw[d]) + h, Val(D)))
     _cell_collide_vectorial!(
         f_dst, g_dst, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, psi_arr, sensor_arr,
-        I, lat, lat_m, cparams, forcing, vc, solid_mask,
+        I, lat, lat_m, cparams, forcing, vc, solid_mask, origin, dx, h, t,
     )
 end
 
@@ -745,12 +775,14 @@ function vectorial_collide_ka!(
         cparams::CompressibleParams{D, C, FT},
         forcing::AbstractForcing,
         vc::Val{C},
-        solid_mask = nothing,
+        solid_mask = nothing;
+        t::FT = zero(FT),
     ) where {D, Q, Qm, C, FT}
     k = _vectorial_collide_kernel!(backend)
     k(
         f_dst, g_dst, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, psi_arr, sensor_arr,
-        grid.halo, lat, lat_m, cparams, forcing, vc, solid_mask; ndrange = grid.N,
+        grid.halo, grid.origin, grid.dx, t, lat, lat_m, cparams, forcing, vc, solid_mask;
+        ndrange = grid.N,
     )
     synchronize(backend)
     return nothing

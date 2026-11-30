@@ -1,7 +1,7 @@
 module Collisions
 
 using StaticArrays: SMatrix, SVector
-using ..Lattices: VelocitySet
+using ..Lattices: VelocitySet, hermite2
 using ..Forcing:
     AbstractForcing,
     AbstractForcingScheme,
@@ -28,6 +28,8 @@ export AbstractCollisionModel,
     TRTCollision,
     MRTCollision,
     HRRCollision,
+    CumulantCollision,
+    EntropicCollision,
     needs_grad_u,
     collision_tau,
     mrt_rates,
@@ -130,6 +132,66 @@ function HRRCollision(tau::Real; sigma::Real = 0.98, FT::Type{<:AbstractFloat} =
 end
 HRRCollision(; tau::Real = 0.8, sigma::Real = 0.98, FT::Type{<:AbstractFloat} = Float64) =
     HRRCollision(tau; sigma = sigma, FT = FT)
+
+"""
+    CumulantCollision(; tau=0.8, tau_bulk=tau, omega_high=1.0, FT=Float64)
+
+Central-moment cumulant LBM collision operator (Geier et al. 2015) on tensor-product
+lattices `D2Q9` and `D3Q27`. Relaxes deviatoric 2nd-order shear cumulants at `1 / tau`,
+isotropic trace at `1 / tau_bulk`, and 3rd–6th order nonlinear cumulants at `omega_high`.
+"""
+struct CumulantCollision{FT <: AbstractFloat} <: AbstractCollisionModel{FT}
+    tau::FT
+    tau_bulk::FT
+    omega_high::FT
+end
+
+function CumulantCollision(
+        tau::Real; tau_bulk::Real = tau, omega_high::Real = 1.0, FT::Type{<:AbstractFloat} = Float64
+    )
+    tau > 0.5 || throw(ArgumentError("tau must be > 0.5, got $tau"))
+    tau_bulk > 0.5 || throw(ArgumentError("tau_bulk must be > 0.5, got $tau_bulk"))
+    0.0 < omega_high <= 2.0 || throw(ArgumentError("omega_high must lie in (0, 2], got $omega_high"))
+    return CumulantCollision{FT}(FT(tau), FT(tau_bulk), FT(omega_high))
+end
+CumulantCollision(; tau::Real = 0.8, tau_bulk::Real = tau, omega_high::Real = 1.0, FT::Type{<:AbstractFloat} = Float64) =
+    CumulantCollision(tau; tau_bulk = tau_bulk, omega_high = omega_high, FT = FT)
+
+"""
+    EntropicCollision(; tau=0.8, mode=:kbc, alpha_min=0.5, alpha_max=4.0, FT=Float64)
+
+Entropic LBM collision operator supporting closed-form KBC (`mode = :kbc`, GPU-friendly)
+and exact discrete Boltzmann H-theorem Newton–Raphson stabilization (`mode = :elbm`), both
+recovering physical shear viscosity `ν = c_s² (τ - 1/2)`.
+"""
+struct EntropicCollision{FT <: AbstractFloat} <: AbstractCollisionModel{FT}
+    tau::FT
+    beta::FT
+    mode::Symbol
+    alpha_min::FT
+    alpha_max::FT
+end
+
+function EntropicCollision(
+        tau::Real;
+        mode::Symbol = :kbc,
+        alpha_min::Real = 0.5,
+        alpha_max::Real = 4.0,
+        FT::Type{<:AbstractFloat} = Float64,
+    )
+    tau > 0.5 || throw(ArgumentError("tau must be > 0.5, got $tau"))
+    mode in (:kbc, :elbm) || throw(ArgumentError("EntropicCollision mode must be :kbc or :elbm, got :$mode"))
+    0.0 < alpha_min < alpha_max || throw(ArgumentError("Expected 0 < alpha_min < alpha_max, got ($alpha_min, $alpha_max)"))
+    t = FT(tau)
+    return EntropicCollision{FT}(t, FT(0.5) / t, mode, FT(alpha_min), FT(alpha_max))
+end
+EntropicCollision(;
+    tau::Real = 0.8,
+    mode::Symbol = :kbc,
+    alpha_min::Real = 0.5,
+    alpha_max::Real = 4.0,
+    FT::Type{<:AbstractFloat} = Float64,
+) = EntropicCollision(tau; mode = mode, alpha_min = alpha_min, alpha_max = alpha_max, FT = FT)
 
 """
     needs_grad_u(coll::AbstractCollisionModel) -> Bool
@@ -1090,6 +1152,528 @@ end
         tau_h_eff, mu_eff, zeta_eff, kappa_eff, eta_eff, sigma_h,
         vmhd, Val(false),
     )
+end
+
+# ------------------------------------------------------------------------------
+# Cumulant collision (Geier et al. 2015, D2Q9 & D3Q27)
+# ------------------------------------------------------------------------------
+
+@inline function _cm_fwd_1d(am::FT, a0::FT, ap::FT, v::FT) where {FT}
+    m0 = am + a0 + ap
+    diff = ap - am
+    m1 = diff - v * m0
+    m2 = (ap + am) - FT(2) * v * diff + v * v * m0
+    return (m0, m1, m2)
+end
+
+@inline function _cm_bwd_1d(m0::FT, m1::FT, m2::FT, v::FT) where {FT}
+    r0 = m0
+    r1 = m1 + v * m0
+    r2 = m2 + FT(2) * v * m1 + v * v * m0
+    a0 = r0 - r2
+    ap = FT(0.5) * (r2 + r1)
+    am = FT(0.5) * (r2 - r1)
+    return (am, a0, ap)
+end
+
+@inline function _cumulant_d2q9_relax(
+        f_loc::SVector{9, FT},
+        vx::FT,
+        vy::FT,
+        rho::FT,
+        pi_xx::FT,
+        pi_yy::FT,
+        pi_xy::FT,
+        cs2::FT,
+        omega_s::FT,
+        omega_b::FT,
+        omega_h::FT,
+    ) where {FT}
+    # Forward y along x = (-1, 0, +1); D2Q9 indices:
+    # x=-1: (8, 4, 7), x=0: (5, 1, 3), x=+1: (9, 2, 6)
+    @inbounds begin
+        xm_0, xm_1, xm_2 = _cm_fwd_1d(f_loc[8], f_loc[4], f_loc[7], vy)
+        x0_0, x0_1, x0_2 = _cm_fwd_1d(f_loc[5], f_loc[1], f_loc[3], vy)
+        xp_0, xp_1, xp_2 = _cm_fwd_1d(f_loc[9], f_loc[2], f_loc[6], vy)
+    end
+    k00, k10, k20 = _cm_fwd_1d(xm_0, x0_0, xp_0, vx)
+    k01, k11, k21 = _cm_fwd_1d(xm_1, x0_1, xp_1, vx)
+    k02, k12, k22 = _cm_fwd_1d(xm_2, x0_2, xp_2, vx)
+
+    inv_rho = one(FT) / max(rho, eps(FT))
+    c20 = k20
+    c02 = k02
+    c11 = k11
+    c21 = k21
+    c12 = k12
+    c22 = k22 - (k20 * k02 + FT(2) * k11 * k11) * inv_rho
+
+    # Relax 2nd-order cumulants: trace toward rho * cs2 * 2 + (pi_xx + pi_yy)
+    tr_eq = FT(2) * rho * cs2 + (pi_xx + pi_yy)
+    df_eq = pi_xx - pi_yy
+    tr = c20 + c02
+    df = c20 - c02
+    tr_s = tr - omega_b * (tr - tr_eq)
+    df_s = df - omega_s * (df - df_eq)
+
+    c20_s = FT(0.5) * (tr_s + df_s)
+    c02_s = FT(0.5) * (tr_s - df_s)
+    c11_s = c11 - omega_s * (c11 - pi_xy)
+    c21_s = (one(FT) - omega_h) * c21
+    c12_s = (one(FT) - omega_h) * c12
+    c22_s = (one(FT) - omega_h) * c22
+
+    # Reconstruct post-collision central moments
+    k20_s, k02_s, k11_s = c20_s, c02_s, c11_s
+    k21_s, k12_s = c21_s, c12_s
+    k22_s = c22_s + (k20_s * k02_s + FT(2) * k11_s * k11_s) * inv_rho
+
+    # Inverse x, then inverse y (keep k00 = rho, k10 = k01 = 0)
+    xm_0s, x0_0s, xp_0s = _cm_bwd_1d(k00, zero(FT), k20_s, vx)
+    xm_1s, x0_1s, xp_1s = _cm_bwd_1d(zero(FT), k11_s, k21_s, vx)
+    xm_2s, x0_2s, xp_2s = _cm_bwd_1d(k02_s, k12_s, k22_s, vx)
+
+    f8, f4, f7 = _cm_bwd_1d(xm_0s, xm_1s, xm_2s, vy)
+    f5, f1, f3 = _cm_bwd_1d(x0_0s, x0_1s, x0_2s, vy)
+    f9, f2, f6 = _cm_bwd_1d(xp_0s, xp_1s, xp_2s, vy)
+    return SVector{9, FT}(f1, f2, f3, f4, f5, f6, f7, f8, f9)
+end
+
+# Compile-time constant D3Q27 (ix+2, iy+2, iz+2) -> q index lookup matching Lattices.D3Q27
+const _D3Q27_LUT = let
+    cols = NTuple{3, Int}[(0, 0, 0)]
+    for s in (1, -1); push!(cols, (s, 0, 0)); end
+    for s in (1, -1); push!(cols, (0, s, 0)); end
+    for s in (1, -1); push!(cols, (0, 0, s)); end
+    for sx in (1, -1), sy in (1, -1); push!(cols, (sx, sy, 0)); end
+    for sx in (1, -1), sz in (1, -1); push!(cols, (sx, 0, sz)); end
+    for sy in (1, -1), sz in (1, -1); push!(cols, (0, sy, sz)); end
+    for sx in (1, -1), sy in (1, -1), sz in (1, -1); push!(cols, (sx, sy, sz)); end
+    ntuple(3) do ax
+        ntuple(3) do ay
+            ntuple(3) do az
+                findfirst(==((ax - 2, ay - 2, az - 2)), cols)::Int
+            end
+        end
+    end
+end
+
+@inline function _cumulant_d3q27_relax(
+        f_loc::SVector{27, FT},
+        vx::FT, vy::FT, vz::FT,
+        rho::FT,
+        pi_dev::SMatrix{3, 3, FT},
+        cs2::FT,
+        omega_s::FT,
+        omega_b::FT,
+        omega_h::FT,
+    ) where {FT}
+    # Pass 1: forward z along all (ix, iy) ∈ (1:3, 1:3)
+    @inline fz(ix, iy) = @inbounds _cm_fwd_1d(
+        f_loc[_D3Q27_LUT[ix][iy][1]],
+        f_loc[_D3Q27_LUT[ix][iy][2]],
+        f_loc[_D3Q27_LUT[ix][iy][3]],
+        vz,
+    )
+    z_mm = fz(1, 1); z_m0 = fz(1, 2); z_mp = fz(1, 3)
+    z_0m = fz(2, 1); z_00 = fz(2, 2); z_0p = fz(2, 3)
+    z_pm = fz(3, 1); z_p0 = fz(3, 2); z_pp = fz(3, 3)
+
+    # Pass 2: forward y for each (ix, cz)
+    yz_m0 = _cm_fwd_1d(z_mm[1], z_m0[1], z_mp[1], vy)
+    yz_00 = _cm_fwd_1d(z_0m[1], z_00[1], z_0p[1], vy)
+    yz_p0 = _cm_fwd_1d(z_pm[1], z_p0[1], z_pp[1], vy)
+
+    yz_m1 = _cm_fwd_1d(z_mm[2], z_m0[2], z_mp[2], vy)
+    yz_01 = _cm_fwd_1d(z_0m[2], z_00[2], z_0p[2], vy)
+    yz_p1 = _cm_fwd_1d(z_pm[2], z_p0[2], z_pp[2], vy)
+
+    yz_m2 = _cm_fwd_1d(z_mm[3], z_m0[3], z_mp[3], vy)
+    yz_02 = _cm_fwd_1d(z_0m[3], z_00[3], z_0p[3], vy)
+    yz_p2 = _cm_fwd_1d(z_pm[3], z_p0[3], z_pp[3], vy)
+
+    # Pass 3: forward x for each (cy, cz) -> κ[cx, cy, cz]
+    k000, k100, k200 = _cm_fwd_1d(yz_m0[1], yz_00[1], yz_p0[1], vx)
+    k010, k110, k210 = _cm_fwd_1d(yz_m0[2], yz_00[2], yz_p0[2], vx)
+    k020, k120, k220 = _cm_fwd_1d(yz_m0[3], yz_00[3], yz_p0[3], vx)
+
+    k001, k101, k201 = _cm_fwd_1d(yz_m1[1], yz_01[1], yz_p1[1], vx)
+    k011, k111, k211 = _cm_fwd_1d(yz_m1[2], yz_01[2], yz_p1[2], vx)
+    k021, k121, k221 = _cm_fwd_1d(yz_m1[3], yz_01[3], yz_p1[3], vx)
+
+    k002, k102, k202 = _cm_fwd_1d(yz_m2[1], yz_02[1], yz_p2[1], vx)
+    k012, k112, k212 = _cm_fwd_1d(yz_m2[2], yz_02[2], yz_p2[2], vx)
+    k022, k122, k222 = _cm_fwd_1d(yz_m2[3], yz_02[3], yz_p2[3], vx)
+
+    # Central moments -> cumulants (scaled by ρ so k_1 == 0)
+    inv_rho = one(FT) / max(rho, eps(FT))
+    inv_rho2 = inv_rho * inv_rho
+
+    c200, c020, c002 = k200, k020, k002
+    c110, c101, c011 = k110, k101, k011
+    c210, c120, c201, c102, c021, c012, c111 = k210, k120, k201, k102, k021, k012, k111
+
+    c220 = k220 - (k200 * k020 + FT(2) * k110 * k110) * inv_rho
+    c202 = k202 - (k200 * k002 + FT(2) * k101 * k101) * inv_rho
+    c022 = k022 - (k020 * k002 + FT(2) * k011 * k011) * inv_rho
+    c211 = k211 - (k200 * k011 + FT(2) * k110 * k101) * inv_rho
+    c121 = k121 - (k020 * k101 + FT(2) * k110 * k011) * inv_rho
+    c112 = k112 - (k002 * k110 + FT(2) * k101 * k011) * inv_rho
+
+    c221 = k221 - (k200 * k021 + k020 * k201 + FT(4) * k110 * k111 + FT(2) * k101 * k120 + FT(2) * k011 * k210) * inv_rho
+    c212 = k212 - (k200 * k012 + k002 * k210 + FT(4) * k101 * k111 + FT(2) * k110 * k102 + FT(2) * k011 * k201) * inv_rho
+    c122 = k122 - (k020 * k102 + k002 * k120 + FT(4) * k011 * k111 + FT(2) * k110 * k012 + FT(2) * k101 * k021) * inv_rho
+
+    c222 = k222 - (
+        c200 * c022 + c020 * c202 + c002 * c220 +
+        FT(4) * (c110 * c112 + c101 * c121 + c011 * c211) +
+        FT(2) * (c210 * c012 + c201 * c021 + c120 * c102) +
+        FT(4) * c111 * c111
+    ) * inv_rho - (
+        c200 * c020 * c002 +
+        FT(2) * (c200 * c011 * c011 + c020 * c101 * c101 + c002 * c110 * c110) +
+        FT(8) * c110 * c101 * c011
+    ) * inv_rho2
+
+    # Relax 2nd-order cumulants (trace with omega_b, deviatoric & off-diagonal with omega_s)
+    @inbounds begin
+        ceq_200 = rho * cs2 + pi_dev[1, 1]
+        ceq_020 = rho * cs2 + pi_dev[2, 2]
+        ceq_002 = rho * cs2 + pi_dev[3, 3]
+        ceq_110 = pi_dev[1, 2]
+        ceq_101 = pi_dev[1, 3]
+        ceq_011 = pi_dev[2, 3]
+    end
+    tr = c200 + c020 + c002
+    tr_eq = ceq_200 + ceq_020 + ceq_002
+    dxy = c200 - c020
+    dxz = c200 - c002
+    dxy_eq = ceq_200 - ceq_020
+    dxz_eq = ceq_200 - ceq_002
+
+    tr_s = tr - omega_b * (tr - tr_eq)
+    dxy_s = dxy - omega_s * (dxy - dxy_eq)
+    dxz_s = dxz - omega_s * (dxz - dxz_eq)
+    c200_s = (tr_s + dxy_s + dxz_s) * FT(1 / 3)
+    c020_s = c200_s - dxy_s
+    c002_s = c200_s - dxz_s
+    c110_s = c110 - omega_s * (c110 - ceq_110)
+    c101_s = c101 - omega_s * (c101 - ceq_101)
+    c011_s = c011 - omega_s * (c011 - ceq_011)
+
+    keep_h = one(FT) - omega_h
+    c210_s, c120_s, c201_s, c102_s, c021_s, c012_s, c111_s =
+        keep_h * c210, keep_h * c120, keep_h * c201, keep_h * c102, keep_h * c021, keep_h * c012, keep_h * c111
+    c220_s, c202_s, c022_s = keep_h * c220, keep_h * c202, keep_h * c022
+    c211_s, c121_s, c112_s = keep_h * c211, keep_h * c121, keep_h * c112
+    c221_s, c212_s, c122_s = keep_h * c221, keep_h * c212, keep_h * c122
+    c222_s = keep_h * c222
+
+    # Reconstruct central moments from post-collision cumulants
+    k200_s, k020_s, k002_s = c200_s, c020_s, c002_s
+    k110_s, k101_s, k011_s = c110_s, c101_s, c011_s
+    k210_s, k120_s, k201_s, k102_s, k021_s, k012_s, k111_s =
+        c210_s, c120_s, c201_s, c102_s, c021_s, c012_s, c111_s
+
+    k220_s = c220_s + (k200_s * k020_s + FT(2) * k110_s * k110_s) * inv_rho
+    k202_s = c202_s + (k200_s * k002_s + FT(2) * k101_s * k101_s) * inv_rho
+    k022_s = c022_s + (k020_s * k002_s + FT(2) * k011_s * k011_s) * inv_rho
+    k211_s = c211_s + (k200_s * k011_s + FT(2) * k110_s * k101_s) * inv_rho
+    k121_s = c121_s + (k020_s * k101_s + FT(2) * k110_s * k011_s) * inv_rho
+    k112_s = c112_s + (k002_s * k110_s + FT(2) * k101_s * k011_s) * inv_rho
+
+    k221_s = c221_s + (k200_s * k021_s + k020_s * k201_s + FT(4) * k110_s * k111_s + FT(2) * k101_s * k120_s + FT(2) * k011_s * k210_s) * inv_rho
+    k212_s = c212_s + (k200_s * k012_s + k002_s * k210_s + FT(4) * k101_s * k111_s + FT(2) * k110_s * k102_s + FT(2) * k011_s * k201_s) * inv_rho
+    k122_s = c122_s + (k020_s * k102_s + k002_s * k120_s + FT(4) * k011_s * k111_s + FT(2) * k110_s * k012_s + FT(2) * k101_s * k021_s) * inv_rho
+
+    k222_s = c222_s + (
+        c200_s * c022_s + c020_s * c202_s + c002_s * c220_s +
+        FT(4) * (c110_s * c112_s + c101_s * c121_s + c011_s * c211_s) +
+        FT(2) * (c210_s * c012_s + c201_s * c021_s + c120_s * c102_s) +
+        FT(4) * c111_s * c111_s
+    ) * inv_rho + (
+        c200_s * c020_s * c002_s +
+        FT(2) * (c200_s * c011_s * c011_s + c020_s * c101_s * c101_s + c002_s * c110_s * c110_s) +
+        FT(8) * c110_s * c101_s * c011_s
+    ) * inv_rho2
+
+    # Inverse Pass 1: x
+    yz_m0s = _cm_bwd_1d(k000, zero(FT), k200_s, vx)
+    yz_00s = _cm_bwd_1d(zero(FT), k110_s, k210_s, vx)
+    yz_p0s = _cm_bwd_1d(k020_s, k120_s, k220_s, vx)
+
+    yz_m1s = _cm_bwd_1d(zero(FT), k101_s, k201_s, vx)
+    yz_01s = _cm_bwd_1d(k011_s, k111_s, k211_s, vx)
+    yz_p1s = _cm_bwd_1d(k021_s, k121_s, k221_s, vx)
+
+    yz_m2s = _cm_bwd_1d(k002_s, k102_s, k202_s, vx)
+    yz_02s = _cm_bwd_1d(k012_s, k112_s, k212_s, vx)
+    yz_p2s = _cm_bwd_1d(k022_s, k122_s, k222_s, vx)
+
+    # Inverse Pass 2: y
+    z_m0_out = _cm_bwd_1d(yz_m0s[1], yz_00s[1], yz_p0s[1], vy)
+    z_00_out = _cm_bwd_1d(yz_m0s[2], yz_00s[2], yz_p0s[2], vy)
+    z_p0_out = _cm_bwd_1d(yz_m0s[3], yz_00s[3], yz_p0s[3], vy)
+
+    z_m1_out = _cm_bwd_1d(yz_m1s[1], yz_01s[1], yz_p1s[1], vy)
+    z_01_out = _cm_bwd_1d(yz_m1s[2], yz_01s[2], yz_p1s[2], vy)
+    z_p1_out = _cm_bwd_1d(yz_m1s[3], yz_01s[3], yz_p1s[3], vy)
+
+    z_m2_out = _cm_bwd_1d(yz_m2s[1], yz_02s[1], yz_p2s[1], vy)
+    z_02_out = _cm_bwd_1d(yz_m2s[2], yz_02s[2], yz_p2s[2], vy)
+    z_p2_out = _cm_bwd_1d(yz_m2s[3], yz_02s[3], yz_p2s[3], vy)
+
+    # Inverse Pass 3: z -> canonical 3x3x3 tensor (a[1..3, 1..3, 1..3]), then pack to D3Q27 order
+    @inline bz(ix_off) = (
+        _cm_bwd_1d(z_m0_out[ix_off], z_m1_out[ix_off], z_m2_out[ix_off], vz),
+        _cm_bwd_1d(z_00_out[ix_off], z_01_out[ix_off], z_02_out[ix_off], vz),
+        _cm_bwd_1d(z_p0_out[ix_off], z_p1_out[ix_off], z_p2_out[ix_off], vz),
+    )
+    bxm = bz(1); bx0 = bz(2); bxp = bz(3)
+    # Index helper reading from (bxm, bx0, bxp) matching Lattices.D3Q27 columns
+    @inline get3(ix, iy, iz) = begin
+        bx = ix == -1 ? bxm : (ix == 0 ? bx0 : bxp)
+        by = bx[iy + 2]
+        by[iz + 2]
+    end
+    return SVector{27, FT}(
+        get3(0, 0, 0),
+        get3(1, 0, 0), get3(-1, 0, 0),
+        get3(0, 1, 0), get3(0, -1, 0),
+        get3(0, 0, 1), get3(0, 0, -1),
+        get3(1, 1, 0), get3(1, -1, 0), get3(-1, 1, 0), get3(-1, -1, 0),
+        get3(1, 0, 1), get3(1, 0, -1), get3(-1, 0, 1), get3(-1, 0, -1),
+        get3(0, 1, 1), get3(0, 1, -1), get3(0, -1, 1), get3(0, -1, -1),
+        get3(1, 1, 1), get3(1, 1, -1), get3(1, -1, 1), get3(1, -1, -1),
+        get3(-1, 1, 1), get3(-1, 1, -1), get3(-1, -1, 1), get3(-1, -1, -1),
+    )
+end
+
+@inline function collide_cell(
+        coll::CumulantCollision{FT},
+        lat::VelocitySet{D, Q, FT},
+        f_loc::SVector{Q, FT},
+        rho::FT,
+        u::SVector{C, FT},
+        p::FT,
+        B::SVector{C, FT},
+        B0::SVector{C, FT},
+        inv_mu0::FT,
+        F::SVector{C, FT},
+        forcing::AbstractForcing,
+        scheme::AbstractForcingScheme,
+        les::AbstractTurbulenceModel,
+        grad_u::SMatrix{D, C, FT},
+        ::Val{HasMHD},
+        ::Val{SplitB0},
+    ) where {D, Q, C, FT, HasMHD, SplitB0}
+    (Q == 9 && D == 2) || (Q == 27 && D == 3) ||
+        throw(ArgumentError("CumulantCollision supports only D2Q9 and D3Q27, got D=$(D), Q=$(Q)"))
+
+    # Transform centered at pre-force velocity u_eq so 1st central moment == 0
+    u_eq = has_forcing(forcing) ? (u - (FT(0.5) / max(rho, eps(FT))) * F) : u
+    pi_dev = compute_stress_deviator(
+        rho, u_eq, p, B, B0, inv_mu0, lat.cs2, Val(D), Val(HasMHD), Val(SplitB0)
+    )
+    tau_eff = if les isa NoTurbulenceModel
+        coll.tau
+    else
+        f_eq = SVector{Q, FT}(ntuple(i -> equilibrium_hydro(lat, i, rho, u_eq, pi_dev, Val(false)), Val(Q)))
+        _effective_tau(les, coll.tau, rho, lat, f_loc, f_eq)
+    end
+    omega_s = one(FT) / tau_eff
+    omega_b = one(FT) / coll.tau_bulk
+
+    f_post = if Q == 9
+        @inbounds _cumulant_d2q9_relax(
+            f_loc, u_eq[1], u_eq[2], rho,
+            pi_dev[1, 1], pi_dev[2, 2], pi_dev[1, 2],
+            lat.cs2, omega_s, omega_b, coll.omega_high,
+        )
+    else
+        @inbounds _cumulant_d3q27_relax(
+            f_loc, u_eq[1], u_eq[2], u_eq[3], rho,
+            pi_dev, lat.cs2, omega_s, omega_b, coll.omega_high,
+        )
+    end
+
+    if !has_forcing(forcing)
+        return f_post
+    else
+        # Exact central-moment momentum shift from u_eq -> u + 0.5 F/rho (EDM consistency)
+        u_shift = u + (FT(0.5) / max(rho, eps(FT))) * F
+        pi_shift = compute_stress_deviator(
+            rho, u_shift, p, B, B0, inv_mu0, lat.cs2, Val(D), Val(HasMHD), Val(SplitB0)
+        )
+        return SVector{Q, FT}(
+            ntuple(Val(Q)) do i
+                @inbounds f_post[i] + (
+                    equilibrium_hydro(lat, i, rho, u_shift, pi_shift, Val(false)) -
+                    equilibrium_hydro(lat, i, rho, u_eq, pi_dev, Val(false))
+                )
+            end,
+        )
+    end
+end
+
+# ------------------------------------------------------------------------------
+# Entropic KBC & H-theorem ELBM collision
+# ------------------------------------------------------------------------------
+
+@inline function _elbm_alpha(
+        f_loc::SVector{Q, FT},
+        f_eq::SVector{Q, FT},
+        w::SVector{Q, FT},
+        alpha_min::FT,
+        alpha_max::FT,
+    ) where {Q, FT}
+    h0 = zero(FT)
+    delta_sq = zero(FT)
+    alpha_hi = alpha_max
+    @inbounds for i in 1:Q
+        fi = f_loc[i]
+        wi = w[i]
+        (fi > eps(FT) && wi > eps(FT)) || return FT(2)
+        di = f_eq[i] - fi
+        delta_sq += di * di
+        h0 += fi * log(fi / wi)
+        if di < -eps(FT)
+            alpha_hi = min(alpha_hi, (-fi / di) * FT(0.999999))
+        end
+    end
+    delta_sq > eps(FT) * eps(FT) || return FT(2)
+    alpha_hi > one(FT) || return FT(2)
+
+    lo = one(FT)
+    hi = alpha_hi
+    alpha = clamp(FT(2), lo, hi)
+    # Safeguarded Newton-Bisection for H(f + alpha*(f_eq - f)) == H(f)
+    for _ in 1:8
+        gval = -h0
+        gprime = zero(FT)
+        @inbounds for i in 1:Q
+            fi = f_loc[i]
+            wi = w[i]
+            di = f_eq[i] - fi
+            gi = fi + alpha * di
+            gi > eps(FT) || (gval = FT(1e30); break)
+            lv = log(gi / wi)
+            gval += gi * lv
+            gprime += di * (lv + one(FT))
+        end
+        abs(gval) <= FT(1.0e-12) * max(one(FT), abs(h0)) && break
+        if gval < zero(FT)
+            lo = alpha
+        else
+            hi = alpha
+        end
+        cand = abs(gprime) > eps(FT) ? (alpha - gval / gprime) : FT(0.5) * (lo + hi)
+        if !(lo < cand < hi)
+            cand = FT(0.5) * (lo + hi)
+        end
+        alpha = cand
+    end
+    return clamp(alpha, alpha_min, alpha_max)
+end
+
+@inline function collide_cell(
+        coll::EntropicCollision{FT},
+        lat::VelocitySet{D, Q, FT},
+        f_loc::SVector{Q, FT},
+        rho::FT,
+        u::SVector{C, FT},
+        p::FT,
+        B::SVector{C, FT},
+        B0::SVector{C, FT},
+        inv_mu0::FT,
+        F::SVector{C, FT},
+        forcing::AbstractForcing,
+        scheme::AbstractForcingScheme,
+        les::AbstractTurbulenceModel,
+        grad_u::SMatrix{D, C, FT},
+        ::Val{HasMHD},
+        ::Val{SplitB0},
+    ) where {D, Q, C, FT, HasMHD, SplitB0}
+    use_edm = has_forcing(forcing) && scheme isa EDMForcing
+    u_eq = use_edm ? (u - (FT(0.5) / rho) * F) : u
+    pi_dev = compute_stress_deviator(
+        rho, u_eq, p, B, B0, inv_mu0, lat.cs2, Val(D), Val(HasMHD), Val(SplitB0)
+    )
+    f_eq = SVector{Q, FT}(
+        ntuple(Val(Q)) do i
+            equilibrium_hydro(lat, i, rho, u_eq, pi_dev, Val(false))
+        end,
+    )
+
+    tau_eff = _effective_tau(les, coll.tau, rho, lat, f_loc, f_eq)
+    beta = FT(0.5) / tau_eff
+
+    f_col = if coll.mode === :kbc
+        # Split non-equilibrium into 2nd-order Hermite stress Δs and higher-order Δh
+        df = f_loc - f_eq
+        pi1 = ntuple(Val(D)) do α
+            ntuple(Val(D)) do β
+                acc = zero(FT)
+                @inbounds for i in 1:Q
+                    acc = @_fma(hermite2(lat, i, α, β), df[i], acc)
+                end
+                acc
+            end
+        end
+        coeff_h2 = FT(0.5) * lat.inv_cs4
+        ds = SVector{Q, FT}(
+            ntuple(Val(Q)) do i
+                acc = zero(FT)
+                @inbounds for α in 1:D, β in 1:D
+                    acc = @_fma(pi1[α][β], hermite2(lat, i, α, β), acc)
+                end
+                @inbounds lat.w[i] * coeff_h2 * acc
+            end,
+        )
+        dh = df - ds
+        num = zero(FT)
+        den = zero(FT)
+        @inbounds for i in 1:Q
+            inv_feq = one(FT) / max(f_eq[i], FT(1.0e-30))
+            dhi = dh[i]
+            num = @_fma(ds[i] * dhi, inv_feq, num)
+            den = @_fma(dhi * dhi, inv_feq, den)
+        end
+        inv_b = one(FT) / beta
+        gamma_kbc = if den > FT(1.0e-30)
+            g_raw = inv_b - (FT(2) - inv_b) * (num / den)
+            clamp(g_raw, coll.alpha_min, min(coll.alpha_max, FT(1.99) * inv_b))
+        else
+            FT(2)
+        end
+        f_loc - beta * (FT(2) * ds + gamma_kbc * dh)
+    else
+        alpha = _elbm_alpha(f_loc, f_eq, lat.w, coll.alpha_min, coll.alpha_max)
+        f_loc + (alpha * beta) * (f_eq - f_loc)
+    end
+
+    if !has_forcing(forcing)
+        return f_col
+    elseif scheme isa GuoForcing
+        fac = one(FT) - beta
+        return SVector{Q, FT}(
+            ntuple(Val(Q)) do i
+                @inbounds f_col[i] + fac * guo_raw_term(lat, i, u, F)
+            end,
+        )
+    else
+        u_shift = u + (FT(0.5) / rho) * F
+        pi_shift = compute_stress_deviator(
+            rho, u_shift, p, B, B0, inv_mu0, lat.cs2, Val(D), Val(HasMHD), Val(SplitB0)
+        )
+        return SVector{Q, FT}(
+            ntuple(Val(Q)) do i
+                @inbounds f_col[i] + (
+                    equilibrium_hydro(lat, i, rho, u_shift, pi_shift, Val(false)) - f_eq[i]
+                )
+            end,
+        )
+    end
 end
 
 end # module Collisions

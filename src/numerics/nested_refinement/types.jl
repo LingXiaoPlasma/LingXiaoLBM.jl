@@ -379,6 +379,19 @@ function rescale_collision_2to1(c::HRRCollision{FT}) where {FT}
     return HRRCollision(; tau = tau_f, sigma = c.sigma, FT = FT)
 end
 
+function rescale_collision_2to1(c::CumulantCollision{FT}) where {FT}
+    tau_f = FT(0.5) + FT(2) * (c.tau - FT(0.5))
+    tau_b_f = FT(0.5) + FT(2) * (c.tau_bulk - FT(0.5))
+    return CumulantCollision(; tau = tau_f, tau_bulk = tau_b_f, omega_high = c.omega_high, FT = FT)
+end
+
+function rescale_collision_2to1(c::EntropicCollision{FT}) where {FT}
+    tau_f = FT(0.5) + FT(2) * (c.tau - FT(0.5))
+    return EntropicCollision(;
+        tau = tau_f, mode = c.mode, alpha_min = c.alpha_min, alpha_max = c.alpha_max, FT = FT,
+    )
+end
+
 """
     rescale_forcing_2to1(forcing)
 
@@ -389,6 +402,49 @@ rescale_forcing_2to1(f::NoForcing) = f
 
 function rescale_forcing_2to1(f::ConstantBodyForce{C, FT}) where {C, FT}
     return ConstantBodyForce(f.F .* FT(0.5))
+end
+
+function rescale_forcing_2to1(f::AnalyticForcing)
+    return AnalyticForcing(f.fn; scale = f.scale * typeof(f.scale)(0.5), FT = typeof(f.scale))
+end
+
+function rescale_forcing_2to1(
+        f::FieldForcing{D, C, FT},
+        parent_ranges::NTuple{D, UnitRange{Int}},
+        h_c::Int,
+        h_f::Int,
+        N_fine::NTuple{D, Int},
+    ) where {D, C, FT}
+    F_c = Array(f.F)
+    N_tot_f = ntuple(d -> N_fine[d] + 2 * h_f, Val(D))
+    F_f = zeros(FT, N_tot_f..., C)
+    @inbounds for I_f in CartesianIndices(ntuple(d -> (h_f + 1):(h_f + N_fine[d]), Val(D)))
+        c_tup = ntuple(Val(D)) do d
+            h_c + first(parent_ranges[d]) + (I_f[d] - h_f - 1) ÷ 2
+        end
+        for a in 1:C
+            F_f[I_f, a] = F_c[c_tup..., a]
+        end
+    end
+    return FieldForcing(F_f; scale = f.scale * FT(0.5))
+end
+
+"""
+    rescale_source_2to1(source)
+
+Rescale volumetric mass/momentum/energy source model for a `2:1` fine child level
+(`Δt_fine = 0.5 * Δt_coarse` ⇒ `S_lat_fine = 0.5 * S_lat_coarse`).
+"""
+rescale_source_2to1(s::NoSource) = s
+rescale_source_2to1(s::AnalyticSource) =
+    AnalyticSource(s.fn; scale = s.scale * typeof(s.scale)(0.5), FT = typeof(s.scale))
+function rescale_source_2to1(s::ExosphereMassLoading{M, Ch, FT}) where {M, Ch, FT}
+    return ExosphereMassLoading(
+        s.model, s.channels;
+        m_ion = s.m_ion, kB = s.kB, dt_scale = s.dt_scale * FT(0.5),
+        rho_scale = s.rho_scale, u_scale = s.u_scale, E_scale = s.E_scale,
+        species = s.species, scale = s.scale, FT = FT,
+    )
 end
 
 @inline _macro_ncomp(::MacroscopicFields{D, C}) where {D, C} = Val(C)

@@ -34,6 +34,9 @@ end
         u_arr,
         p_arr,
         halo::Int,
+        origin::NTuple{D, FT},
+        dx::FT,
+        t::FT,
         lat::VelocitySet{D, Q, FT},
         coll::AbstractCollisionModel{FT},
         forcing::AbstractForcing,
@@ -45,7 +48,8 @@ end
     I_int = @index(Global, Cartesian)
     I = _offset_ci(I_int, halo)
     _cell_pull_collide_hydro!(
-        f_dst, f_src, rho_arr, u_arr, p_arr, I, lat, coll, forcing, scheme, les, Val(C), solid_mask
+        f_dst, f_src, rho_arr, u_arr, p_arr, I, lat, coll, forcing, scheme, les, Val(C), solid_mask,
+        origin, dx, halo, t,
     )
 end
 
@@ -56,6 +60,9 @@ end
         u_arr,
         p_arr,
         halo::Int,
+        origin::NTuple{D, FT},
+        dx::FT,
+        t::FT,
         lat::VelocitySet{D, Q, FT},
         forcing::AbstractForcing,
         ::Val{C},
@@ -64,7 +71,8 @@ end
     I_int = @index(Global, Cartesian)
     I = _offset_ci(I_int, halo)
     _cell_hrr_pull_moments_hydro!(
-        f_dst, f_src, rho_arr, u_arr, p_arr, I, lat, forcing, Val(C), solid_mask
+        f_dst, f_src, rho_arr, u_arr, p_arr, I, lat, forcing, Val(C), solid_mask,
+        origin, dx, halo, t,
     )
 end
 
@@ -83,6 +91,9 @@ end
         @Const(p_arr),
         @Const(grad_u),
         halo::Int,
+        origin::NTuple{D, FT},
+        dx::FT,
+        t::FT,
         lat::VelocitySet{D, Q, FT},
         coll::AbstractCollisionModel{FT},
         forcing::AbstractForcing,
@@ -94,7 +105,8 @@ end
     I_int = @index(Global, Cartesian)
     I = _offset_ci(I_int, halo)
     _cell_hrr_collide_hydro!(
-        f_dst, rho_arr, u_arr, p_arr, grad_u, I, lat, coll, forcing, scheme, les, Val(C), solid_mask
+        f_dst, rho_arr, u_arr, p_arr, grad_u, I, lat, coll, forcing, scheme, les, Val(C), solid_mask,
+        origin, dx, halo, t,
     )
 end
 
@@ -112,11 +124,13 @@ function step_hydro_ka!(
         scheme::AbstractForcingScheme,
         les::AbstractTurbulenceModel,
         ::Val{C},
-        solid_mask = nothing,
+        solid_mask = nothing;
+        t::FT = zero(FT),
     ) where {D, Q, FT, C}
     k = _hydro_pull_collide_kernel!(backend)
     k(
-        f_dst, f_src, rho_arr, u_arr, p_arr, grid.halo, lat, coll, forcing, scheme, les, Val(C), solid_mask;
+        f_dst, f_src, rho_arr, u_arr, p_arr, grid.halo, grid.origin, grid.dx, t,
+        lat, coll, forcing, scheme, les, Val(C), solid_mask;
         ndrange = grid.N,
     )
     synchronize(backend)
@@ -134,10 +148,14 @@ function hrr_pull_moments_hydro_ka!(
         lat::VelocitySet{D, Q, FT},
         forcing::AbstractForcing,
         ::Val{C},
-        solid_mask = nothing,
+        solid_mask = nothing;
+        t::FT = zero(FT),
     ) where {D, Q, FT, C}
     k = _hrr_pull_moments_kernel!(backend)
-    k(f_dst, f_src, rho_arr, u_arr, p_arr, grid.halo, lat, forcing, Val(C), solid_mask; ndrange = grid.N)
+    k(
+        f_dst, f_src, rho_arr, u_arr, p_arr, grid.halo, grid.origin, grid.dx, t,
+        lat, forcing, Val(C), solid_mask; ndrange = grid.N,
+    )
     synchronize(backend)
     return nothing
 end
@@ -165,11 +183,13 @@ function hrr_collide_hydro_ka!(
         scheme::AbstractForcingScheme,
         les::AbstractTurbulenceModel,
         ::Val{C},
-        solid_mask = nothing,
+        solid_mask = nothing;
+        t::FT = zero(FT),
     ) where {D, Q, FT, C}
     k = _hrr_collide_kernel!(backend)
     k(
-        f_dst, rho_arr, u_arr, p_arr, grad_u, grid.halo, lat, coll, forcing, scheme, les, Val(C), solid_mask;
+        f_dst, rho_arr, u_arr, p_arr, grad_u, grid.halo, grid.origin, grid.dx, t,
+        lat, coll, forcing, scheme, les, Val(C), solid_mask;
         ndrange = grid.N,
     )
     synchronize(backend)

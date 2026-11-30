@@ -2,7 +2,7 @@ module KernelsHydroCPU
 
 using StaticArrays: SMatrix, SVector
 using ..Collisions: AbstractCollisionModel, collide_cell
-using ..Forcing: AbstractForcing, AbstractForcingScheme, eval_body_force
+using ..Forcing: AbstractForcing, AbstractForcingScheme, _resolve_force
 using ..Grids: UniformGrid, interior_range
 using ..Lattices: VelocitySet
 using ..Moments: extract_hydro_moments
@@ -247,12 +247,19 @@ end
         les::AbstractTurbulenceModel,
         ::Val{C},
         solid_mask = nothing,
+        origin::NTuple{D, FT} = ntuple(_ -> zero(FT), Val(D)),
+        dx::FT = one(FT),
+        halo::Int = 1,
+        t::FT = zero(FT),
     ) where {D, Q, C, FT}
     if solid_mask !== nothing && @inbounds(solid_mask[I])
         return nothing
     end
     f_loc = _pull_pop(f_src, lat, I)
-    F_vec = eval_body_force(forcing, Val(C), FT)
+    F_vec = _resolve_force(
+        forcing, I, origin, dx, halo, sum(f_loc), _read_vec(u_arr, I, Val(C), FT),
+        zero(SVector{C, FT}), t, Val(C), FT,
+    )
     rho, u_in = extract_hydro_moments(lat, f_loc, F_vec, forcing)
     p = rho * lat.cs2
 
@@ -296,13 +303,20 @@ end
         forcing::AbstractForcing,
         ::Val{C},
         solid_mask = nothing,
+        origin::NTuple{D, FT} = ntuple(_ -> zero(FT), Val(D)),
+        dx::FT = one(FT),
+        halo::Int = 1,
+        t::FT = zero(FT),
     ) where {D, Q, C, FT}
     if solid_mask !== nothing && @inbounds(solid_mask[I])
         return nothing
     end
     f_loc = _pull_pop(f_src, lat, I)
     _write_pop!(f_dst, I, f_loc)
-    F_vec = eval_body_force(forcing, Val(C), FT)
+    F_vec = _resolve_force(
+        forcing, I, origin, dx, halo, sum(f_loc), _read_vec(u_arr, I, Val(C), FT),
+        zero(SVector{C, FT}), t, Val(C), FT,
+    )
     rho, u_in = extract_hydro_moments(lat, f_loc, F_vec, forcing)
     _write_scalar!(rho_arr, I, rho)
     _write_scalar!(p_arr, I, rho * lat.cs2)
@@ -334,6 +348,10 @@ end
         les::AbstractTurbulenceModel,
         ::Val{C},
         solid_mask = nothing,
+        origin::NTuple{D, FT} = ntuple(_ -> zero(FT), Val(D)),
+        dx::FT = one(FT),
+        halo::Int = 1,
+        t::FT = zero(FT),
     ) where {D, Q, C, FT}
     if solid_mask !== nothing && @inbounds(solid_mask[I])
         return nothing
@@ -343,7 +361,7 @@ end
     u_full = _read_vec(u_arr, I, Val(C), FT)
     p = _read_scalar(p_arr, I)
     g_u = _read_grad_u(grad_u, I, Val(D), Val(C), FT)
-    F_vec = eval_body_force(forcing, Val(C), FT)
+    F_vec = _resolve_force(forcing, I, origin, dx, halo, rho, u_full, zero(SVector{C, FT}), t, Val(C), FT)
     z_vec = zero(SVector{C, FT})
 
     f_star = collide_cell(
@@ -385,12 +403,17 @@ function step_hydro_cpu!(
         scheme::AbstractForcingScheme,
         les::AbstractTurbulenceModel,
         vc::Val{C},
-        solid_mask = nothing,
+        solid_mask = nothing;
+        t::FT = zero(FT),
     ) where {Q, FT, C}
     xr = interior_range(grid, 1)
+    bufs = (f_dst, f_src, rho_arr, u_arr, p_arr, solid_mask)
+    cfg = (lat, coll, forcing, scheme, les, grid.origin, grid.dx, grid.halo, t)
     @_cpu_batch for ix in xr
         _cell_pull_collide_hydro!(
-            f_dst, f_src, rho_arr, u_arr, p_arr, CartesianIndex(ix), lat, coll, forcing, scheme, les, vc, solid_mask
+            bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], CartesianIndex(ix),
+            cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], vc,
+            bufs[6], cfg[6], cfg[7], cfg[8], cfg[9],
         )
     end
     return nothing
@@ -409,14 +432,19 @@ function step_hydro_cpu!(
         scheme::AbstractForcingScheme,
         les::AbstractTurbulenceModel,
         vc::Val{C},
-        solid_mask = nothing,
+        solid_mask = nothing;
+        t::FT = zero(FT),
     ) where {Q, FT, C}
     xr = interior_range(grid, 1)
     yr = interior_range(grid, 2)
+    bufs = (f_dst, f_src, rho_arr, u_arr, p_arr, solid_mask)
+    cfg = (lat, coll, forcing, scheme, les, grid.origin, grid.dx, grid.halo, t)
     @_cpu_batch for iy in yr
         for ix in xr
             _cell_pull_collide_hydro!(
-                f_dst, f_src, rho_arr, u_arr, p_arr, CartesianIndex(ix, iy), lat, coll, forcing, scheme, les, vc, solid_mask
+                bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], CartesianIndex(ix, iy),
+                cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], vc,
+                bufs[6], cfg[6], cfg[7], cfg[8], cfg[9],
             )
         end
     end
@@ -436,18 +464,23 @@ function step_hydro_cpu!(
         scheme::AbstractForcingScheme,
         les::AbstractTurbulenceModel,
         vc::Val{C},
-        solid_mask = nothing,
+        solid_mask = nothing;
+        t::FT = zero(FT),
     ) where {Q, FT, C}
     xr = interior_range(grid, 1)
     Ny = grid.N[2]
     Nz = grid.N[3]
     h = grid.halo
+    bufs = (f_dst, f_src, rho_arr, u_arr, p_arr, solid_mask)
+    cfg = (lat, coll, forcing, scheme, les, grid.origin, grid.dx, h, t)
     @_cpu_batch for lin_yz in 1:(Ny * Nz)
         iy = h + mod1(lin_yz, Ny)
         iz = h + fld1(lin_yz, Ny)
         for ix in xr
             _cell_pull_collide_hydro!(
-                f_dst, f_src, rho_arr, u_arr, p_arr, CartesianIndex(ix, iy, iz), lat, coll, forcing, scheme, les, vc, solid_mask
+                bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], CartesianIndex(ix, iy, iz),
+                cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], vc,
+                bufs[6], cfg[6], cfg[7], cfg[8], cfg[9],
             )
         end
     end
@@ -464,12 +497,16 @@ function hrr_pull_moments_hydro_cpu!(
         lat::VelocitySet{1, Q, FT},
         forcing::AbstractForcing,
         vc::Val{C},
-        solid_mask = nothing,
+        solid_mask = nothing;
+        t::FT = zero(FT),
     ) where {Q, FT, C}
     xr = interior_range(grid, 1)
+    bufs = (f_dst, f_src, rho_arr, u_arr, p_arr, solid_mask)
+    cfg = (lat, forcing, grid.origin, grid.dx, grid.halo, t)
     @_cpu_batch for ix in xr
         _cell_hrr_pull_moments_hydro!(
-            f_dst, f_src, rho_arr, u_arr, p_arr, CartesianIndex(ix), lat, forcing, vc, solid_mask
+            bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], CartesianIndex(ix),
+            cfg[1], cfg[2], vc, bufs[6], cfg[3], cfg[4], cfg[5], cfg[6],
         )
     end
     return nothing
@@ -485,14 +522,18 @@ function hrr_pull_moments_hydro_cpu!(
         lat::VelocitySet{2, Q, FT},
         forcing::AbstractForcing,
         vc::Val{C},
-        solid_mask = nothing,
+        solid_mask = nothing;
+        t::FT = zero(FT),
     ) where {Q, FT, C}
     xr = interior_range(grid, 1)
     yr = interior_range(grid, 2)
+    bufs = (f_dst, f_src, rho_arr, u_arr, p_arr, solid_mask)
+    cfg = (lat, forcing, grid.origin, grid.dx, grid.halo, t)
     @_cpu_batch for iy in yr
         for ix in xr
             _cell_hrr_pull_moments_hydro!(
-                f_dst, f_src, rho_arr, u_arr, p_arr, CartesianIndex(ix, iy), lat, forcing, vc, solid_mask
+                bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], CartesianIndex(ix, iy),
+                cfg[1], cfg[2], vc, bufs[6], cfg[3], cfg[4], cfg[5], cfg[6],
             )
         end
     end
@@ -509,18 +550,22 @@ function hrr_pull_moments_hydro_cpu!(
         lat::VelocitySet{3, Q, FT},
         forcing::AbstractForcing,
         vc::Val{C},
-        solid_mask = nothing,
+        solid_mask = nothing;
+        t::FT = zero(FT),
     ) where {Q, FT, C}
     xr = interior_range(grid, 1)
     Ny = grid.N[2]
     Nz = grid.N[3]
     h = grid.halo
+    bufs = (f_dst, f_src, rho_arr, u_arr, p_arr, solid_mask)
+    cfg = (lat, forcing, grid.origin, grid.dx, h, t)
     @_cpu_batch for lin_yz in 1:(Ny * Nz)
         iy = h + mod1(lin_yz, Ny)
         iz = h + fld1(lin_yz, Ny)
         for ix in xr
             _cell_hrr_pull_moments_hydro!(
-                f_dst, f_src, rho_arr, u_arr, p_arr, CartesianIndex(ix, iy, iz), lat, forcing, vc, solid_mask
+                bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], CartesianIndex(ix, iy, iz),
+                cfg[1], cfg[2], vc, bufs[6], cfg[3], cfg[4], cfg[5], cfg[6],
             )
         end
     end
@@ -580,12 +625,17 @@ function hrr_collide_hydro_cpu!(
         scheme::AbstractForcingScheme,
         les::AbstractTurbulenceModel,
         vc::Val{C},
-        solid_mask = nothing,
+        solid_mask = nothing;
+        t::FT = zero(FT),
     ) where {Q, FT, C}
     xr = interior_range(grid, 1)
+    bufs = (f_dst, rho_arr, u_arr, p_arr, grad_u, solid_mask)
+    cfg = (lat, coll, forcing, scheme, les, grid.origin, grid.dx, grid.halo, t)
     @_cpu_batch for ix in xr
         _cell_hrr_collide_hydro!(
-            f_dst, rho_arr, u_arr, p_arr, grad_u, CartesianIndex(ix), lat, coll, forcing, scheme, les, vc, solid_mask
+            bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], CartesianIndex(ix),
+            cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], vc,
+            bufs[6], cfg[6], cfg[7], cfg[8], cfg[9],
         )
     end
     return nothing
@@ -604,14 +654,19 @@ function hrr_collide_hydro_cpu!(
         scheme::AbstractForcingScheme,
         les::AbstractTurbulenceModel,
         vc::Val{C},
-        solid_mask = nothing,
+        solid_mask = nothing;
+        t::FT = zero(FT),
     ) where {Q, FT, C}
     xr = interior_range(grid, 1)
     yr = interior_range(grid, 2)
+    bufs = (f_dst, rho_arr, u_arr, p_arr, grad_u, solid_mask)
+    cfg = (lat, coll, forcing, scheme, les, grid.origin, grid.dx, grid.halo, t)
     @_cpu_batch for iy in yr
         for ix in xr
             _cell_hrr_collide_hydro!(
-                f_dst, rho_arr, u_arr, p_arr, grad_u, CartesianIndex(ix, iy), lat, coll, forcing, scheme, les, vc, solid_mask
+                bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], CartesianIndex(ix, iy),
+                cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], vc,
+                bufs[6], cfg[6], cfg[7], cfg[8], cfg[9],
             )
         end
     end
@@ -631,18 +686,23 @@ function hrr_collide_hydro_cpu!(
         scheme::AbstractForcingScheme,
         les::AbstractTurbulenceModel,
         vc::Val{C},
-        solid_mask = nothing,
+        solid_mask = nothing;
+        t::FT = zero(FT),
     ) where {Q, FT, C}
     xr = interior_range(grid, 1)
     Ny = grid.N[2]
     Nz = grid.N[3]
     h = grid.halo
+    bufs = (f_dst, rho_arr, u_arr, p_arr, grad_u, solid_mask)
+    cfg = (lat, coll, forcing, scheme, les, grid.origin, grid.dx, h, t)
     @_cpu_batch for lin_yz in 1:(Ny * Nz)
         iy = h + mod1(lin_yz, Ny)
         iz = h + fld1(lin_yz, Ny)
         for ix in xr
             _cell_hrr_collide_hydro!(
-                f_dst, rho_arr, u_arr, p_arr, grad_u, CartesianIndex(ix, iy, iz), lat, coll, forcing, scheme, les, vc, solid_mask
+                bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], CartesianIndex(ix, iy, iz),
+                cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], vc,
+                bufs[6], cfg[6], cfg[7], cfg[8], cfg[9],
             )
         end
     end

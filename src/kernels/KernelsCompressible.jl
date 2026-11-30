@@ -12,7 +12,7 @@ using ..Collisions:
 using ..CompressibleConfig: CompressibleParams
 using ..CubicDefect: _shift_axis_ci, compute_cubic_defect_tensor
 using ..Equilibrium: compute_hall_drift, compute_transverse_flux
-using ..Forcing: AbstractForcing, eval_body_force
+using ..Forcing: AbstractForcing, _resolve_force
 using ..ShockSensor: evaluate_filter_weight, evaluate_shock_sensor
 using ..Grids: UniformGrid, interior_range
 using ..KernelsHydroCPU:

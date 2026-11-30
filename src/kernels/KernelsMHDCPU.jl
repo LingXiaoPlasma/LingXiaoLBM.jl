@@ -8,7 +8,7 @@ using ..Collisions:
     collide_transverse,
     needs_grad_u
 using ..Equilibrium: compute_hall_drift, compute_transverse_flux
-using ..Forcing: AbstractForcing, AbstractForcingScheme, eval_body_force
+using ..Forcing: AbstractForcing, AbstractForcingScheme, _resolve_force
 using ..Grids: UniformGrid, interior_range
 using ..KernelsHydroCPU:
     _fd_grad_u,
@@ -129,12 +129,17 @@ end
         glm_ch2::FT = lat_m.cs2,
         d_psi_half::FT = one(FT),
         vglm::Val{HasGLM} = Val(false),
+        origin::NTuple{D, FT} = ntuple(_ -> zero(FT), Val(D)),
+        dx::FT = one(FT),
+        halo::Int = 1,
+        t::FT = zero(FT),
     ) where {D, Q, Qt, Qm, C, FT, HasMHD, SplitB0, HasGLM}
     if solid_mask !== nothing && @inbounds(solid_mask[I])
         return nothing
     end
     f_loc = _pull_pop(f_src, lat, I)
-    F_vec = eval_body_force(forcing, vc, FT)
+    B_prev = HasMHD ? _read_vec(B_arr, I, vc, FT) : zero(SVector{C, FT})
+    F_vec = _resolve_force(forcing, I, origin, dx, halo, sum(f_loc), _read_vec(u_arr, I, vc, FT), B_prev, t, vc, FT)
     rho, u_in = extract_hydro_moments(lat, f_loc, F_vec, forcing)
     p = rho * lat.cs2
 
@@ -251,13 +256,18 @@ end
         psi_arr = nothing,
         d_psi_half::FT = one(FT),
         vglm::Val{HasGLM} = Val(false),
+        origin::NTuple{D, FT} = ntuple(_ -> zero(FT), Val(D)),
+        dx::FT = one(FT),
+        halo::Int = 1,
+        t::FT = zero(FT),
     ) where {D, Q, Qt, Qm, C, FT, HasMHD, HasGLM}
     if solid_mask !== nothing && @inbounds(solid_mask[I])
         return nothing
     end
     f_loc = _pull_pop(f_src, lat, I)
     _write_pop!(f_dst, I, f_loc)
-    F_vec = eval_body_force(forcing, vc, FT)
+    B_prev = HasMHD ? _read_vec(B_arr, I, vc, FT) : zero(SVector{C, FT})
+    F_vec = _resolve_force(forcing, I, origin, dx, halo, sum(f_loc), _read_vec(u_arr, I, vc, FT), B_prev, t, vc, FT)
     rho, u_in = extract_hydro_moments(lat, f_loc, F_vec, forcing)
 
     phi1_loc = (C - D >= 1 && phi1_src !== nothing) ? _pull_pop(phi1_src, lat_t, I) :
@@ -333,6 +343,10 @@ end
         glm_ch2::FT = lat_m.cs2,
         d_psi_half::FT = one(FT),
         vglm::Val{HasGLM} = Val(false),
+        origin::NTuple{D, FT} = ntuple(_ -> zero(FT), Val(D)),
+        dx::FT = one(FT),
+        halo::Int = 1,
+        t::FT = zero(FT),
     ) where {D, Q, Qt, Qm, C, FT, HasMHD, SplitB0, HasGLM}
     if solid_mask !== nothing && @inbounds(solid_mask[I])
         return nothing
@@ -344,7 +358,7 @@ end
     B_evol = HasMHD ? _read_vec(B_arr, I, vc, FT) : zero(SVector{C, FT})
     B0_vec = (HasMHD && SplitB0) ? _read_vec(B0_arr, I, vc, FT) : zero(SVector{C, FT})
     g_u = needs_grad_u(coll) ? _read_grad_u(grad_u, I, Val(D), vc, FT) : zero(SMatrix{D, C, FT})
-    F_vec = eval_body_force(forcing, vc, FT)
+    F_vec = _resolve_force(forcing, I, origin, dx, halo, rho, u_full, B_evol, t, vc, FT)
 
     f_star = collide_cell(
         coll, lat, f_loc, rho, u_full, p, B_evol, B0_vec, inv_mu0, F_vec, forcing, scheme, les,
@@ -446,12 +460,13 @@ function step_mhd_cpu!(
         tau_psi::FT = one(FT),
         glm_ch2::FT = lat_m.cs2,
         d_psi_half::FT = one(FT),
-        ::Val{HasGLM} = Val(false),
+        ::Val{HasGLM} = Val(false);
+        t::FT = zero(FT),
     ) where {Q, Qt, Qm, FT, C, HasMHD, SplitB0, HasGLM}
     xr = interior_range(grid, 1)
     mcfg = Val{(C, HasMHD, SplitB0, HasGLM)}()
     bufs = (f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, solid_mask, psi_arr)
-    cfg = (lat, lat_t, lat_m, coll, tau_g, inv_mu0, forcing, scheme, les, tau_psi, glm_ch2, d_psi_half)
+    cfg = (lat, lat_t, lat_m, coll, tau_g, inv_mu0, forcing, scheme, les, tau_psi, glm_ch2, d_psi_half, grid.origin, grid.dx, grid.halo, t)
     @_cpu_batch for ix in xr
         vc, vmhd, vsplit, vglm = _unwrap_mcfg(mcfg)
         _cell_pull_collide_mhd!(
@@ -459,6 +474,7 @@ function step_mhd_cpu!(
             bufs[9], bufs[10], bufs[11], bufs[12], bufs[13], CartesianIndex(ix),
             cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], cfg[6], cfg[7], cfg[8], cfg[9],
             vc, vmhd, vsplit, bufs[14], zero(FT), bufs[15], cfg[10], cfg[11], cfg[12], vglm,
+            cfg[13], cfg[14], cfg[15], cfg[16],
         )
     end
     return nothing
@@ -496,13 +512,14 @@ function step_mhd_cpu!(
         tau_psi::FT = one(FT),
         glm_ch2::FT = lat_m.cs2,
         d_psi_half::FT = one(FT),
-        ::Val{HasGLM} = Val(false),
+        ::Val{HasGLM} = Val(false);
+        t::FT = zero(FT),
     ) where {Q, Qt, Qm, FT, C, HasMHD, SplitB0, HasGLM}
     xr = interior_range(grid, 1)
     yr = interior_range(grid, 2)
     mcfg = Val{(C, HasMHD, SplitB0, HasGLM)}()
     bufs = (f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, solid_mask, psi_arr)
-    cfg = (lat, lat_t, lat_m, coll, tau_g, inv_mu0, forcing, scheme, les, tau_psi, glm_ch2, d_psi_half)
+    cfg = (lat, lat_t, lat_m, coll, tau_g, inv_mu0, forcing, scheme, les, tau_psi, glm_ch2, d_psi_half, grid.origin, grid.dx, grid.halo, t)
     @_cpu_batch for iy in yr
         vc, vmhd, vsplit, vglm = _unwrap_mcfg(mcfg)
         for ix in xr
@@ -511,6 +528,7 @@ function step_mhd_cpu!(
                 bufs[9], bufs[10], bufs[11], bufs[12], bufs[13], CartesianIndex(ix, iy),
                 cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], cfg[6], cfg[7], cfg[8], cfg[9],
                 vc, vmhd, vsplit, bufs[14], zero(FT), bufs[15], cfg[10], cfg[11], cfg[12], vglm,
+                cfg[13], cfg[14], cfg[15], cfg[16],
             )
         end
     end
@@ -549,7 +567,8 @@ function step_mhd_cpu!(
         tau_psi::FT = one(FT),
         glm_ch2::FT = lat_m.cs2,
         d_psi_half::FT = one(FT),
-        ::Val{HasGLM} = Val(false),
+        ::Val{HasGLM} = Val(false);
+        t::FT = zero(FT),
     ) where {Q, Qt, Qm, FT, C, HasMHD, SplitB0, HasGLM}
     xr = interior_range(grid, 1)
     Ny = grid.N[2]
@@ -557,7 +576,7 @@ function step_mhd_cpu!(
     h = grid.halo
     mcfg = Val{(C, HasMHD, SplitB0, HasGLM)}()
     bufs = (f_dst, f_src, g_dst, g_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, solid_mask, psi_arr)
-    cfg = (lat, lat_m, coll, tau_g, inv_mu0, forcing, scheme, les, tau_psi, glm_ch2, d_psi_half)
+    cfg = (lat, lat_m, coll, tau_g, inv_mu0, forcing, scheme, les, tau_psi, glm_ch2, d_psi_half, grid.origin, grid.dx, h, t)
     @_cpu_batch for lin_yz in 1:nyz
         vc, vmhd, vsplit, vglm = _unwrap_mcfg(mcfg)
         iy = h + mod1(lin_yz, Ny)
@@ -568,6 +587,7 @@ function step_mhd_cpu!(
                 bufs[5], bufs[6], bufs[7], bufs[8], bufs[9], CartesianIndex(ix, iy, iz),
                 cfg[1], cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], cfg[6], cfg[7], cfg[8],
                 vc, vmhd, vsplit, bufs[10], zero(FT), bufs[11], cfg[9], cfg[10], cfg[11], vglm,
+                cfg[12], cfg[13], cfg[14], cfg[15],
             )
         end
     end
@@ -597,18 +617,20 @@ function hrr_pull_moments_mhd_cpu!(
         solid_mask = nothing,
         psi_arr = nothing,
         d_psi_half::FT = one(FT),
-        ::Val{HasGLM} = Val(false),
+        ::Val{HasGLM} = Val(false);
+        t::FT = zero(FT),
     ) where {Q, Qt, Qm, FT, C, HasMHD, HasGLM}
     xr = interior_range(grid, 1)
     pmcfg = Val{(C, HasMHD, HasGLM)}()
     bufs = (f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src, rho_arr, u_arr, p_arr, B_arr, solid_mask, psi_arr)
-    cfg = (lat, lat_t, lat_m, forcing, d_psi_half)
+    cfg = (lat, lat_t, lat_m, forcing, d_psi_half, grid.origin, grid.dx, grid.halo, t)
     @_cpu_batch for ix in xr
         vc_, vmhd_, vglm = _unwrap_pmcfg(pmcfg)
         _cell_hrr_pull_moments_mhd!(
             bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8],
             bufs[9], bufs[10], bufs[11], bufs[12], CartesianIndex(ix),
             cfg[1], cfg[2], cfg[3], cfg[4], vc_, vmhd_, bufs[13], bufs[14], cfg[5], vglm,
+            cfg[6], cfg[7], cfg[8], cfg[9],
         )
     end
     return nothing
@@ -637,13 +659,14 @@ function hrr_pull_moments_mhd_cpu!(
         solid_mask = nothing,
         psi_arr = nothing,
         d_psi_half::FT = one(FT),
-        ::Val{HasGLM} = Val(false),
+        ::Val{HasGLM} = Val(false);
+        t::FT = zero(FT),
     ) where {Q, Qt, Qm, FT, C, HasMHD, HasGLM}
     xr = interior_range(grid, 1)
     yr = interior_range(grid, 2)
     pmcfg = Val{(C, HasMHD, HasGLM)}()
     bufs = (f_dst, f_src, phi1_dst, phi1_src, phi2_dst, phi2_src, g_dst, g_src, rho_arr, u_arr, p_arr, B_arr, solid_mask, psi_arr)
-    cfg = (lat, lat_t, lat_m, forcing, d_psi_half)
+    cfg = (lat, lat_t, lat_m, forcing, d_psi_half, grid.origin, grid.dx, grid.halo, t)
     @_cpu_batch for iy in yr
         vc_, vmhd_, vglm = _unwrap_pmcfg(pmcfg)
         for ix in xr
@@ -651,6 +674,7 @@ function hrr_pull_moments_mhd_cpu!(
                 bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8],
                 bufs[9], bufs[10], bufs[11], bufs[12], CartesianIndex(ix, iy),
                 cfg[1], cfg[2], cfg[3], cfg[4], vc_, vmhd_, bufs[13], bufs[14], cfg[5], vglm,
+                cfg[6], cfg[7], cfg[8], cfg[9],
             )
         end
     end
@@ -680,7 +704,8 @@ function hrr_pull_moments_mhd_cpu!(
         solid_mask = nothing,
         psi_arr = nothing,
         d_psi_half::FT = one(FT),
-        ::Val{HasGLM} = Val(false),
+        ::Val{HasGLM} = Val(false);
+        t::FT = zero(FT),
     ) where {Q, Qt, Qm, FT, C, HasMHD, HasGLM}
     xr = interior_range(grid, 1)
     Ny = grid.N[2]
@@ -688,7 +713,7 @@ function hrr_pull_moments_mhd_cpu!(
     h = grid.halo
     pmcfg = Val{(C, HasMHD, HasGLM)}()
     bufs = (f_dst, f_src, g_dst, g_src, rho_arr, u_arr, p_arr, B_arr, solid_mask, psi_arr)
-    cfg = (lat, lat_m, forcing, d_psi_half)
+    cfg = (lat, lat_m, forcing, d_psi_half, grid.origin, grid.dx, h, t)
     @_cpu_batch for lin_yz in 1:(Ny * Nz)
         vc_, vmhd_, vglm = _unwrap_pmcfg(pmcfg)
         iy = h + mod1(lin_yz, Ny)
@@ -698,6 +723,7 @@ function hrr_pull_moments_mhd_cpu!(
                 bufs[1], bufs[2], nothing, nothing, nothing, nothing, bufs[3], bufs[4],
                 bufs[5], bufs[6], bufs[7], bufs[8], CartesianIndex(ix, iy, iz),
                 cfg[1], cfg[1], cfg[2], cfg[3], vc_, vmhd_, bufs[9], bufs[10], cfg[4], vglm,
+                cfg[5], cfg[6], cfg[7], cfg[8],
             )
         end
     end
@@ -734,18 +760,20 @@ function hrr_collide_mhd_cpu!(
         tau_psi::FT = one(FT),
         glm_ch2::FT = lat_m.cs2,
         d_psi_half::FT = one(FT),
-        ::Val{HasGLM} = Val(false),
+        ::Val{HasGLM} = Val(false);
+        t::FT = zero(FT),
     ) where {Q, Qt, Qm, FT, C, HasMHD, SplitB0, HasGLM}
     xr = interior_range(grid, 1)
     mcfg = Val{(C, HasMHD, SplitB0, HasGLM)}()
     bufs = (f_dst, phi1_dst, phi2_dst, g_dst, rho_arr, u_arr, p_arr, B_arr, B0_arr, grad_u, solid_mask, psi_arr)
-    cfg = (lat, lat_t, lat_m, coll, tau_g, inv_mu0, forcing, scheme, les, hall_di, tau_psi, glm_ch2, d_psi_half)
+    cfg = (lat, lat_t, lat_m, coll, tau_g, inv_mu0, forcing, scheme, les, hall_di, tau_psi, glm_ch2, d_psi_half, grid.origin, grid.dx, grid.halo, t)
     @_cpu_batch for ix in xr
         vc, vmhd, vsplit, vglm = _unwrap_mcfg(mcfg)
         _cell_hrr_collide_mhd!(
             bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8], bufs[9], bufs[10],
             CartesianIndex(ix), cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], cfg[6], cfg[7], cfg[8], cfg[9],
             vc, vmhd, vsplit, bufs[11], cfg[10], bufs[12], cfg[11], cfg[12], cfg[13], vglm,
+            cfg[14], cfg[15], cfg[16], cfg[17],
         )
     end
     return nothing
@@ -781,13 +809,14 @@ function hrr_collide_mhd_cpu!(
         tau_psi::FT = one(FT),
         glm_ch2::FT = lat_m.cs2,
         d_psi_half::FT = one(FT),
-        ::Val{HasGLM} = Val(false),
+        ::Val{HasGLM} = Val(false);
+        t::FT = zero(FT),
     ) where {Q, Qt, Qm, FT, C, HasMHD, SplitB0, HasGLM}
     xr = interior_range(grid, 1)
     yr = interior_range(grid, 2)
     mcfg = Val{(C, HasMHD, SplitB0, HasGLM)}()
     bufs = (f_dst, phi1_dst, phi2_dst, g_dst, rho_arr, u_arr, p_arr, B_arr, B0_arr, grad_u, solid_mask, psi_arr)
-    cfg = (lat, lat_t, lat_m, coll, tau_g, inv_mu0, forcing, scheme, les, hall_di, tau_psi, glm_ch2, d_psi_half)
+    cfg = (lat, lat_t, lat_m, coll, tau_g, inv_mu0, forcing, scheme, les, hall_di, tau_psi, glm_ch2, d_psi_half, grid.origin, grid.dx, grid.halo, t)
     @_cpu_batch for iy in yr
         vc, vmhd, vsplit, vglm = _unwrap_mcfg(mcfg)
         for ix in xr
@@ -795,6 +824,7 @@ function hrr_collide_mhd_cpu!(
                 bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8], bufs[9], bufs[10],
                 CartesianIndex(ix, iy), cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], cfg[6], cfg[7], cfg[8], cfg[9],
                 vc, vmhd, vsplit, bufs[11], cfg[10], bufs[12], cfg[11], cfg[12], cfg[13], vglm,
+                cfg[14], cfg[15], cfg[16], cfg[17],
             )
         end
     end
@@ -831,7 +861,8 @@ function hrr_collide_mhd_cpu!(
         tau_psi::FT = one(FT),
         glm_ch2::FT = lat_m.cs2,
         d_psi_half::FT = one(FT),
-        ::Val{HasGLM} = Val(false),
+        ::Val{HasGLM} = Val(false);
+        t::FT = zero(FT),
     ) where {Q, Qt, Qm, FT, C, HasMHD, SplitB0, HasGLM}
     xr = interior_range(grid, 1)
     Ny = grid.N[2]
@@ -839,7 +870,7 @@ function hrr_collide_mhd_cpu!(
     h = grid.halo
     mcfg = Val{(C, HasMHD, SplitB0, HasGLM)}()
     bufs = (f_dst, g_dst, rho_arr, u_arr, p_arr, B_arr, B0_arr, grad_u, solid_mask, psi_arr)
-    cfg = (lat, lat_m, coll, tau_g, inv_mu0, forcing, scheme, les, hall_di, tau_psi, glm_ch2, d_psi_half)
+    cfg = (lat, lat_m, coll, tau_g, inv_mu0, forcing, scheme, les, hall_di, tau_psi, glm_ch2, d_psi_half, grid.origin, grid.dx, h, t)
     @_cpu_batch for lin_yz in 1:nyz
         vc, vmhd, vsplit, vglm = _unwrap_mcfg(mcfg)
         iy = h + mod1(lin_yz, Ny)
@@ -849,6 +880,7 @@ function hrr_collide_mhd_cpu!(
                 bufs[1], nothing, nothing, bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8],
                 CartesianIndex(ix, iy, iz), cfg[1], cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], cfg[6], cfg[7], cfg[8],
                 vc, vmhd, vsplit, bufs[9], cfg[9], bufs[10], cfg[10], cfg[11], cfg[12], vglm,
+                cfg[13], cfg[14], cfg[15], cfg[16],
             )
         end
     end

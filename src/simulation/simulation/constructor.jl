@@ -33,6 +33,7 @@ mutable struct Simulation{
         Coll,
         Force,
         Scheme,
+        Source,
         LES,
         BCs,
         Obs,
@@ -53,6 +54,7 @@ mutable struct Simulation{
     collision::Coll
     forcing::Force
     forcing_scheme::Scheme
+    source::Source
     les::LES
     bcs::BCs
     obstacles::Obs
@@ -150,6 +152,7 @@ function Simulation(
         collision::Union{Nothing, AbstractCollisionModel} = nothing,
         forcing::AbstractForcing = NoForcing(),
         forcing_scheme::AbstractForcingScheme = GuoForcing(),
+        source::AbstractSourceModel = NoSource(),
         les::AbstractTurbulenceModel = NoTurbulenceModel(),
         bcs::Union{Nothing, DomainBoundaries} = nothing,
         obstacles = (),
@@ -842,7 +845,10 @@ function Simulation(
             coll_fine = rescale_collision_2to1(coll)
             tau_f_fine = collision_tau(coll_fine)
             tau_g_fine = mhd ? (FT(0.5) + FT(2) * (tau_g_val - FT(0.5))) : nothing
-            forcing_fine = rescale_forcing_2to1(forcing)
+            forcing_fine = forcing isa FieldForcing ?
+                rescale_forcing_2to1(forcing, p_ranges, grid.halo, grid.halo, N_fine) :
+                rescale_forcing_2to1(forcing)
+            source_fine = rescale_source_2to1(source)
             mu_visc_fine = mu_visc === nothing ? nothing : (FT(2) * FT(mu_visc))
             zeta_visc_fine = FT(2) * FT(zeta_visc)
             tau_psi_fine = tau_psi === nothing ? nothing : (FT(0.5) + FT(2) * (FT(tau_psi) - FT(0.5)))
@@ -877,6 +883,7 @@ function Simulation(
                 collision = coll_fine,
                 forcing = forcing_fine,
                 forcing_scheme = forcing_scheme,
+                source = source_fine,
                 les = les,
                 bcs = bcs_fine,
                 obstacles = obs_p,
@@ -974,6 +981,7 @@ function Simulation(
         typeof(coll),
         typeof(forcing),
         typeof(forcing_scheme),
+        typeof(source),
         typeof(les),
         typeof(bcs_resolved),
         typeof(obs_bundle),
@@ -994,6 +1002,7 @@ function Simulation(
         coll,
         forcing,
         forcing_scheme,
+        source,
         les,
         bcs_resolved,
         obs_bundle,

@@ -5,6 +5,7 @@ using ..Boundaries: InternalRankBoundary, PeriodicBoundary
 using ..Bouzidi: compute_obstacle_force, compute_obstacle_torque
 using ..DistributedDomain: exchange_halos!, global_reduce
 using ..Grids: UniformGrid, interior_ranges
+using ..NestedRefinement: NestedInactiveLevel, NestedLevel, NestedPatchGroup
 using ..SimulationModule: Simulation
 
 export compute_total_mass,
@@ -126,59 +127,86 @@ function _host_B_with_halos(sim::Simulation)
     end
 end
 
-"""
-    compute_total_mass(sim::Simulation{D, C, FT}) -> FT
+@inline _is_covered_cell(::Nothing, ::CartesianIndex) = false
+@inline _is_covered_cell(cov::AbstractArray{Bool}, I::CartesianIndex) = @inbounds cov[I]
 
-Integrate total fluid mass `∫ ρ dV` over all interior fluid cells (`!solid_mask`).
-"""
-function compute_total_mass(sim::Simulation{D, C, FT}) where {D, C, FT}
-    rho = _as_host(sim.state.fields.rho)
-    mask = _solid_host(sim)
-    acc = 0.0
-    for I in CartesianIndices(interior_ranges(sim.grid))
-        _is_solid_cell(mask, I) && continue
-        acc += Float64(_read_s(rho, I))
+function _covered_host_mask(sim::Simulation{D}, multilevel::Bool) where {D}
+    if !multilevel || sim.fine === nothing || sim.fine isa NestedInactiveLevel
+        return nothing
     end
-    if sim.dist !== nothing
-        acc = global_reduce(acc, +, sim.dist.comm)
+    cov = falses(sim.grid.N_tot...)
+    h = sim.grid.halo
+    patches = sim.fine isa NestedPatchGroup ? sim.fine.patches : (sim.fine,)
+    for lvl in patches
+        lvl isa NestedLevel || continue
+        ranges = if lvl.repartition === nothing
+            ntuple(d -> (first(lvl.parent_ranges[d]) + h):(last(lvl.parent_ranges[d]) + h), Val(D))
+        else
+            c_own = lvl.repartition.c_own_global
+            g_pr = lvl.repartition.global_p_ranges
+            off = sim.dist.partition.index_offset
+            ntuple(
+                d -> (max(first(c_own[d]), first(g_pr[d])) - off[d] + h):(min(last(c_own[d]), last(g_pr[d])) - off[d] + h),
+                Val(D),
+            )
+        end
+        if all(r -> first(r) <= last(r), ranges)
+            @inbounds cov[ranges...] .= true
+        end
     end
-    return FT(acc * (Float64(sim.grid.dx)^D))
+    return cov
 end
 
-"""
-    compute_total_momentum(sim::Simulation{D, C, FT}) -> SVector{C, FT}
+@inline function _accum_fine_levels(f, sim::Simulation, acc::T, multilevel::Bool) where {T}
+    if !multilevel || sim.fine === nothing || sim.fine isa NestedInactiveLevel
+        return acc
+    end
+    patches = sim.fine isa NestedPatchGroup ? sim.fine.patches : (sim.fine,)
+    out = acc
+    for lvl in patches
+        lvl isa NestedLevel || continue
+        out = out + f(lvl.sim, true)
+    end
+    return out
+end
 
-Integrate total fluid momentum `∫ ρ u dV` over all interior fluid cells.
-"""
-function compute_total_momentum(sim::Simulation{D, C, FT}) where {D, C, FT}
+function _local_total_mass(sim::Simulation{D, C, FT}, multilevel::Bool) where {D, C, FT}
+    rho = _as_host(sim.state.fields.rho)
+    mask = _solid_host(sim)
+    cov = _covered_host_mask(sim, multilevel)
+    acc = 0.0
+    for I in CartesianIndices(interior_ranges(sim.grid))
+        (_is_solid_cell(mask, I) || _is_covered_cell(cov, I)) && continue
+        acc += Float64(_read_s(rho, I))
+    end
+    val = acc * (Float64(sim.grid.dx)^D)
+    return _accum_fine_levels(_local_total_mass, sim, val, multilevel)
+end
+
+function _local_total_momentum(sim::Simulation{D, C, FT}, multilevel::Bool) where {D, C, FT}
     rho = _as_host(sim.state.fields.rho)
     u = _as_host(sim.state.fields.u)
     mask = _solid_host(sim)
+    cov = _covered_host_mask(sim, multilevel)
     acc = zero(SVector{C, Float64})
     for I in CartesianIndices(interior_ranges(sim.grid))
-        _is_solid_cell(mask, I) && continue
+        (_is_solid_cell(mask, I) || _is_covered_cell(cov, I)) && continue
         r = Float64(_read_s(rho, I))
         uv = SVector{C, Float64}(ntuple(a -> Float64(_read_vc(u, I, a)), Val(C)))
         acc += r * uv
     end
-    if sim.dist !== nothing
-        acc = global_reduce(acc, +, sim.dist.comm)
-    end
-    return SVector{C, FT}(acc * (Float64(sim.grid.dx)^D))
+    val = acc * (Float64(sim.grid.dx)^D)
+    return _accum_fine_levels(_local_total_momentum, sim, val, multilevel)
 end
 
-"""
-    compute_kinetic_energy(sim::Simulation{D, C, FT}) -> FT
-
-Integrate total kinetic energy `∫ 0.5 ρ |u|² dV` over all interior fluid cells.
-"""
-function compute_kinetic_energy(sim::Simulation{D, C, FT}) where {D, C, FT}
+function _local_kinetic_energy(sim::Simulation{D, C, FT}, multilevel::Bool) where {D, C, FT}
     rho = _as_host(sim.state.fields.rho)
     u = _as_host(sim.state.fields.u)
     mask = _solid_host(sim)
+    cov = _covered_host_mask(sim, multilevel)
     acc = 0.0
     for I in CartesianIndices(interior_ranges(sim.grid))
-        _is_solid_cell(mask, I) && continue
+        (_is_solid_cell(mask, I) || _is_covered_cell(cov, I)) && continue
         r = Float64(_read_s(rho, I))
         usq = 0.0
         for a in 1:C
@@ -187,28 +215,19 @@ function compute_kinetic_energy(sim::Simulation{D, C, FT}) where {D, C, FT}
         end
         acc += 0.5 * r * usq
     end
-    if sim.dist !== nothing
-        acc = global_reduce(acc, +, sim.dist.comm)
-    end
-    return FT(acc * (Float64(sim.grid.dx)^D))
+    val = acc * (Float64(sim.grid.dx)^D)
+    return _accum_fine_levels(_local_kinetic_energy, sim, val, multilevel)
 end
 
-"""
-    compute_magnetic_energy(sim::Simulation{D, C, FT, HasMHD, SplitB0}; total_field=true) -> FT
-
-Integrate magnetic energy `∫ |B|² / (2 μ₀) dV` over all interior fluid cells (`0` if `!HasMHD`).
-When `SplitB0 && total_field`, uses total `B = B₀ + B₁`; otherwise uses perturbation `B₁`.
-"""
-function compute_magnetic_energy(
-        sim::Simulation{D, C, FT, HasMHD, SplitB0}; total_field::Bool = true
-    ) where {D, C, FT, HasMHD, SplitB0}
-    HasMHD || return zero(FT)
+function _local_magnetic_energy(sim::Simulation{D, C, FT, HasMHD, SplitB0}, total_field::Bool, multilevel::Bool) where {D, C, FT, HasMHD, SplitB0}
+    HasMHD || return 0.0
     B = _as_host(sim.state.fields.B)
     B0 = (SplitB0 && total_field) ? _as_host(sim.state.fields.B0) : nothing
     mask = _solid_host(sim)
+    cov = _covered_host_mask(sim, multilevel)
     acc = 0.0
     for I in CartesianIndices(interior_ranges(sim.grid))
-        _is_solid_cell(mask, I) && continue
+        (_is_solid_cell(mask, I) || _is_covered_cell(cov, I)) && continue
         bsq = 0.0
         for a in 1:C
             ba = Float64(_read_vc(B, I, a))
@@ -219,75 +238,52 @@ function compute_magnetic_energy(
         end
         acc += 0.5 * Float64(sim.inv_mu0) * bsq
     end
-    if sim.dist !== nothing
-        acc = global_reduce(acc, +, sim.dist.comm)
+    val = acc * (Float64(sim.grid.dx)^D)
+    if multilevel && sim.fine !== nothing && !(sim.fine isa NestedInactiveLevel)
+        patches = sim.fine isa NestedPatchGroup ? sim.fine.patches : (sim.fine,)
+        for lvl in patches
+            lvl isa NestedLevel || continue
+            val += _local_magnetic_energy(lvl.sim, total_field, true)
+        end
     end
-    return FT(acc * (Float64(sim.grid.dx)^D))
+    return val
 end
 
-"""
-    compute_internal_energy(sim::Simulation{D, C, FT}) -> FT
-
-Integrate internal thermal energy `∫ p / (γ - 1) dV` over interior fluid cells for compressible
-runs (returns `0` in isothermal mode).
-"""
-function compute_internal_energy(sim::Simulation{D, C, FT}) where {D, C, FT}
+function _local_internal_energy(sim::Simulation{D, C, FT}, multilevel::Bool) where {D, C, FT}
     cparams = sim.comp_params
-    cparams === nothing && return zero(FT)
+    cparams === nothing && return 0.0
     p = _as_host(sim.state.fields.p)
     mask = _solid_host(sim)
+    cov = _covered_host_mask(sim, multilevel)
     inv_gm1 = 1.0 / Float64(cparams.gamma - one(FT))
     acc = 0.0
     for I in CartesianIndices(interior_ranges(sim.grid))
-        _is_solid_cell(mask, I) && continue
+        (_is_solid_cell(mask, I) || _is_covered_cell(cov, I)) && continue
         acc += Float64(_read_s(p, I)) * inv_gm1
     end
-    if sim.dist !== nothing
-        acc = global_reduce(acc, +, sim.dist.comm)
-    end
-    return FT(acc * (Float64(sim.grid.dx)^D))
+    val = acc * (Float64(sim.grid.dx)^D)
+    return _accum_fine_levels(_local_internal_energy, sim, val, multilevel)
 end
 
-"""
-    compute_total_energy(sim::Simulation{D, C, FT}) -> FT
-
-Integrate total energy over all interior fluid cells (`∫ ρE dV` when compressible, or
-`E_kin + E_mag` in isothermal mode).
-"""
-function compute_total_energy(sim::Simulation{D, C, FT}) where {D, C, FT}
-    if sim.comp_params === nothing
-        return compute_kinetic_energy(sim) + compute_magnetic_energy(sim)
-    end
+function _local_total_energy(sim::Simulation{D, C, FT}, multilevel::Bool) where {D, C, FT}
     Etot = _as_host(sim.state.fields.E_tot)
     mask = _solid_host(sim)
+    cov = _covered_host_mask(sim, multilevel)
     acc = 0.0
     for I in CartesianIndices(interior_ranges(sim.grid))
-        _is_solid_cell(mask, I) && continue
+        (_is_solid_cell(mask, I) || _is_covered_cell(cov, I)) && continue
         acc += Float64(_read_s(Etot, I))
     end
-    if sim.dist !== nothing
-        acc = global_reduce(acc, +, sim.dist.comm)
-    end
-    return FT(acc * (Float64(sim.grid.dx)^D))
+    val = acc * (Float64(sim.grid.dx)^D)
+    return _accum_fine_levels(_local_total_energy, sim, val, multilevel)
 end
 
-"""
-    compute_divergence_B(sim::Simulation{D, C, FT, HasMHD, SplitB0}; total_field=false)
-        -> NamedTuple{(:l2, :linf, :rel_l2), Tuple{FT, FT, FT}}
-
-Compute centered finite-difference `∇ ⋅ B` norms `(l2, linf, rel_l2)` over interior fluid cells
-whose axial neighbors are also fluid. Returns zeros when `!HasMHD`.
-"""
-function compute_divergence_B(
-        sim::Simulation{D, C, FT, HasMHD, SplitB0}; total_field::Bool = false
-    ) where {D, C, FT, HasMHD, SplitB0}
-    if !HasMHD
-        z = zero(FT)
-        return (l2 = z, linf = z, rel_l2 = z)
-    end
+function _local_divB_stats(sim::Simulation{D, C, FT, HasMHD, SplitB0}, total_field::Bool, multilevel::Bool) where {D, C, FT, HasMHD, SplitB0}
+    HasMHD || return (0.0, 0, 0.0, 0.0, 0)
     B = _host_B_with_halos(sim)
     B0 = (SplitB0 && total_field) ? _as_host(sim.state.fields.B0) : nothing
     mask = _solid_host(sim)
+    cov = _covered_host_mask(sim, multilevel)
     inv_2dx = 0.5 / Float64(sim.grid.dx)
 
     sum_div2 = 0.0
@@ -297,7 +293,7 @@ function compute_divergence_B(
     n_b = 0
 
     for I in CartesianIndices(interior_ranges(sim.grid))
-        _is_solid_cell(mask, I) && continue
+        (_is_solid_cell(mask, I) || _is_covered_cell(cov, I)) && continue
         n_b += 1
         for a in 1:C
             ba = Float64(_read_vc(B, I, a))
@@ -333,6 +329,130 @@ function compute_divergence_B(
         sum_div2 += div_b * div_b
         n_div += 1
     end
+
+    if multilevel && sim.fine !== nothing && !(sim.fine isa NestedInactiveLevel)
+        patches = sim.fine isa NestedPatchGroup ? sim.fine.patches : (sim.fine,)
+        for lvl in patches
+            lvl isa NestedLevel || continue
+            s_d2, nd, md, s_b2, nb = _local_divB_stats(lvl.sim, total_field, true)
+            sum_div2 += s_d2
+            n_div += nd
+            max_div = max(max_div, md)
+            sum_b2 += s_b2
+            n_b += nb
+        end
+    end
+    return (sum_div2, n_div, max_div, sum_b2, n_b)
+end
+
+"""
+    compute_total_mass(sim::Simulation{D, C, FT}; multilevel=true) -> FT
+
+Integrate total fluid mass `∫ ρ dV` over all uncovered interior fluid cells (`!solid_mask`).
+"""
+function compute_total_mass(sim::Simulation{D, C, FT}; multilevel::Bool = true) where {D, C, FT}
+    acc = _local_total_mass(sim, multilevel)
+    if sim.dist !== nothing
+        acc = global_reduce(acc, +, sim.dist.comm)
+    end
+    return FT(acc)
+end
+
+"""
+    compute_total_momentum(sim::Simulation{D, C, FT}; multilevel=true) -> SVector{C, FT}
+
+Integrate total fluid momentum `∫ ρ u dV` over all uncovered interior fluid cells.
+"""
+function compute_total_momentum(sim::Simulation{D, C, FT}; multilevel::Bool = true) where {D, C, FT}
+    acc = _local_total_momentum(sim, multilevel)
+    if sim.dist !== nothing
+        acc = global_reduce(acc, +, sim.dist.comm)
+    end
+    return SVector{C, FT}(acc)
+end
+
+"""
+    compute_kinetic_energy(sim::Simulation{D, C, FT}; multilevel=true) -> FT
+
+Integrate total kinetic energy `∫ 0.5 ρ |u|² dV` over all uncovered interior fluid cells.
+"""
+function compute_kinetic_energy(sim::Simulation{D, C, FT}; multilevel::Bool = true) where {D, C, FT}
+    acc = _local_kinetic_energy(sim, multilevel)
+    if sim.dist !== nothing
+        acc = global_reduce(acc, +, sim.dist.comm)
+    end
+    return FT(acc)
+end
+
+"""
+    compute_magnetic_energy(sim::Simulation{D, C, FT, HasMHD, SplitB0}; total_field=true, multilevel=true) -> FT
+
+Integrate magnetic energy `∫ |B|² / (2 μ₀) dV` over all uncovered interior fluid cells (`0` if `!HasMHD`).
+When `SplitB0 && total_field`, uses total `B = B₀ + B₁`; otherwise uses perturbation `B₁`.
+"""
+function compute_magnetic_energy(
+        sim::Simulation{D, C, FT, HasMHD, SplitB0};
+        total_field::Bool = true,
+        multilevel::Bool = true,
+    ) where {D, C, FT, HasMHD, SplitB0}
+    HasMHD || return zero(FT)
+    acc = _local_magnetic_energy(sim, total_field, multilevel)
+    if sim.dist !== nothing
+        acc = global_reduce(acc, +, sim.dist.comm)
+    end
+    return FT(acc)
+end
+
+"""
+    compute_internal_energy(sim::Simulation{D, C, FT}; multilevel=true) -> FT
+
+Integrate internal thermal energy `∫ p / (γ - 1) dV` over uncovered interior fluid cells for
+compressible runs (returns `0` in isothermal mode).
+"""
+function compute_internal_energy(sim::Simulation{D, C, FT}; multilevel::Bool = true) where {D, C, FT}
+    sim.comp_params === nothing && return zero(FT)
+    acc = _local_internal_energy(sim, multilevel)
+    if sim.dist !== nothing
+        acc = global_reduce(acc, +, sim.dist.comm)
+    end
+    return FT(acc)
+end
+
+"""
+    compute_total_energy(sim::Simulation{D, C, FT}; multilevel=true) -> FT
+
+Integrate total energy over all uncovered interior fluid cells (`∫ ρE dV` when compressible, or
+`E_kin + E_mag` in isothermal mode).
+"""
+function compute_total_energy(sim::Simulation{D, C, FT}; multilevel::Bool = true) where {D, C, FT}
+    if sim.comp_params === nothing
+        return compute_kinetic_energy(sim; multilevel = multilevel) +
+            compute_magnetic_energy(sim; multilevel = multilevel)
+    end
+    acc = _local_total_energy(sim, multilevel)
+    if sim.dist !== nothing
+        acc = global_reduce(acc, +, sim.dist.comm)
+    end
+    return FT(acc)
+end
+
+"""
+    compute_divergence_B(sim::Simulation{D, C, FT, HasMHD, SplitB0}; total_field=false, multilevel=true)
+        -> NamedTuple{(:l2, :linf, :rel_l2), Tuple{FT, FT, FT}}
+
+Compute centered finite-difference `∇ ⋅ B` norms `(l2, linf, rel_l2)` over uncovered interior
+fluid cells whose axial neighbors are also fluid. Returns zeros when `!HasMHD`.
+"""
+function compute_divergence_B(
+        sim::Simulation{D, C, FT, HasMHD, SplitB0};
+        total_field::Bool = false,
+        multilevel::Bool = true,
+    ) where {D, C, FT, HasMHD, SplitB0}
+    if !HasMHD
+        z = zero(FT)
+        return (l2 = z, linf = z, rel_l2 = z)
+    end
+    sum_div2, n_div, max_div, sum_b2, n_b = _local_divB_stats(sim, total_field, multilevel)
 
     if sim.dist !== nothing
         comm = sim.dist.comm
