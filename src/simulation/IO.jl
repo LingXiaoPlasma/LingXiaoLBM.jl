@@ -1,12 +1,12 @@
 module SimulationIO
 
 using Adapt: Adapt
-using JLD2: jldopen
+using JLD2: JLD2
 using KernelAbstractions: CPU, KernelAbstractions
 using LingXiaoIO: LingXiaoIO
-using ReadVTK: VTKFile, get_coordinates, get_data, get_point_data
+using ReadVTK: get_coordinates, get_data, get_point_data
 using TimerOutputs: TimerOutput
-using WriteVTK: pvtk_grid, vtk_grid, vtk_save
+using WriteVTK: WriteVTK
 using ..Diagnostics: compute_current_density_field
 using ..DistributedDomain:
     CartesianPartition,
@@ -43,8 +43,6 @@ export VTKFieldData,
     load_checkpoint,
     write_vtk_fields,
     load_vtk_fields
-
-const _IO_PKG = LingXiaoIO
 
 @inline _as_host(a::Array) = a
 @inline _as_host(a::AbstractArray) = Array(a)
@@ -226,12 +224,7 @@ function save_checkpoint(
     out_path = endswith(filepath, ".jld2") ? String(filepath) : String(filepath) * ".jld2"
     if sim.dist === nothing
         d = _pack_sim_dict(sim; metadata = metadata)
-        jldopen(out_path, "w") do f
-            for (k, v) in d
-                f[k] = v
-            end
-        end
-        return out_path
+        return LingXiaoIO.save_checkpoint(out_path, d)
     end
 
     part = sim.dist.partition
@@ -247,23 +240,20 @@ function save_checkpoint(
     stem = out_path[1:(end - 5)]
     shard_path = "$(stem)_rank$(lpad(rk, 4, '0')).jld2"
     d = _pack_sim_dict(sim; metadata = metadata)
-    jldopen(shard_path, "w") do f
-        for (k, v) in d
-            f[k] = v
-        end
-    end
+    LingXiaoIO.save_checkpoint(shard_path, d)
 
     if rk == 0
         meta_dict = metadata === nothing ? copy(sim.metadata) : Dict{String, Any}(metadata)
-        jldopen(out_path, "w") do f
-            f["is_distributed"] = true
-            f["n_ranks"] = nr
-            f["procs"] = part.procs
-            f["global_N"] = part.global_N
-            f["t"] = sim.t
-            f["step"] = sim.step
-            f["meta_dict"] = meta_dict
-        end
+        LingXiaoIO.save_checkpoint(
+            out_path,
+            "is_distributed" => true,
+            "n_ranks" => nr,
+            "procs" => part.procs,
+            "global_N" => part.global_N,
+            "t" => sim.t,
+            "step" => sim.step,
+            "meta_dict" => meta_dict,
+        )
     end
     comm !== nothing && mpi_barrier(comm)
     return out_path
@@ -294,9 +284,7 @@ function load_checkpoint(
         (isfile(String(filepath) * ".jld2") ? String(filepath) * ".jld2" : String(filepath))
     !isfile(in_path) && Base.systemerror(:open, true; extrainfo = "Checkpoint file not found: $in_path")
 
-    data = jldopen(in_path, "r") do f
-        Dict{String, Any}(k => f[k] for k in keys(f))
-    end
+    data = LingXiaoIO.load_checkpoint(in_path)
     is_dist_ckpt = get(data, "is_distributed", false)::Bool
     if !is_dist_ckpt
         if comm !== nothing && comm_size(comm) > 1
@@ -326,9 +314,7 @@ function load_checkpoint(
     shard_path = "$(stem)_rank$(lpad(rk, 4, '0')).jld2"
     !isfile(shard_path) &&
         Base.systemerror(:open, true; extrainfo = "Distributed checkpoint shard not found: $shard_path")
-    shard_data = jldopen(shard_path, "r") do f
-        Dict{String, Any}(k => f[k] for k in keys(f))
-    end
+    shard_data = LingXiaoIO.load_checkpoint(shard_path)
     return _unpack_sim_dict(shard_data, backend; comm = comm, use_ka_on_cpu = use_ka_on_cpu)
 end
 
@@ -691,6 +677,38 @@ function _pack_vtk_int_vec3(arr::Array{FT}, dims3::NTuple{3, Int}, D::Int) where
     return out
 end
 
+function _collect_vtk_field_pairs(
+        sim::Simulation{D, C, FT, HasMHD, SplitB0},
+        ir,
+        dims3,
+        J_vtk,
+    ) where {D, C, FT, HasMHD, SplitB0}
+    fld = sim.state.fields
+    pairs = Pair{String, Any}[
+        "rho" => _pack_vtk_scalar(fld.rho, ir, dims3),
+        "p" => _pack_vtk_scalar(fld.p, ir, dims3),
+        "u" => _pack_vtk_vec3(fld.u, ir, dims3, D, C),
+    ]
+    if sim.comp_params !== nothing
+        push!(pairs, "T" => _pack_vtk_scalar(fld.T, ir, dims3))
+        push!(pairs, "E_tot" => _pack_vtk_scalar(fld.E_tot, ir, dims3))
+    end
+    if HasMHD
+        push!(pairs, "B" => _pack_vtk_vec3(fld.B, ir, dims3, D, C))
+        J_vtk !== nothing && push!(pairs, "J" => J_vtk)
+        if SplitB0
+            push!(pairs, "B0" => _pack_vtk_vec3(fld.B0, ir, dims3, D, C))
+            push!(pairs, "B_tot" => _pack_vtk_vec3_sum(fld.B, fld.B0, ir, dims3, D, C))
+        end
+    end
+    !isempty(fld.psi) && push!(pairs, "psi" => _pack_vtk_scalar(fld.psi, ir, dims3))
+    !isempty(fld.shock_sensor) && push!(pairs, "shock_sensor" => _pack_vtk_scalar(fld.shock_sensor, ir, dims3))
+    sim.obstacles !== nothing && push!(pairs, "solid_mask" => _pack_vtk_scalar(sim.obstacles.solid_mask, ir, dims3))
+    push!(pairs, "time" => Float64(sim.t))
+    push!(pairs, "step" => Float64(sim.step))
+    return pairs
+end
+
 function _write_vtk_single_level(
         sim::Simulation{D, C, FT, HasMHD, SplitB0}, clean_path::AbstractString
     ) where {D, C, FT, HasMHD, SplitB0}
@@ -702,37 +720,9 @@ function _write_vtk_single_level(
         z_pts = D == 3 ? collect(Float64, cc[3]) : [0.0]
         dims3 = (length(x_pts), length(y_pts), length(z_pts))
         ir = interior_ranges(sim.grid)
-
-        vtk = vtk_grid(clean_path, x_pts, y_pts, z_pts)
-        vtk["rho"] = _pack_vtk_scalar(fld.rho, ir, dims3)
-        vtk["p"] = _pack_vtk_scalar(fld.p, ir, dims3)
-        vtk["u"] = _pack_vtk_vec3(fld.u, ir, dims3, D, C)
-
-        if sim.comp_params !== nothing
-            vtk["T"] = _pack_vtk_scalar(fld.T, ir, dims3)
-            vtk["E_tot"] = _pack_vtk_scalar(fld.E_tot, ir, dims3)
-        end
-        if HasMHD
-            vtk["B"] = _pack_vtk_vec3(fld.B, ir, dims3, D, C)
-            J_arr = compute_current_density_field(sim)
-            vtk["J"] = _pack_vtk_int_vec3(J_arr, dims3, D)
-            if SplitB0
-                vtk["B0"] = _pack_vtk_vec3(fld.B0, ir, dims3, D, C)
-                vtk["B_tot"] = _pack_vtk_vec3_sum(fld.B, fld.B0, ir, dims3, D, C)
-            end
-        end
-        if !isempty(fld.psi)
-            vtk["psi"] = _pack_vtk_scalar(fld.psi, ir, dims3)
-        end
-        if !isempty(fld.shock_sensor)
-            vtk["shock_sensor"] = _pack_vtk_scalar(fld.shock_sensor, ir, dims3)
-        end
-        if sim.obstacles !== nothing
-            vtk["solid_mask"] = _pack_vtk_scalar(sim.obstacles.solid_mask, ir, dims3)
-        end
-        vtk["time"] = Float64(sim.t)
-        vtk["step"] = Float64(sim.step)
-        return vtk_save(vtk)
+        J_vtk = HasMHD ? _pack_vtk_int_vec3(compute_current_density_field(sim), dims3, D) : nothing
+        pairs = _collect_vtk_field_pairs(sim, ir, dims3, J_vtk)
+        return LingXiaoIO.write_vtk_rectilinear(String(clean_path), (x_pts, y_pts, z_pts), pairs)
     end
 
     part = sim.dist.partition
@@ -794,17 +784,7 @@ function _write_vtk_single_level(
     end
     comm !== nothing && mpi_barrier(comm)
 
-    vtk = pvtk_grid(clean_path, x_pts, y_pts, z_pts; part = rk + 1, extents = extents, ismain = (rk == 0))
-    vtk["rho"] = _pack_vtk_scalar(fld.rho, loc_ir, dims3)
-    vtk["p"] = _pack_vtk_scalar(fld.p, loc_ir, dims3)
-    vtk["u"] = _pack_vtk_vec3(fld.u, loc_ir, dims3, D, C)
-
-    if sim.comp_params !== nothing
-        vtk["T"] = _pack_vtk_scalar(fld.T, loc_ir, dims3)
-        vtk["E_tot"] = _pack_vtk_scalar(fld.E_tot, loc_ir, dims3)
-    end
-    if HasMHD
-        vtk["B"] = _pack_vtk_vec3(fld.B, loc_ir, dims3, D, C)
+    J_vtk = if HasMHD
         J_int = compute_current_density_field(sim)
         J_pad = zeros(FT, sim.grid.N_tot..., 3)
         ir_base = interior_ranges(sim.grid)
@@ -818,24 +798,19 @@ function _write_vtk_single_level(
                 copyto!(J_pad, _as_host(J_dev))
             end
         end
-        vtk["J"] = _pack_vtk_vec3(J_pad, loc_ir, dims3, D, 3)
-        if SplitB0
-            vtk["B0"] = _pack_vtk_vec3(fld.B0, loc_ir, dims3, D, C)
-            vtk["B_tot"] = _pack_vtk_vec3_sum(fld.B, fld.B0, loc_ir, dims3, D, C)
-        end
+        _pack_vtk_vec3(J_pad, loc_ir, dims3, D, 3)
+    else
+        nothing
     end
-    if !isempty(fld.psi)
-        vtk["psi"] = _pack_vtk_scalar(fld.psi, loc_ir, dims3)
-    end
-    if !isempty(fld.shock_sensor)
-        vtk["shock_sensor"] = _pack_vtk_scalar(fld.shock_sensor, loc_ir, dims3)
-    end
-    if sim.obstacles !== nothing
-        vtk["solid_mask"] = _pack_vtk_scalar(sim.obstacles.solid_mask, loc_ir, dims3)
-    end
-    vtk["time"] = Float64(sim.t)
-    vtk["step"] = Float64(sim.step)
-    written = vtk_save(vtk)
+    pairs = _collect_vtk_field_pairs(sim, loc_ir, dims3, J_vtk)
+    written = LingXiaoIO.write_pvtr_rectilinear(
+        String(clean_path),
+        (x_pts, y_pts, z_pts),
+        pairs;
+        part = rk + 1,
+        extents = extents,
+        ismain = (rk == 0),
+    )
     comm !== nothing && mpi_barrier(comm)
     return written
 end
@@ -993,7 +968,7 @@ function _load_pvtr_fields(pvtr_path::String)
 
         rel_src = replace(String(src_cap), '\\' => '/')
         piece_path = isabspath(rel_src) ? rel_src : joinpath(base_dir, rel_src)
-        vtk = VTKFile(piece_path)
+        vtk = LingXiaoIO.read_vtk_rectilinear(piece_path)
         rc = get_coordinates(vtk)
         x_glob[rx] .= Float64.(rc[1])
         y_glob[ry] .= Float64.(rc[2])
@@ -1042,7 +1017,7 @@ function load_vtk_fields(filepath::AbstractString)
     clean_path = endswith(filepath, ".vtr") ? String(filepath) : String(filepath) * ".vtr"
     !isfile(clean_path) && Base.systemerror(:open, true; extrainfo = "VTK file not found: $clean_path")
 
-    vtk = VTKFile(clean_path)
+    vtk = LingXiaoIO.read_vtk_rectilinear(clean_path)
     raw_coords = get_coordinates(vtk)
     x = Float64.(raw_coords[1])
     y = Float64.(raw_coords[2])
