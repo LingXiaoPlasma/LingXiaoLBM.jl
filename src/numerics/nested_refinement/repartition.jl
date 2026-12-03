@@ -341,7 +341,7 @@ function _transfer_array!(
                 sub_sz = (ntuple(d -> length(rng[d]), Val(D))..., K)
                 n_copy = recvs[j].n_cells * K
                 tmp_d = similar(dst_arr, FT, sub_sz)
-                copyto!(tmp_d, reshape(@view(r_bufs[j][1:n_copy]), sub_sz))
+                copyto!(tmp_d, 1, r_bufs[j], 1, n_copy)
                 @view(dst_r[rng..., :]) .= tmp_d
             end
         end

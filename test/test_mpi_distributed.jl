@@ -22,16 +22,15 @@ const MPI_TEST_NRANKS = MPI_TEST_HAS_MPI ? MPI.Comm_size(MPI_TEST_COMM) : 1
 
 const MPI_TEST_HAS_CUDA = let
     ok = false
-    if MPI_TEST_NRANKS == 1
-        try
-            @eval using CUDA
-            ok = CUDA.functional()
-            if ok
-                CUDA.allowscalar(false)
-            end
-        catch
-            ok = false
+    try
+        @eval using CUDA
+        ok = CUDA.functional()
+        if ok
+            bind_local_gpu!(MPI_TEST_COMM)
+            CUDA.allowscalar(false)
         end
+    catch
+        ok = false
     end
     ok
 end
