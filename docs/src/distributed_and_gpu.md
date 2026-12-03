@@ -41,6 +41,7 @@ Because D2Q9, D3Q19, and D3Q27 stream diagonally across edges and corners (e.g.,
 ### Key Properties
 
 - **Compressible & Obstacle Halo Discipline:** `Simulation` automatically expands ghost widths (`halo >= 2` when multi-rank MPI runs with immersed Bouzidi obstacles) and synchronizes macroscopic `(rho, u, p, T, B, psi)` slabs in Pass 2 so centered FD gradients match 1-rank runs to $L_\infty \le 10^{-14}$.
+- **Multi-GPU Device Binding & CUDA-Aware Transport:** [`bind_local_gpu!`](@ref)`(comm)` binds each rank to its node-local GPU (`local_comm_rank(comm) % CUDA.ndevices()` via `MPI.COMM_TYPE_SHARED`), while `GhostExchange` accepts `gpu_aware_mpi = false | :auto | true` (`gpu_aware_mpi = true` throws `ArgumentError` when `mpi_has_cuda(comm)` is `false`).
 - **Deterministic In-Process Harness:** `make_simulated_comms(nr)` + `run_simulated_ranks` executes multi-rank Plimpton halo sweeps inside ordinary Julia `@async` tasks for fast unit testing (`examples/mpi_plimpton_demo.jl`) and IDE debugging without `mpiexec`.
 - **GPU Host Staging Fallback:** When running `CUDABackend()` under MPI without a CUDA-aware transport, `GhostExchange` stages contiguous boundary slabs through host memory automatically.
 
