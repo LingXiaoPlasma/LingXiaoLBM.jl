@@ -95,6 +95,7 @@ Complete standalone scripts live under `examples/` and can be executed either at
 | `examples/cylinder_wake_bouzidi.jl` | 2D channel cylinder flow with curved Bouzidi walls, sponge outflow, and force callbacks |
 | `examples/harris_reconnection_2d.jl` | 2D2C resistive Harris current sheet tearing & reconnection flux diagnostics |
 | `examples/magnetized_obstacle_bow_shock.jl` | Supersonic $M_\infty = 1.55$ MHD flow past a magnetized dipole cylinder (`LineDipole2D`) |
+| `examples/scaled_magnetosphere_lbm.jl` | Scaled 2D global magnetosphere ($M_A = 3.5, \beta = 1.0$) with `:vectorial` MHD, `boris_cA`, shielded `LineDipole2D`, and `:magnetosphere_inner` obstacle |
 | `examples/mpi_plimpton_demo.jl` | 4-rank Plimpton halo sweep parity check using `SimulatedMPIComm` |
 
 To smoke-test every example sequentially in CI or locally:
