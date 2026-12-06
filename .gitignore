@@ -55,6 +55,8 @@ package.json
 *.jld2
 *.h5
 *.nc
+*.bin
+*.csv
 
 # OS / Editor artifacts
 .DS_Store
