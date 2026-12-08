@@ -645,11 +645,74 @@ function _apply_face_vec_bc!(
     return nothing
 end
 
+@inline function _extrap_split_vec_cell!(
+        f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr,
+        I_g::CartesianIndex{D}, I_b::CartesianIndex{D},
+        lat::VelocitySet{D, Q, FT}, cparams::CompressibleParams{D, C, FT, HasMHD, SplitB0},
+        vc::Val{C},
+    ) where {D, Q, C, FT, HasMHD, SplitB0}
+    rho_b = max(_get_rho(rho_arr, I_b), cparams.rho_floor)
+    u_b = _read_u_vec(u_arr, I_b, vc)
+    p_b = max(_get_rho(p_arr, I_b), cparams.p_floor)
+    B1_b = _read_u_vec(B_arr, I_b, vc)
+    B0_b = _read_u_vec(B0_arr, I_b, vc)
+    B0_g = _read_u_vec(B0_arr, I_g, vc)
+    B1_g = B1_b + B0_b - B0_g
+    U_b, F_b = vectorial_state_and_flux(
+        rho_b, u_b, p_b, B1_b, B0_b, cparams.gamma, cparams.inv_mu0, cparams.boris_inv_cA2,
+        cparams.U0, Val(D), Val(HasMHD), Val(SplitB0),
+    )
+    U_g, F_g = vectorial_state_and_flux(
+        rho_b, u_b, p_b, B1_g, B0_g, cparams.gamma, cparams.inv_mu0, cparams.boris_inv_cA2,
+        cparams.U0, Val(D), Val(HasMHD), Val(SplitB0),
+    )
+    @inbounds for m in 1:(C + 2), q in 1:Q
+        eq_b = equilibrium_vectorial(lat, q, m, U_b, F_b)
+        eq_g = equilibrium_vectorial(lat, q, m, U_g, F_g)
+        _set_mag!(f_src, I_g, q, m, eq_g + (_get_mag(f_src, I_b, q, m) - eq_b))
+    end
+    return nothing
+end
+
+@kernel function _extrap_split_vec_1d_kernel!(
+        f_src, @Const(rho_arr), @Const(u_arr), @Const(p_arr), @Const(B_arr), @Const(B0_arr),
+        lat::VelocitySet{1, Q, FT}, cparams::CompressibleParams{1, C, FT}, k_b::Int, k0::Int, vc::Val{C},
+    ) where {Q, C, FT}
+    g = @index(Global, Linear)
+    _extrap_split_vec_cell!(f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, CartesianIndex(k0 + g), CartesianIndex(k_b), lat, cparams, vc)
+end
+
+@kernel function _extrap_split_vec_2d_kernel!(
+        f_src, @Const(rho_arr), @Const(u_arr), @Const(p_arr), @Const(B_arr), @Const(B0_arr),
+        lat::VelocitySet{2, Q, FT}, cparams::CompressibleParams{2, C, FT}, h::Int, N_ax::Int, axis::Int, side::Int, vc::Val{C},
+    ) where {Q, C, FT}
+    kt = @index(Global, Linear)
+    k_b = side == 1 ? (h + 1) : (h + N_ax)
+    k0 = side == 1 ? 0 : (h + N_ax)
+    I_b = _make_ci_2d(axis, k_b, kt)
+    @inbounds for g in 1:h
+        _extrap_split_vec_cell!(f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, _make_ci_2d(axis, k0 + g, kt), I_b, lat, cparams, vc)
+    end
+end
+
+@kernel function _extrap_split_vec_3d_kernel!(
+        f_src, @Const(rho_arr), @Const(u_arr), @Const(p_arr), @Const(B_arr), @Const(B0_arr),
+        lat::VelocitySet{3, Q, FT}, cparams::CompressibleParams{3, C, FT}, h::Int, N_ax::Int, axis::Int, side::Int, vc::Val{C},
+    ) where {Q, C, FT}
+    k1, k2 = @index(Global, NTuple)
+    k_b = side == 1 ? (h + 1) : (h + N_ax)
+    k0 = side == 1 ? 0 : (h + N_ax)
+    I_b = _make_ci_3d(axis, k_b, k1, k2)
+    @inbounds for g in 1:h
+        _extrap_split_vec_cell!(f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, _make_ci_3d(axis, k0 + g, k1, k2), I_b, lat, cparams, vc)
+    end
+end
+
 function _apply_face_vec_bc!(
         bc::ExtrapolationOutflowBoundary, f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr,
-        grid::UniformGrid{1, FT}, lat::VelocitySet{1, Q, FT}, cparams::CompressibleParams{1, C, FT},
+        grid::UniformGrid{1, FT}, lat::VelocitySet{1, Q, FT}, cparams::CompressibleParams{1, C, FT, HasMHD, SplitB0},
         axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
-    ) where {Q, C, FT}
+    ) where {Q, C, FT, HasMHD, SplitB0}
     h = grid.halo
     Nx = grid.N[1]
     if bc.sponge_width > 0 && bc.sigma_sponge > zero(FT)
@@ -673,7 +736,17 @@ function _apply_face_vec_bc!(
     end
     k_b = side == 1 ? (h + 1) : (h + Nx)
     k0 = side == 1 ? 0 : (h + Nx)
-    if !use_ka && backend isa CPU && f_src isa Array
+    if HasMHD && SplitB0 && bc.extrapolate_total_B
+        if !use_ka && backend isa CPU && f_src isa Array
+            I_b = CartesianIndex(k_b)
+            for g in 1:h
+                _extrap_split_vec_cell!(f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, CartesianIndex(k0 + g), I_b, lat, cparams, vc)
+            end
+        else
+            k = _extrap_split_vec_1d_kernel!(backend)
+            k(f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, lat, cparams, k_b, k0, vc; ndrange = (h,))
+        end
+    elseif !use_ka && backend isa CPU && f_src isa Array
         I_b = CartesianIndex(k_b)
         for g in 1:h
             _copy_mag_cell!(f_src, CartesianIndex(k0 + g), I_b, Q, C + 2)
@@ -687,9 +760,9 @@ end
 
 function _apply_face_vec_bc!(
         bc::ExtrapolationOutflowBoundary, f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr,
-        grid::UniformGrid{2, FT}, lat::VelocitySet{2, Q, FT}, cparams::CompressibleParams{2, C, FT},
+        grid::UniformGrid{2, FT}, lat::VelocitySet{2, Q, FT}, cparams::CompressibleParams{2, C, FT, HasMHD, SplitB0},
         axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
-    ) where {Q, C, FT}
+    ) where {Q, C, FT, HasMHD, SplitB0}
     h = grid.halo
     N_ax = grid.N[axis]
     t_ax = axis == 1 ? 2 : 1
@@ -721,7 +794,20 @@ function _apply_face_vec_bc!(
     Nt_tot = grid.N_tot[t_ax]
     k_b = side == 1 ? (h + 1) : (h + N_ax)
     k0 = side == 1 ? 0 : (h + N_ax)
-    if !use_ka && backend isa CPU && f_src isa Array
+    if HasMHD && SplitB0 && bc.extrapolate_total_B
+        if !use_ka && backend isa CPU && f_src isa Array
+            args = (f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, lat, cparams, h, k_b, k0, axis)
+            @_cpu_batch for kt in 1:Nt_tot
+                I_b = _make_ci_2d(args[12], args[10], kt)
+                for g in 1:args[9]
+                    _extrap_split_vec_cell!(args[1], args[2], args[3], args[4], args[5], args[6], _make_ci_2d(args[12], args[11] + g, kt), I_b, args[7], args[8], vc)
+                end
+            end
+        else
+            k = _launch_ka(_extrap_split_vec_2d_kernel!, backend, Val(1))
+            k(f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, lat, cparams, h, N_ax, axis, side, vc; ndrange = (Nt_tot,))
+        end
+    elseif !use_ka && backend isa CPU && f_src isa Array
         @_cpu_batch for kt in 1:Nt_tot
             I_b = _make_ci_2d(axis, k_b, kt)
             for g in 1:h
@@ -737,9 +823,9 @@ end
 
 function _apply_face_vec_bc!(
         bc::ExtrapolationOutflowBoundary, f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr,
-        grid::UniformGrid{3, FT}, lat::VelocitySet{3, Q, FT}, cparams::CompressibleParams{3, C, FT},
+        grid::UniformGrid{3, FT}, lat::VelocitySet{3, Q, FT}, cparams::CompressibleParams{3, C, FT, HasMHD, SplitB0},
         axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
-    ) where {Q, C, FT}
+    ) where {Q, C, FT, HasMHD, SplitB0}
     h = grid.halo
     N_ax = grid.N[axis]
     t1, t2 = axis == 1 ? (2, 3) : (axis == 2 ? (1, 3) : (1, 2))
@@ -773,7 +859,22 @@ function _apply_face_vec_bc!(
     N1_tot, N2_tot = grid.N_tot[t1], grid.N_tot[t2]
     k_b = side == 1 ? (h + 1) : (h + N_ax)
     k0 = side == 1 ? 0 : (h + N_ax)
-    if !use_ka && backend isa CPU && f_src isa Array
+    if HasMHD && SplitB0 && bc.extrapolate_total_B
+        if !use_ka && backend isa CPU && f_src isa Array
+            args = (f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, lat, cparams, h, k_b, k0, axis, N1_tot)
+            @_cpu_batch for lin in 1:(N1_tot * N2_tot)
+                k1 = mod1(lin, args[13])
+                k2 = fld1(lin, args[13])
+                I_b = _make_ci_3d(args[12], args[10], k1, k2)
+                for g in 1:args[9]
+                    _extrap_split_vec_cell!(args[1], args[2], args[3], args[4], args[5], args[6], _make_ci_3d(args[12], args[11] + g, k1, k2), I_b, args[7], args[8], vc)
+                end
+            end
+        else
+            k = _launch_ka(_extrap_split_vec_3d_kernel!, backend, Val(2))
+            k(f_src, rho_arr, u_arr, p_arr, B_arr, B0_arr, lat, cparams, h, N_ax, axis, side, vc; ndrange = (N1_tot, N2_tot))
+        end
+    elseif !use_ka && backend isa CPU && f_src isa Array
         @_cpu_batch for lin in 1:(N1_tot * N2_tot)
             k1 = mod1(lin, N1_tot)
             k2 = fld1(lin, N1_tot)

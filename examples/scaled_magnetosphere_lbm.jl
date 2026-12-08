@@ -254,11 +254,13 @@ function _load_lbm_params()
     y_bc in ("open", "outflow", "inflow") ||
         throw(ArgumentError("Unsupported Y_BC=$y_bc (expected open, outflow, or inflow)"))
 
-    u_sw_lat = parse(Float64, get(ENV, "U_SW_LAT", "0.084"))
+    u_sw_lat = parse(Float64, get(ENV, "U_SW_LAT", "0.14"))
     c_lat = u_sw / u_sw_lat
-    boris_cA = parse(Float64, get(ENV, "BORIS_CA", "0.22"))
-    tau_v = parse(Float64, get(ENV, "TAU_V", "0.535"))
-    tau_g = parse(Float64, get(ENV, "TAU_G", "0.54"))
+    boris_cA = parse(Float64, get(ENV, "BORIS_CA", "0.30"))
+    tau_v = parse(Float64, get(ENV, "TAU_V", "0.53"))
+    tau_g = parse(Float64, get(ENV, "TAU_G", "0.53"))
+    glm_ch = parse(Float64, get(ENV, "GLM_CH", "0.12"))
+    glm_alpha = parse(Float64, get(ENV, "GLM_ALPHA", "1.0"))
     dt_phys = dx / c_lat
     eta_lat = 0.45 * (tau_g - 0.5)
     eta_phys = eta_lat * c_lat * dx
@@ -283,7 +285,7 @@ function _load_lbm_params()
         m_dip = m_dip, r_shield_1 = r_shield_1, r_shield_2 = r_shield_2, tanh_width = tanh_width,
         dx = dx, x_lo = x_lo, x_hi = x_hi, y_half = y_half, nx = nx, ny = ny, y_bc = y_bc,
         u_sw_lat = u_sw_lat, c_lat = c_lat, boris_cA = boris_cA, tau_v = tau_v, tau_g = tau_g,
-        dt_phys = dt_phys, eta_phys = eta_phys,
+        glm_ch = glm_ch, glm_alpha = glm_alpha, dt_phys = dt_phys, eta_phys = eta_phys,
         t_end = t_end, diag_every_t = diag_every_t, snap_every_t = snap_every_t,
         max_steps = max_steps, rho_body_frac = rho_body_frac, t_body_frac = t_body_frac,
         out_dir = out_dir,
@@ -337,7 +339,7 @@ function run_lbm_case(case_name::String, p)
         )
     end
 
-    outflow_bc = ExtrapolationOutflowBoundary(; sponge_width = 4, sigma_sponge = 0.1)
+    outflow_bc = ExtrapolationOutflowBoundary(; sponge_width = 4, sigma_sponge = 0.1, extrapolate_total_B = true)
     y_lo_bc = p.y_bc == "inflow" ? _make_shielded_inflow(2, 1) : outflow_bc
     y_hi_bc = p.y_bc == "inflow" ? _make_shielded_inflow(2, 2) : outflow_bc
 
@@ -390,8 +392,11 @@ function run_lbm_case(case_name::String, p)
         compressible_scheme = :vectorial,
         boris_cA = p.boris_cA,
         tau_v = p.tau_v,
+        mu_visc = 0.0,
         gamma = 5.0 / 3.0,
         glm = true,
+        glm_alpha = p.glm_alpha,
+        glm_ch = p.glm_ch,
         shock_sensor = true,
         units = units,
         refinement = ref,

@@ -143,7 +143,8 @@ function _step_compressible!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
         end
         apply_compressible_macro_bcs!(
             fields.rho, fields.u, fields.p, fields.T, fields.B, fields.psi,
-            grid, sim.bcs, cparams, vc, sim.backend; use_ka = sim.use_ka_on_cpu,
+            grid, sim.bcs, cparams, vc, sim.backend;
+            use_ka = sim.use_ka_on_cpu, B0_arr = SplitB0 ? fields.B0 : nothing,
         )
         if sim.ionosphere !== nothing && (sim.step % sim.ionosphere.couple_every == 0)
             comm_eff = sim.dist === nothing ? nothing : sim.dist.comm
@@ -353,7 +354,8 @@ function _step_vectorial!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, 
         end
         apply_compressible_macro_bcs!(
             fields.rho, fields.u, fields.p, fields.T, fields.B, fields.psi,
-            grid, sim.bcs, cparams, vc, sim.backend; use_ka = sim.use_ka_on_cpu,
+            grid, sim.bcs, cparams, vc, sim.backend;
+            use_ka = sim.use_ka_on_cpu, B0_arr = SplitB0 ? fields.B0 : nothing,
         )
         if sim.ionosphere !== nothing && (sim.step % sim.ionosphere.couple_every == 0)
             comm_eff = sim.dist === nothing ? nothing : sim.dist.comm

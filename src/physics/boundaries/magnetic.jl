@@ -533,10 +533,13 @@ end
     bc::Union{
         RegularizedInflowBoundary,
         RegularizedOutflowBoundary,
-        ExtrapolationOutflowBoundary,
     },
     g_src, B0_arr, grid, lat_m, ax, side, vc, backend, use_ka, ch2, u_shift
 ) = _apply_face_mag_bc!(bc, g_src, grid, lat_m, ax, side, vc, backend, use_ka)
+@inline _apply_mag_open_only!(
+    bc::ExtrapolationOutflowBoundary,
+    g_src, B0_arr, grid, lat_m, ax, side, vc, backend, use_ka, ch2, u_shift
+) = _apply_face_mag_bc!(bc, g_src, grid, lat_m, ax, side, vc, backend, use_ka; ch2 = ch2, B0_arr = B0_arr)
 @inline _apply_mag_open_only!(
     bc::SupersonicInflowBoundary,
     g_src, B0_arr, grid, lat_m, ax, side, vc, backend, use_ka, ch2, u_shift
@@ -549,8 +552,8 @@ end
     apply_magnetic_bcs!(g_src, grid, lat_m, bcs, vc, backend; use_ka=false, ch2=lat_m.cs2, u_shift=zero, B0_arr=nothing)
 
 Apply ghost halo boundary conditions for Dellar's vector magnetic distribution `g_k`.
-When `B0_arr` is supplied with `SupersonicInflowBoundary`, ghost equilibrium uses
-`B_tot = B_in + B0`.
+When `B0_arr` is supplied, `SupersonicInflowBoundary` uses `B_tot = B_in + B0` and
+`ExtrapolationOutflowBoundary` extrapolates `B_tot = B1 + B0` across the boundary.
 """
 function apply_magnetic_bcs!(
         g_src::AbstractArray{FT},
@@ -569,21 +572,17 @@ function apply_magnetic_bcs!(
     if bcs.faces[1] isa PeriodicBoundary
         _apply_periodic_mag_sweep!(g_src, grid, Qm, C_mag, backend, use_ka)
     else
-        if bcs.faces[1] isa SupersonicInflowBoundary
-            _apply_face_mag_bc!(
-                bcs.faces[1], g_src, grid, lat_mk, 1, 1, vc, backend, use_ka;
-                ch2 = ch2, u_shift = u_shift, B0_arr = B0_arr,
-            )
-        else
-            _apply_face_mag_bc!(bcs.faces[1], g_src, grid, lat_mk, 1, 1, vc, backend, use_ka)
-        end
-        if bcs.faces[2] isa SupersonicInflowBoundary
-            _apply_face_mag_bc!(
-                bcs.faces[2], g_src, grid, lat_mk, 1, 2, vc, backend, use_ka;
-                ch2 = ch2, u_shift = u_shift, B0_arr = B0_arr,
-            )
-        else
-            _apply_face_mag_bc!(bcs.faces[2], g_src, grid, lat_mk, 1, 2, vc, backend, use_ka)
+        for (side, f) in ((1, bcs.faces[1]), (2, bcs.faces[2]))
+            if f isa SupersonicInflowBoundary
+                _apply_face_mag_bc!(
+                    f, g_src, grid, lat_mk, 1, side, vc, backend, use_ka;
+                    ch2 = ch2, u_shift = u_shift, B0_arr = B0_arr,
+                )
+            elseif f isa ExtrapolationOutflowBoundary
+                _apply_face_mag_bc!(f, g_src, grid, lat_mk, 1, side, vc, backend, use_ka; ch2 = ch2, B0_arr = B0_arr)
+            else
+                _apply_face_mag_bc!(f, g_src, grid, lat_mk, 1, side, vc, backend, use_ka)
+            end
         end
     end
     if use_ka

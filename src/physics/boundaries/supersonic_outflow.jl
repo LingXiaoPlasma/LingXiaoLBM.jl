@@ -1095,16 +1095,80 @@ end
     _copy_mag_cell!(g_src, CartesianIndex(k0 + g), CartesianIndex(k_b), Qm, C_mag)
 end
 
+@inline function _copy_split_mag_cell!(
+        arr, B0_arr, I_dst::CartesianIndex{D}, I_src::CartesianIndex{D},
+        lat_m::VelocitySet{D, Qm, FT}, C_mag::Int, ::Val{C}, ch2::FT,
+    ) where {D, Qm, FT, C}
+    db0 = SVector{C, FT}(ntuple(@inline(c -> _get_u_comp(B0_arr, I_src, c) - _get_u_comp(B0_arr, I_dst, c)), Val(C)))
+    @inbounds for c in 1:C
+        db0_c = db0[c]
+        for k in 1:Qm
+            _set_mag!(arr, I_dst, k, c, _get_mag(arr, I_src, k, c) + lat_m.w[k] * db0_c)
+        end
+    end
+    if C_mag > C
+        # Shift GLM psi population g_{k, C+1} by the equilibrium ch2 * B_evol flux difference.
+        @inbounds for k in 1:Qm
+            flux_db0 = zero(FT)
+            for β in 1:D
+                flux_db0 += FT(lat_m.c[β, k]) * db0[β]
+            end
+            shift_psi = lat_m.w[k] * lat_m.inv_cs2 * ch2 * flux_db0
+            _set_mag!(arr, I_dst, k, C + 1, _get_mag(arr, I_src, k, C + 1) + shift_psi)
+        end
+        @inbounds for c in (C + 2):C_mag, k in 1:Qm
+            _set_mag!(arr, I_dst, k, c, _get_mag(arr, I_src, k, c))
+        end
+    end
+    return nothing
+end
+
+@kernel function _extrap_split_mag_1d_kernel!(g_src, @Const(B0_arr), lat_m::VelocitySet{1, Qm, FT}, C_mag::Int, k_b::Int, k0::Int, vc::Val{C}, ch2::FT) where {Qm, FT, C}
+    g = @index(Global, Linear)
+    _copy_split_mag_cell!(g_src, B0_arr, CartesianIndex(k0 + g), CartesianIndex(k_b), lat_m, C_mag, vc, ch2)
+end
+
+@kernel function _extrap_split_mag_2d_kernel!(g_src, @Const(B0_arr), lat_m::VelocitySet{2, Qm, FT}, C_mag::Int, h::Int, N_ax::Int, axis::Int, side::Int, vc::Val{C}, ch2::FT) where {Qm, FT, C}
+    kt = @index(Global, Linear)
+    k_b = side == 1 ? (h + 1) : (h + N_ax)
+    k0 = side == 1 ? 0 : (h + N_ax)
+    I_b = _make_ci_2d(axis, k_b, kt)
+    @inbounds for g in 1:h
+        _copy_split_mag_cell!(g_src, B0_arr, _make_ci_2d(axis, k0 + g, kt), I_b, lat_m, C_mag, vc, ch2)
+    end
+end
+
+@kernel function _extrap_split_mag_3d_kernel!(g_src, @Const(B0_arr), lat_m::VelocitySet{3, Qm, FT}, C_mag::Int, h::Int, N_ax::Int, axis::Int, side::Int, vc::Val{C}, ch2::FT) where {Qm, FT, C}
+    k1, k2 = @index(Global, NTuple)
+    k_b = side == 1 ? (h + 1) : (h + N_ax)
+    k0 = side == 1 ? 0 : (h + N_ax)
+    I_b = _make_ci_3d(axis, k_b, k1, k2)
+    @inbounds for g in 1:h
+        _copy_split_mag_cell!(g_src, B0_arr, _make_ci_3d(axis, k0 + g, k1, k2), I_b, lat_m, C_mag, vc, ch2)
+    end
+end
+
 function _apply_face_mag_bc!(
-        ::ExtrapolationOutflowBoundary, g_src, grid::UniformGrid{1, FT}, lat_m::VelocitySet{1, Qm, FT},
-        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
+        bc::ExtrapolationOutflowBoundary, g_src, grid::UniformGrid{1, FT}, lat_m::VelocitySet{1, Qm, FT},
+        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool;
+        ch2::FT = lat_m.cs2, B0_arr = nothing,
     ) where {Qm, FT, C}
     C_mag = size(g_src, 3)
     h = grid.halo
     Nx = grid.N[1]
     k_b = side == 1 ? (h + 1) : (h + Nx)
     k0 = side == 1 ? 0 : (h + Nx)
-    if !use_ka && backend isa CPU && g_src isa Array
+    if bc.extrapolate_total_B && B0_arr !== nothing
+        if !use_ka && backend isa CPU && g_src isa Array
+            I_b = CartesianIndex(k_b)
+            for g in 1:h
+                _copy_split_mag_cell!(g_src, B0_arr, CartesianIndex(k0 + g), I_b, lat_m, C_mag, vc, ch2)
+            end
+        else
+            k = _extrap_split_mag_1d_kernel!(backend)
+            k(g_src, B0_arr, lat_m, C_mag, k_b, k0, vc, ch2; ndrange = (h,))
+        end
+    elseif !use_ka && backend isa CPU && g_src isa Array
         I_b = CartesianIndex(k_b)
         for g in 1:h
             _copy_mag_cell!(g_src, CartesianIndex(k0 + g), I_b, Qm, C_mag)
@@ -1117,8 +1181,9 @@ function _apply_face_mag_bc!(
 end
 
 function _apply_face_mag_bc!(
-        ::ExtrapolationOutflowBoundary, g_src, grid::UniformGrid{2, FT}, lat_m::VelocitySet{2, Qm, FT},
-        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
+        bc::ExtrapolationOutflowBoundary, g_src, grid::UniformGrid{2, FT}, lat_m::VelocitySet{2, Qm, FT},
+        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool;
+        ch2::FT = lat_m.cs2, B0_arr = nothing,
     ) where {Qm, FT, C}
     C_mag = size(g_src, 4)
     h = grid.halo
@@ -1127,7 +1192,20 @@ function _apply_face_mag_bc!(
     Nt_tot = grid.N_tot[t_ax]
     k_b = side == 1 ? (h + 1) : (h + N_ax)
     k0 = side == 1 ? 0 : (h + N_ax)
-    if !use_ka && backend isa CPU && g_src isa Array
+    if bc.extrapolate_total_B && B0_arr !== nothing
+        if !use_ka && backend isa CPU && g_src isa Array
+            args = (g_src, B0_arr, lat_m, C_mag, h, k_b, k0, axis, ch2)
+            @_cpu_batch for kt in 1:Nt_tot
+                I_b = _make_ci_2d(args[8], args[6], kt)
+                for g in 1:args[5]
+                    _copy_split_mag_cell!(args[1], args[2], _make_ci_2d(args[8], args[7] + g, kt), I_b, args[3], args[4], vc, args[9])
+                end
+            end
+        else
+            k = _launch_ka(_extrap_split_mag_2d_kernel!, backend, Val(1))
+            k(g_src, B0_arr, lat_m, C_mag, h, N_ax, axis, side, vc, ch2; ndrange = (Nt_tot,))
+        end
+    elseif !use_ka && backend isa CPU && g_src isa Array
         @_cpu_batch for kt in 1:Nt_tot
             I_b = _make_ci_2d(axis, k_b, kt)
             for g in 1:h
@@ -1142,8 +1220,9 @@ function _apply_face_mag_bc!(
 end
 
 function _apply_face_mag_bc!(
-        ::ExtrapolationOutflowBoundary, g_src, grid::UniformGrid{3, FT}, lat_m::VelocitySet{3, Qm, FT},
-        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
+        bc::ExtrapolationOutflowBoundary, g_src, grid::UniformGrid{3, FT}, lat_m::VelocitySet{3, Qm, FT},
+        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool;
+        ch2::FT = lat_m.cs2, B0_arr = nothing,
     ) where {Qm, FT, C}
     C_mag = size(g_src, 5)
     h = grid.halo
@@ -1152,7 +1231,22 @@ function _apply_face_mag_bc!(
     N1_tot, N2_tot = grid.N_tot[t1], grid.N_tot[t2]
     k_b = side == 1 ? (h + 1) : (h + N_ax)
     k0 = side == 1 ? 0 : (h + N_ax)
-    if !use_ka && backend isa CPU && g_src isa Array
+    if bc.extrapolate_total_B && B0_arr !== nothing
+        if !use_ka && backend isa CPU && g_src isa Array
+            args = (g_src, B0_arr, lat_m, C_mag, h, k_b, k0, axis, N1_tot, ch2)
+            @_cpu_batch for lin in 1:(N1_tot * N2_tot)
+                k1 = mod1(lin, args[9])
+                k2 = fld1(lin, args[9])
+                I_b = _make_ci_3d(args[8], args[6], k1, k2)
+                for g in 1:args[5]
+                    _copy_split_mag_cell!(args[1], args[2], _make_ci_3d(args[8], args[7] + g, k1, k2), I_b, args[3], args[4], vc, args[10])
+                end
+            end
+        else
+            k = _launch_ka(_extrap_split_mag_3d_kernel!, backend, Val(2))
+            k(g_src, B0_arr, lat_m, C_mag, h, N_ax, axis, side, vc, ch2; ndrange = (N1_tot, N2_tot))
+        end
+    elseif !use_ka && backend isa CPU && g_src isa Array
         @_cpu_batch for lin in 1:(N1_tot * N2_tot)
             k1 = mod1(lin, N1_tot)
             k2 = fld1(lin, N1_tot)
@@ -1582,22 +1676,30 @@ end
 end
 
 @inline function _open_macro_cell!(
-        rho_arr, u_arr, p_arr, T_arr, B_arr,
+        rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr,
         I_g::CartesianIndex{D}, I_b::CartesianIndex{D},
         ::ExtrapolationOutflowBoundary,
-        ::CompressibleParams{D, C, FT, HasMHD},
+        ::CompressibleParams{D, C, FT, HasMHD, SplitB0},
         vc::Val{C},
-    ) where {D, C, FT, HasMHD}
+    ) where {D, C, FT, HasMHD, SplitB0}
     _set_scalar!(rho_arr, I_g, _get_rho(rho_arr, I_b))
     _set_scalar!(p_arr, I_g, _get_rho(p_arr, I_b))
     _set_scalar!(T_arr, I_g, _get_rho(T_arr, I_b))
     _copy_vec_cell!(u_arr, I_g, I_b, vc)
-    HasMHD && _copy_vec_cell!(B_arr, I_g, I_b, vc)
+    if HasMHD
+        if SplitB0 && B0_arr !== nothing
+            @inbounds for a in 1:C
+                _set_u_comp!(B_arr, I_g, a, _get_u_comp(B_arr, I_b, a) + _get_u_comp(B0_arr, I_b, a) - _get_u_comp(B0_arr, I_g, a))
+            end
+        else
+            _copy_vec_cell!(B_arr, I_g, I_b, vc)
+        end
+    end
     return nothing
 end
 
 @kernel function _open_macro_2d_kernel!(
-        rho_arr, u_arr, p_arr, T_arr, B_arr, bc, cparams::CompressibleParams{2, C, FT},
+        rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, bc, cparams::CompressibleParams{2, C, FT},
         h::Int, N_ax::Int, axis::Int, side::Int, vc::Val{C}
     ) where {C, FT}
     kt = @index(Global, Linear)
@@ -1605,12 +1707,12 @@ end
     k0 = side == 1 ? 0 : (h + N_ax)
     I_b = _make_ci_2d(axis, k_b, kt)
     @inbounds for g in 1:h
-        _open_macro_cell!(rho_arr, u_arr, p_arr, T_arr, B_arr, _make_ci_2d(axis, k0 + g, kt), I_b, bc, cparams, vc)
+        _open_macro_cell!(rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, _make_ci_2d(axis, k0 + g, kt), I_b, bc, cparams, vc)
     end
 end
 
 @kernel function _open_macro_3d_kernel!(
-        rho_arr, u_arr, p_arr, T_arr, B_arr, bc, cparams::CompressibleParams{3, C, FT},
+        rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, bc, cparams::CompressibleParams{3, C, FT},
         h::Int, N_ax::Int, axis::Int, side::Int, vc::Val{C}
     ) where {C, FT}
     k1, k2 = @index(Global, NTuple)
@@ -1618,36 +1720,53 @@ end
     k0 = side == 1 ? 0 : (h + N_ax)
     I_b = _make_ci_3d(axis, k_b, k1, k2)
     @inbounds for g in 1:h
-        _open_macro_cell!(rho_arr, u_arr, p_arr, T_arr, B_arr, _make_ci_3d(axis, k0 + g, k1, k2), I_b, bc, cparams, vc)
+        _open_macro_cell!(rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, _make_ci_3d(axis, k0 + g, k1, k2), I_b, bc, cparams, vc)
     end
 end
 
 @kernel function _open_macro_1d_kernel!(
-        rho_arr, u_arr, p_arr, T_arr, B_arr, bc, cparams::CompressibleParams{1, C, FT},
+        rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, bc, cparams::CompressibleParams{1, C, FT},
         k_b::Int, k0::Int, vc::Val{C}
     ) where {C, FT}
     g = @index(Global, Linear)
-    _open_macro_cell!(rho_arr, u_arr, p_arr, T_arr, B_arr, CartesianIndex(k0 + g), CartesianIndex(k_b), bc, cparams, vc)
+    _open_macro_cell!(rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, CartesianIndex(k0 + g), CartesianIndex(k_b), bc, cparams, vc)
 end
+
+@inline _open_macro_cell!(
+    rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr,
+    I_g::CartesianIndex{D}, I_b::CartesianIndex{D},
+    bc::SupersonicInflowBoundary{C, FT}, cparams::CompressibleParams{D, C, FT, HasMHD}, vc::Val{C},
+) where {D, C, FT, HasMHD} = _open_macro_cell!(rho_arr, u_arr, p_arr, T_arr, B_arr, I_g, I_b, bc, cparams, vc)
 
 function _apply_face_comp_macro_bc!(
         bc::Union{SupersonicInflowBoundary{<:Any, <:Any, Nothing}, ExtrapolationOutflowBoundary},
         rho_arr, u_arr, p_arr, T_arr, B_arr,
         grid::UniformGrid{1, FT}, cparams::CompressibleParams{1, C, FT},
-        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
+        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool;
+        B0_arr = nothing,
     ) where {C, FT}
     h = grid.halo
     Nx = grid.N[1]
     k_b = side == 1 ? (h + 1) : (h + Nx)
     k0 = side == 1 ? 0 : (h + Nx)
-    if !use_ka && backend isa CPU && rho_arr isa Array
+    if bc isa ExtrapolationOutflowBoundary && bc.extrapolate_total_B && B0_arr !== nothing
+        if !use_ka && backend isa CPU && rho_arr isa Array
+            I_b = CartesianIndex(k_b)
+            for g in 1:h
+                _open_macro_cell!(rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, CartesianIndex(k0 + g), I_b, bc, cparams, vc)
+            end
+        else
+            k = _open_macro_1d_kernel!(backend)
+            k(rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, bc, cparams, k_b, k0, vc; ndrange = (h,))
+        end
+    elseif !use_ka && backend isa CPU && rho_arr isa Array
         I_b = CartesianIndex(k_b)
         for g in 1:h
-            _open_macro_cell!(rho_arr, u_arr, p_arr, T_arr, B_arr, CartesianIndex(k0 + g), I_b, bc, cparams, vc)
+            _open_macro_cell!(rho_arr, u_arr, p_arr, T_arr, B_arr, nothing, CartesianIndex(k0 + g), I_b, bc, cparams, vc)
         end
     else
         k = _open_macro_1d_kernel!(backend)
-        k(rho_arr, u_arr, p_arr, T_arr, B_arr, bc, cparams, k_b, k0, vc; ndrange = (h,))
+        k(rho_arr, u_arr, p_arr, T_arr, B_arr, nothing, bc, cparams, k_b, k0, vc; ndrange = (h,))
     end
     return nothing
 end
@@ -1656,7 +1775,8 @@ function _apply_face_comp_macro_bc!(
         bc::Union{SupersonicInflowBoundary{<:Any, <:Any, Nothing}, ExtrapolationOutflowBoundary},
         rho_arr, u_arr, p_arr, T_arr, B_arr,
         grid::UniformGrid{2, FT}, cparams::CompressibleParams{2, C, FT},
-        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
+        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool;
+        B0_arr = nothing,
     ) where {C, FT}
     h = grid.halo
     N_ax = grid.N[axis]
@@ -1664,16 +1784,30 @@ function _apply_face_comp_macro_bc!(
     Nt_tot = grid.N_tot[t_ax]
     k_b = side == 1 ? (h + 1) : (h + N_ax)
     k0 = side == 1 ? 0 : (h + N_ax)
-    if !use_ka && backend isa CPU && rho_arr isa Array
+    if bc isa ExtrapolationOutflowBoundary && bc.extrapolate_total_B && B0_arr !== nothing
+        if !use_ka && backend isa CPU && rho_arr isa Array
+            args = (rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, bc, cparams, k_b, k0, h, axis)
+            @_cpu_batch for kt in 1:Nt_tot
+                I_b = _make_ci_2d(args[12], args[9], kt)
+                for g in 1:args[11]
+                    _open_macro_cell!(args[1], args[2], args[3], args[4], args[5], args[6], _make_ci_2d(args[12], args[10] + g, kt), I_b, args[7], args[8], vc)
+                end
+            end
+        else
+            k = _launch_ka(_open_macro_2d_kernel!, backend, Val(1))
+            k(rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, bc, cparams, h, N_ax, axis, side, vc; ndrange = (Nt_tot,))
+        end
+    elseif !use_ka && backend isa CPU && rho_arr isa Array
+        args = (rho_arr, u_arr, p_arr, T_arr, B_arr, nothing, bc, cparams, k_b, k0, h, axis)
         @_cpu_batch for kt in 1:Nt_tot
-            I_b = _make_ci_2d(axis, k_b, kt)
-            for g in 1:h
-                _open_macro_cell!(rho_arr, u_arr, p_arr, T_arr, B_arr, _make_ci_2d(axis, k0 + g, kt), I_b, bc, cparams, vc)
+            I_b = _make_ci_2d(args[12], args[9], kt)
+            for g in 1:args[11]
+                _open_macro_cell!(args[1], args[2], args[3], args[4], args[5], args[6], _make_ci_2d(args[12], args[10] + g, kt), I_b, args[7], args[8], vc)
             end
         end
     else
         k = _launch_ka(_open_macro_2d_kernel!, backend, Val(1))
-        k(rho_arr, u_arr, p_arr, T_arr, B_arr, bc, cparams, h, N_ax, axis, side, vc; ndrange = (Nt_tot,))
+        k(rho_arr, u_arr, p_arr, T_arr, B_arr, nothing, bc, cparams, h, N_ax, axis, side, vc; ndrange = (Nt_tot,))
     end
     return nothing
 end
@@ -1682,7 +1816,8 @@ function _apply_face_comp_macro_bc!(
         bc::Union{SupersonicInflowBoundary{<:Any, <:Any, Nothing}, ExtrapolationOutflowBoundary},
         rho_arr, u_arr, p_arr, T_arr, B_arr,
         grid::UniformGrid{3, FT}, cparams::CompressibleParams{3, C, FT},
-        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool,
+        axis::Int, side::Int, vc::Val{C}, backend, use_ka::Bool;
+        B0_arr = nothing,
     ) where {C, FT}
     h = grid.halo
     N_ax = grid.N[axis]
@@ -1690,18 +1825,34 @@ function _apply_face_comp_macro_bc!(
     N1_tot, N2_tot = grid.N_tot[t1], grid.N_tot[t2]
     k_b = side == 1 ? (h + 1) : (h + N_ax)
     k0 = side == 1 ? 0 : (h + N_ax)
-    if !use_ka && backend isa CPU && rho_arr isa Array
+    if bc isa ExtrapolationOutflowBoundary && bc.extrapolate_total_B && B0_arr !== nothing
+        if !use_ka && backend isa CPU && rho_arr isa Array
+            args = (rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, bc, cparams, k_b, k0, h, axis, N1_tot)
+            @_cpu_batch for lin in 1:(N1_tot * N2_tot)
+                k1 = mod1(lin, args[13])
+                k2 = fld1(lin, args[13])
+                I_b = _make_ci_3d(args[12], args[9], k1, k2)
+                for g in 1:args[11]
+                    _open_macro_cell!(args[1], args[2], args[3], args[4], args[5], args[6], _make_ci_3d(args[12], args[10] + g, k1, k2), I_b, args[7], args[8], vc)
+                end
+            end
+        else
+            k = _launch_ka(_open_macro_3d_kernel!, backend, Val(2))
+            k(rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, bc, cparams, h, N_ax, axis, side, vc; ndrange = (N1_tot, N2_tot))
+        end
+    elseif !use_ka && backend isa CPU && rho_arr isa Array
+        args = (rho_arr, u_arr, p_arr, T_arr, B_arr, nothing, bc, cparams, k_b, k0, h, axis, N1_tot)
         @_cpu_batch for lin in 1:(N1_tot * N2_tot)
-            k1 = mod1(lin, N1_tot)
-            k2 = fld1(lin, N1_tot)
-            I_b = _make_ci_3d(axis, k_b, k1, k2)
-            for g in 1:h
-                _open_macro_cell!(rho_arr, u_arr, p_arr, T_arr, B_arr, _make_ci_3d(axis, k0 + g, k1, k2), I_b, bc, cparams, vc)
+            k1 = mod1(lin, args[13])
+            k2 = fld1(lin, args[13])
+            I_b = _make_ci_3d(args[12], args[9], k1, k2)
+            for g in 1:args[11]
+                _open_macro_cell!(args[1], args[2], args[3], args[4], args[5], args[6], _make_ci_3d(args[12], args[10] + g, k1, k2), I_b, args[7], args[8], vc)
             end
         end
     else
         k = _launch_ka(_open_macro_3d_kernel!, backend, Val(2))
-        k(rho_arr, u_arr, p_arr, T_arr, B_arr, bc, cparams, h, N_ax, axis, side, vc; ndrange = (N1_tot, N2_tot))
+        k(rho_arr, u_arr, p_arr, T_arr, B_arr, nothing, bc, cparams, h, N_ax, axis, side, vc; ndrange = (N1_tot, N2_tot))
     end
     return nothing
 end

@@ -287,6 +287,14 @@ function init_fields!(
     end
 
     update_inflow_bcs!(sim.bcs, grid, sim.t, Val(C), sim.backend)
+    b0_ghost = (HasMHD && SplitB0) ? fields.B0 : nothing
+    if is_comp
+        apply_compressible_macro_bcs!(
+            fields.rho, fields.u, fields.p, fields.T, fields.B, fields.psi,
+            grid, sim.bcs, cparams, Val(C), sim.backend;
+            use_ka = sim.use_ka_on_cpu, B0_arr = b0_ghost,
+        )
+    end
     if is_vec
         apply_vectorial_hydro_bcs!(
             f_src, fields.rho, fields.u, fields.p, fields.B, fields.B0, grid, lat, sim.bcs, cparams,
@@ -295,7 +303,7 @@ function init_fields!(
     elseif is_comp
         apply_compressible_population_bcs!(
             f_src, fields.rho, fields.u, fields.p, grid, lat, sim.bcs, cparams, Val(C), sim.backend;
-            use_ka = sim.use_ka_on_cpu, B0_arr = (HasMHD && SplitB0) ? fields.B0 : nothing,
+            use_ka = sim.use_ka_on_cpu, B0_arr = b0_ghost,
         )
     else
         apply_population_bcs!(
@@ -330,13 +338,14 @@ function init_fields!(
             use_ka = sim.use_ka_on_cpu,
             ch2 = sim.glm_ch2,
             u_shift = is_comp ? cparams.U0_ft : zero(SVector{C, FT}),
-            B0_arr = (HasMHD && SplitB0) ? fields.B0 : nothing,
+            B0_arr = b0_ghost,
         )
     end
     if is_comp
         apply_compressible_macro_bcs!(
             fields.rho, fields.u, fields.p, fields.T, fields.B, fields.psi,
-            grid, sim.bcs, cparams, Val(C), sim.backend; use_ka = sim.use_ka_on_cpu,
+            grid, sim.bcs, cparams, Val(C), sim.backend;
+            use_ka = sim.use_ka_on_cpu, B0_arr = b0_ghost,
         )
     else
         apply_velocity_bcs!(fields.u, grid, sim.bcs, Val(C), sim.backend; use_ka = sim.use_ka_on_cpu)

@@ -872,6 +872,7 @@ function apply_compressible_macro_bcs!(
         vc::Val{C},
         backend;
         use_ka::Bool = false,
+        B0_arr = nothing,
     ) where {C, FT, HasMHD, SplitB0, HasGLM}
     if bcs.faces[1] isa PeriodicBoundary
         _apply_periodic_scalar_sweep!(rho_arr, grid, backend, use_ka)
@@ -881,8 +882,13 @@ function apply_compressible_macro_bcs!(
         HasMHD && _apply_periodic_sweep!(B_arr, grid, C, backend, use_ka)
         HasGLM && _apply_periodic_scalar_sweep!(psi_arr, grid, backend, use_ka)
     else
-        _apply_face_comp_macro_bc!(bcs.faces[1], rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, 1, 1, vc, backend, use_ka)
-        _apply_face_comp_macro_bc!(bcs.faces[2], rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, 1, 2, vc, backend, use_ka)
+        for (side, f) in ((1, bcs.faces[1]), (2, bcs.faces[2]))
+            if f isa ExtrapolationOutflowBoundary
+                _apply_face_comp_macro_bc!(f, rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, 1, side, vc, backend, use_ka; B0_arr = B0_arr)
+            else
+                _apply_face_comp_macro_bc!(f, rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, 1, side, vc, backend, use_ka)
+            end
+        end
         if HasGLM
             _apply_face_psi_bc!(bcs.faces[1], psi_arr, grid, 1, 1, backend, use_ka)
             _apply_face_psi_bc!(bcs.faces[2], psi_arr, grid, 1, 2, backend, use_ka)
@@ -896,20 +902,23 @@ end
 
 @inline _apply_macro_wall_only!(
     bc::Union{WallBounceDomainBC, FreeSlipBoundary},
-    rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, ax, side, vc, backend, use_ka
+    rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, grid, cparams, ax, side, vc, backend, use_ka
 ) = _apply_face_comp_macro_bc!(bc, rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, ax, side, vc, backend, use_ka)
-@inline _apply_macro_wall_only!(::AbstractDomainBC, rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, ax, side, vc, backend, use_ka) = nothing
+@inline _apply_macro_wall_only!(::AbstractDomainBC, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, grid, cparams, ax, side, vc, backend, use_ka) = nothing
 
 @inline _apply_macro_open_only!(
     bc::Union{
         RegularizedInflowBoundary,
         RegularizedOutflowBoundary,
         SupersonicInflowBoundary,
-        ExtrapolationOutflowBoundary,
     },
-    rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, ax, side, vc, backend, use_ka
+    rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, grid, cparams, ax, side, vc, backend, use_ka
 ) = _apply_face_comp_macro_bc!(bc, rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, ax, side, vc, backend, use_ka)
-@inline _apply_macro_open_only!(::AbstractDomainBC, rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, ax, side, vc, backend, use_ka) = nothing
+@inline _apply_macro_open_only!(
+    bc::ExtrapolationOutflowBoundary,
+    rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, grid, cparams, ax, side, vc, backend, use_ka
+) = _apply_face_comp_macro_bc!(bc, rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, ax, side, vc, backend, use_ka; B0_arr = B0_arr)
+@inline _apply_macro_open_only!(::AbstractDomainBC, rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, grid, cparams, ax, side, vc, backend, use_ka) = nothing
 
 function apply_compressible_macro_bcs!(
         rho_arr::AbstractArray{FT},
@@ -924,6 +933,7 @@ function apply_compressible_macro_bcs!(
         vc::Val{C},
         backend;
         use_ka::Bool = false,
+        B0_arr = nothing,
     ) where {C, FT, HasMHD, SplitB0, HasGLM}
     per_x = bcs.faces[1] isa PeriodicBoundary
     per_y = bcs.faces[3] isa PeriodicBoundary
@@ -934,14 +944,14 @@ function apply_compressible_macro_bcs!(
             per_x = per_x, per_y = per_y,
         )
     end
-    _apply_macro_wall_only!(bcs.faces[1], rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, 1, 1, vc, backend, use_ka)
-    _apply_macro_wall_only!(bcs.faces[2], rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, 1, 2, vc, backend, use_ka)
-    _apply_macro_wall_only!(bcs.faces[3], rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, 2, 1, vc, backend, use_ka)
-    _apply_macro_wall_only!(bcs.faces[4], rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, 2, 2, vc, backend, use_ka)
-    _apply_macro_open_only!(bcs.faces[1], rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, 1, 1, vc, backend, use_ka)
-    _apply_macro_open_only!(bcs.faces[2], rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, 1, 2, vc, backend, use_ka)
-    _apply_macro_open_only!(bcs.faces[3], rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, 2, 1, vc, backend, use_ka)
-    _apply_macro_open_only!(bcs.faces[4], rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, 2, 2, vc, backend, use_ka)
+    _apply_macro_wall_only!(bcs.faces[1], rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, grid, cparams, 1, 1, vc, backend, use_ka)
+    _apply_macro_wall_only!(bcs.faces[2], rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, grid, cparams, 1, 2, vc, backend, use_ka)
+    _apply_macro_wall_only!(bcs.faces[3], rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, grid, cparams, 2, 1, vc, backend, use_ka)
+    _apply_macro_wall_only!(bcs.faces[4], rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, grid, cparams, 2, 2, vc, backend, use_ka)
+    _apply_macro_open_only!(bcs.faces[1], rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, grid, cparams, 1, 1, vc, backend, use_ka)
+    _apply_macro_open_only!(bcs.faces[2], rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, grid, cparams, 1, 2, vc, backend, use_ka)
+    _apply_macro_open_only!(bcs.faces[3], rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, grid, cparams, 2, 1, vc, backend, use_ka)
+    _apply_macro_open_only!(bcs.faces[4], rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, grid, cparams, 2, 2, vc, backend, use_ka)
     if HasGLM
         _apply_face_psi_bc!(bcs.faces[1], psi_arr, grid, 1, 1, backend, use_ka)
         _apply_face_psi_bc!(bcs.faces[2], psi_arr, grid, 1, 2, backend, use_ka)
@@ -967,6 +977,7 @@ function apply_compressible_macro_bcs!(
         vc::Val{C},
         backend;
         use_ka::Bool = false,
+        B0_arr = nothing,
     ) where {C, FT, HasMHD, SplitB0, HasGLM}
     per_x = bcs.faces[1] isa PeriodicBoundary
     per_y = bcs.faces[3] isa PeriodicBoundary
@@ -978,18 +989,18 @@ function apply_compressible_macro_bcs!(
             per_x = per_x, per_y = per_y, per_z = per_z,
         )
     end
-    _apply_macro_wall_only!(bcs.faces[1], rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, 1, 1, vc, backend, use_ka)
-    _apply_macro_wall_only!(bcs.faces[2], rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, 1, 2, vc, backend, use_ka)
-    _apply_macro_wall_only!(bcs.faces[3], rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, 2, 1, vc, backend, use_ka)
-    _apply_macro_wall_only!(bcs.faces[4], rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, 2, 2, vc, backend, use_ka)
-    _apply_macro_wall_only!(bcs.faces[5], rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, 3, 1, vc, backend, use_ka)
-    _apply_macro_wall_only!(bcs.faces[6], rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, 3, 2, vc, backend, use_ka)
-    _apply_macro_open_only!(bcs.faces[1], rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, 1, 1, vc, backend, use_ka)
-    _apply_macro_open_only!(bcs.faces[2], rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, 1, 2, vc, backend, use_ka)
-    _apply_macro_open_only!(bcs.faces[3], rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, 2, 1, vc, backend, use_ka)
-    _apply_macro_open_only!(bcs.faces[4], rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, 2, 2, vc, backend, use_ka)
-    _apply_macro_open_only!(bcs.faces[5], rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, 3, 1, vc, backend, use_ka)
-    _apply_macro_open_only!(bcs.faces[6], rho_arr, u_arr, p_arr, T_arr, B_arr, grid, cparams, 3, 2, vc, backend, use_ka)
+    _apply_macro_wall_only!(bcs.faces[1], rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, grid, cparams, 1, 1, vc, backend, use_ka)
+    _apply_macro_wall_only!(bcs.faces[2], rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, grid, cparams, 1, 2, vc, backend, use_ka)
+    _apply_macro_wall_only!(bcs.faces[3], rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, grid, cparams, 2, 1, vc, backend, use_ka)
+    _apply_macro_wall_only!(bcs.faces[4], rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, grid, cparams, 2, 2, vc, backend, use_ka)
+    _apply_macro_wall_only!(bcs.faces[5], rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, grid, cparams, 3, 1, vc, backend, use_ka)
+    _apply_macro_wall_only!(bcs.faces[6], rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, grid, cparams, 3, 2, vc, backend, use_ka)
+    _apply_macro_open_only!(bcs.faces[1], rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, grid, cparams, 1, 1, vc, backend, use_ka)
+    _apply_macro_open_only!(bcs.faces[2], rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, grid, cparams, 1, 2, vc, backend, use_ka)
+    _apply_macro_open_only!(bcs.faces[3], rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, grid, cparams, 2, 1, vc, backend, use_ka)
+    _apply_macro_open_only!(bcs.faces[4], rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, grid, cparams, 2, 2, vc, backend, use_ka)
+    _apply_macro_open_only!(bcs.faces[5], rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, grid, cparams, 3, 1, vc, backend, use_ka)
+    _apply_macro_open_only!(bcs.faces[6], rho_arr, u_arr, p_arr, T_arr, B_arr, B0_arr, grid, cparams, 3, 2, vc, backend, use_ka)
     if HasGLM
         _apply_face_psi_bc!(bcs.faces[1], psi_arr, grid, 1, 1, backend, use_ka)
         _apply_face_psi_bc!(bcs.faces[2], psi_arr, grid, 1, 2, backend, use_ka)

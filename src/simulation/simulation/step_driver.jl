@@ -854,7 +854,8 @@ function _step_single_level!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {
                 end
                 if has_hall
                     apply_magnetic_field_bcs!(
-                        fields.B, grid, sim.bcs, vc, sim.backend; use_ka = sim.use_ka_on_cpu
+                        fields.B, grid, sim.bcs, vc, sim.backend;
+                        use_ka = sim.use_ka_on_cpu, B0_arr = SplitB0 ? fields.B0 : nothing,
                     )
                 end
                 if obs !== nothing
