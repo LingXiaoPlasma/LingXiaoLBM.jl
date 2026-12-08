@@ -17,6 +17,7 @@
 #   julia --project=LingXiaoLBM.jl LingXiaoLBM.jl/examples/scaled_magnetosphere_lbm.jl
 
 using KernelAbstractions: CPU
+using LingXiaoBase: ScaledMagnetosphere2DSpec, magnetosphere_sw_taper, shielded_line_dipole_delta_B
 using LingXiaoLBM
 using Printf
 using StaticArrays
@@ -39,36 +40,11 @@ matching `LingXiaoFluid.jl` and `LingXiaoPIC.jl`.
 function _shielded_delta_B(
         x::Real, y::Real, z::Real, m_dip::Real, B_imf_vec::NTuple{3, Float64}, r1::Real, r2::Real,
     )
-    xf = Float64(x)
-    yf = Float64(y)
-    r = hypot(xf, yf)
-    if r <= r1 || r < 1.0e-12
-        return B_imf_vec
-    end
-    r2_inv = 1.0 / (r * r)
-    r4_inv = r2_inv * r2_inv
-    Az = Float64(m_dip) * xf * r2_inv
-    b0x = -2.0 * Float64(m_dip) * xf * yf * r4_inv
-    b0y = Float64(m_dip) * (xf * xf - yf * yf) * r4_inv
-    if r >= r2
-        w = -1.0
-        dg_dr = 0.0
-    else
-        s = (r - r1) / (r2 - r1)
-        g = 1.0 - s^3 * (10.0 - 15.0 * s + 6.0 * s^2)
-        w = g - 1.0
-        dg_dr = -30.0 * s^2 * (1.0 - s)^2 / (r2 - r1)
-    end
-    coeff = Az * dg_dr / r
-    return (
-        B_imf_vec[1] + w * b0x + coeff * yf,
-        B_imf_vec[2] + w * b0y - coeff * xf,
-        B_imf_vec[3],
-    )
+    return shielded_line_dipole_delta_B(x, y, m_dip, B_imf_vec, r1, r2)
 end
 
 @inline function _sw_taper(x::Float64, y::Float64, R_mp_init::Float64, tanh_width::Float64)
-    return 0.5 * (1.0 + tanh((hypot(x, y) - R_mp_init) / tanh_width))
+    return magnetosphere_sw_taper(x, y, R_mp_init, tanh_width)
 end
 
 function _compute_curl_z_2d(bx1::Matrix{Float64}, by1::Matrix{Float64}, dx::Float64)
@@ -227,27 +203,28 @@ end
 
 function _load_lbm_params()
     imf_sign = parse(Float64, get(ENV, "IMF_SIGN", "-1.0"))
-    beta_i = parse(Float64, get(ENV, "BETA_I", "0.25"))
-    beta_e = parse(Float64, get(ENV, "BETA_E", "0.75"))
+    spec0 = ScaledMagnetosphere2DSpec()
+    beta_i = parse(Float64, get(ENV, "BETA_I", string(spec0.beta_i)))
+    beta_e = parse(Float64, get(ENV, "BETA_E", string(spec0.beta_e)))
     p_tot_sw = 0.5 * (beta_i + beta_e)
-    u_sw = 3.5
+    u_sw = spec0.u_sw
     B_imf_vec = (0.0, imf_sign, 0.0)
     E_sw_z = -imf_sign * u_sw
 
-    R_mp_init = parse(Float64, get(ENV, "R_MP", "10.0"))
-    scale = R_mp_init / 10.0
-    R_body = 3.2 * scale
-    R_collar = 5.6 * scale
-    m_dip = 400.0 * scale * scale
-    r_shield_1 = 6.5 * scale
-    r_shield_2 = 17.5 * scale
-    tanh_width = 1.5 * scale
+    R_mp_init = parse(Float64, get(ENV, "R_MP", string(spec0.R_mp_di)))
+    scale = R_mp_init / spec0.R_mp_di
+    R_body = spec0.R_body_di * scale
+    R_collar = spec0.R_collar_di * scale
+    m_dip = spec0.m_dip * scale * scale
+    r_shield_1 = spec0.r_shield_1 * scale
+    r_shield_2 = spec0.r_shield_2 * scale
+    tanh_width = spec0.tanh_width * scale
 
     dx_default = smoke_mode() ? "1.6" : "0.8"
     dx = parse(Float64, get(ENV, "DX", dx_default))
-    x_lo = parse(Float64, get(ENV, "X_LO", string(-36.0 * scale)))
-    x_hi = parse(Float64, get(ENV, "X_HI", string(44.0 * scale)))
-    y_half = parse(Float64, get(ENV, "Y_HALF", string(32.0 * scale)))
+    x_lo = parse(Float64, get(ENV, "X_LO", string(spec0.x_lo_di * scale)))
+    x_hi = parse(Float64, get(ENV, "X_HI", string(spec0.x_hi_di * scale)))
+    y_half = parse(Float64, get(ENV, "Y_HALF", string(spec0.y_half_di * scale)))
     nx = round(Int, (x_hi - x_lo) / dx)
     ny = round(Int, (2.0 * y_half) / dx)
     y_bc = lowercase(strip(get(ENV, "Y_BC", "open")))
