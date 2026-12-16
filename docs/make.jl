@@ -19,10 +19,10 @@ end
 makedocs(;
     modules = [LingXiaoLBM],
     authors = "Hongyang Zhou <hyzhou@umich.edu> and contributors",
-    repo = Documenter.Remotes.GitHub("henry2004y", "LingXiaoLBM.jl"),
+    repo = Documenter.Remotes.GitHub("LingXiaoPlasma", "LingXiaoLBM.jl"),
     sitename = "LingXiaoLBM.jl",
     format = DocumenterVitepress.MarkdownVitepress(
-        repo = "github.com/henry2004y/LingXiaoLBM.jl",
+        repo = "github.com/LingXiaoPlasma/LingXiaoLBM.jl",
         devbranch = "main",
         devurl = "dev",
     ),
@@ -46,7 +46,7 @@ makedocs(;
 
 if get(ENV, "CI", "false") == "true"
     deploydocs(;
-        repo = "github.com/henry2004y/LingXiaoLBM.jl.git",
+        repo = "github.com/LingXiaoPlasma/LingXiaoLBM.jl.git",
         target = "build",
         branch = "gh-pages",
         devbranch = "main",

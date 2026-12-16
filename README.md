@@ -2,9 +2,9 @@
 
 *Pure-Julia 1D, 2D, and 3D Lattice-Boltzmann solver for compressible hydrodynamics and magnetohydrodynamics (MHD) across CPU, CUDA, and MPI.*
 
-[![CI](https://github.com/henry2004y/LingXiaoLBM.jl/actions/workflows/CI.yml/badge.svg)](https://github.com/henry2004y/LingXiaoLBM.jl/actions/workflows/CI.yml)
-[![MPI](https://github.com/henry2004y/LingXiaoLBM.jl/actions/workflows/mpi.yml/badge.svg)](https://github.com/henry2004y/LingXiaoLBM.jl/actions/workflows/mpi.yml)
-[![Documentation](https://img.shields.io/badge/docs-vitepress-blue.svg)](https://henry2004y.github.io/LingXiaoLBM.jl/dev/)
+[![CI](https://github.com/LingXiaoPlasma/LingXiaoLBM.jl/actions/workflows/CI.yml/badge.svg)](https://github.com/LingXiaoPlasma/LingXiaoLBM.jl/actions/workflows/CI.yml)
+[![MPI](https://github.com/LingXiaoPlasma/LingXiaoLBM.jl/actions/workflows/mpi.yml/badge.svg)](https://github.com/LingXiaoPlasma/LingXiaoLBM.jl/actions/workflows/mpi.yml)
+[![Documentation](https://img.shields.io/badge/docs-vitepress-blue.svg)](https://lingxiaoplasma.github.io/LingXiaoLBM.jl/dev/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Aqua QA](https://raw.githubusercontent.com/JuliaTesting/Aqua.jl/master/badge.svg)](https://github.com/JuliaTesting/Aqua.jl)
 
@@ -34,7 +34,7 @@ Install `LingXiaoLBM.jl` from the Julia package manager:
 
 ```julia
 using Pkg
-Pkg.add(url = "https://github.com/henry2004y/LingXiaoLBM.jl")
+Pkg.add(url = "https://github.com/LingXiaoPlasma/LingXiaoLBM.jl")
 ```
 
 To enable GPU acceleration or distributed MPI, install `CUDA` and/or `MPI` in your project environment and load them alongside `LingXiaoLBM`:
@@ -130,14 +130,14 @@ See `examples/` for 12 complete standalone scripts covering Poiseuille/Hartmann 
 
 ## Documentation
 
-Full mathematical formulations, architecture diagrams, capability support matrices, physical validation benchmarks, performance audits, and complete API documentation are available in the [LingXiaoLBM.jl Documentation](https://henry2004y.github.io/LingXiaoLBM.jl/dev/) (built with `DocumenterVitepress.jl`).
+Full mathematical formulations, architecture diagrams, capability support matrices, physical validation benchmarks, performance audits, and complete API documentation are available in the [LingXiaoLBM.jl Documentation](https://lingxiaoplasma.github.io/LingXiaoLBM.jl/dev/) (built with `DocumenterVitepress.jl`).
 
 ---
 
 ## Related Packages
 
 - [`lbxflow`](https://github.com/grasingerm/lbxflow) — An earlier Julia Lattice-Boltzmann method package that inspired `LingXiaoLBM.jl`.
-- [`VlasovDG.jl`](https://github.com/henry2004y/VlasovDG.jl) — Companion Julia plasma simulation package sharing the package layout, GPU/MPI test patterns, and documentation infrastructure.
+- [`LingXiaoBoltz.jl`](https://github.com/LingXiaoPlasma/LingXiaoBoltz.jl) — Companion Julia plasma simulation package sharing the package layout, GPU/MPI test patterns, and documentation infrastructure.
 
 ---
 
