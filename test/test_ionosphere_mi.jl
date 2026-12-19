@@ -1,4 +1,7 @@
 using Test
+using IonosphereElectrodynamics: IonosphereElectrodynamics,
+    AuroralConductance, CustomConductance, IonosphereConfig, UniformConductance,
+    eval_ionosphere_u_exb, ionosphere_field_view, solve_ionosphere!
 using KernelAbstractions: CPU
 using LinearAlgebra: norm
 using LingXiaoLBM
@@ -573,7 +576,7 @@ using StaticArrays
         # 3D omega_corot + u_max velocity capping check
         m_cor3 = IonosphereConfig(; r_iono = r_i, r_fac = 0.45, n_theta_hem = 9, n_phi = 32, omega_corot = (0.2, -0.3, 0.5), u_max = 0.05)
         c_cor3 = build_ionosphere_coupler(m_cor3, nothing, nothing, CPU(); r_inner = r_m)
-        u_cap = LingXiaoLBM.Ionosphere._corotation_velocity(SVector(0.25, 0.0, 0.0), ionosphere_field_view(c_cor3.solver), c_cor3.u_max)
+        u_cap = Base.get_extension(LingXiaoLBM, :LingXiaoLBMIonosphereExt)._corotation_velocity(SVector(0.25, 0.0, 0.0), ionosphere_field_view(c_cor3.solver), c_cor3.u_max)
         @test abs(sqrt(sum(u_cap .^ 2)) - 0.05) <= 1.0e-14
 
         # 2) Planetary corotation on resting J_r = 0 plasma: exact rigid-body Omega x (r - c) on wall_u

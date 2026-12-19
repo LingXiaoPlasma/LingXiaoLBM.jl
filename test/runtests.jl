@@ -1,4 +1,8 @@
 using Test
+using IonosphereElectrodynamics
+using JLD2
+using ReadVTK
+using WriteVTK
 using LingXiaoTest: run_grouped_tests
 
 const LBM_TEST_GROUPS = [
@@ -45,5 +49,11 @@ const LBM_TEST_GROUPS = [
 ]
 
 @testset "LingXiaoLBM.jl Test Suite" begin
-    run_grouped_tests(@__DIR__, LBM_TEST_GROUPS; pkg_name = "LingXiaoLBM", args = ARGS)
+    run_grouped_tests(
+        @__DIR__,
+        LBM_TEST_GROUPS;
+        pkg_name = "LingXiaoLBM",
+        preload = ["test_preload.jl"],
+        args = ARGS,
+    )
 end

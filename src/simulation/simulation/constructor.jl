@@ -157,7 +157,7 @@ function Simulation(
         bcs::Union{Nothing, DomainBoundaries} = nothing,
         obstacles = (),
         obstacle_mode::Symbol = :bouzidi_linear,
-        ionosphere::Union{Nothing, IonosphereConfig} = nothing,
+        ionosphere = nothing,
         refinement::Union{Nothing, NestedRefinementConfig} = nothing,
         mhd::Bool = false,
         field_splitting::AbstractBackgroundField = NoBackgroundField(),

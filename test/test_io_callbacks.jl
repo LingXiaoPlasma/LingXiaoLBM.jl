@@ -1,6 +1,9 @@
 using Test
+using JLD2
 using KernelAbstractions
+using ReadVTK
 using StaticArrays
+using WriteVTK
 using LingXiaoLBM
 
 @testset "Diagnostics, JLD2 Checkpointing, VTK I/O & Callbacks" begin

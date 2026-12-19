@@ -5,6 +5,7 @@
 #   julia --threads=4 --heap-size-hint=4G --project=@jet test/jet_check.jl
 # ==============================================================================
 
+using IonosphereElectrodynamics
 using LingXiaoLBM
 using KernelAbstractions: CPU
 using JET
