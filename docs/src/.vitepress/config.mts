@@ -81,6 +81,7 @@ export default defineConfig({
     },
   },
   themeConfig: {
+    logo: 'REPLACE_ME_DOCUMENTER_VITEPRESS',
     outline: 'deep',
 
     search: {

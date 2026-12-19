@@ -1,3 +1,5 @@
+<img align="right" src="docs/src/assets/logo.svg" alt="LingXiaoPlasma logo" width="110">
+
 # LingXiaoLBM.jl
 
 *Pure-Julia 1D, 2D, and 3D Lattice-Boltzmann solver for compressible hydrodynamics and magnetohydrodynamics (MHD) across CPU, CUDA, and MPI.*
@@ -12,7 +14,7 @@
 
 ## Overview
 
-`LingXiaoLBM.jl` is a pure-Julia Struct-of-Arrays (SoA) double-buffered Lattice-Boltzmann solver supporting `1D1C` through `3D3C` hydrodynamics and resistive MHD. Inspired by [`lbxflow`](https://github.com/grasingerm/lbxflow), it unifies isothermal and shock-capturing compressible regimes under a single compile-time parameterized API running portably on multi-threaded CPUs (`Polyester`), NVIDIA GPUs (`CUDA.jl`), and distributed clusters (`MPI.jl` via the $2D$-message Plimpton sweep).
+`LingXiaoLBM.jl` (**灵鸮 / 凌霄**, *Língxiāo*) is a pure-Julia Struct-of-Arrays (SoA) double-buffered Lattice-Boltzmann solver supporting `1D1C` through `3D3C` hydrodynamics and resistive MHD. Inspired by [`lbxflow`](https://github.com/grasingerm/lbxflow), it unifies isothermal and shock-capturing compressible regimes under a single compile-time parameterized API running portably on multi-threaded CPUs (`Polyester`), NVIDIA GPUs (`CUDA.jl`), and distributed clusters (`MPI.jl` via the $2D$-message Plimpton sweep).
 
 ---
 

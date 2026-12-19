@@ -6,6 +6,9 @@ hero:
   name: "LingXiaoLBM.jl"
   text: "Pure-Julia 1D/2D/3D CFD & MHD"
   tagline: "Double-buffered Lattice-Boltzmann hydrodynamics and compressible magnetohydrodynamics across CPU, CUDA, and MPI"
+  image:
+    src: /logo.svg
+    alt: LingXiaoPlasma logo
   actions:
     - theme: brand
       text: Getting Started
@@ -29,7 +32,7 @@ features:
 
 # LingXiaoLBM.jl Overview
 
-`LingXiaoLBM.jl` is a pure-Julia Lattice-Boltzmann solver for **1D, 2D, and 3D hydrodynamics and
+`LingXiaoLBM.jl` (**灵鸮 / 凌霄**, *Língxiāo*) is a pure-Julia Lattice-Boltzmann solver for **1D, 2D, and 3D hydrodynamics and
 magnetohydrodynamics (MHD)** in both weakly compressible (isothermal) and compressible
 shock-capturing regimes. Inspired by related Julia Lattice-Boltzmann packages such as
 [lbxflow](https://github.com/grasingerm/lbxflow), it combines Struct-of-Arrays (SoA)
