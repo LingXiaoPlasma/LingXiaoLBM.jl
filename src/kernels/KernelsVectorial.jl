@@ -36,7 +36,11 @@ using ..TimerUtils: @_cpu_batch, @_fma, _fast_sqrt
 export vectorial_pull_moments_cpu!,
     vectorial_pull_moments_ka!,
     vectorial_collide_cpu!,
-    vectorial_collide_ka!
+    vectorial_collide_ka!,
+    vectorial_mag_laplacian_cpu!,
+    vectorial_mag_laplacian_ka!,
+    vectorial_mag_biharmonic_apply_cpu!,
+    vectorial_mag_biharmonic_apply_ka!
 
 @inline function _svec_dot(a::SVector{C, FT}, b::SVector{C, FT}) where {C, FT <: AbstractFloat}
     acc = zero(FT)
@@ -841,6 +845,312 @@ function vectorial_collide_ka!(
         grid.halo, grid.origin, grid.dx, t, lat_k, lat_mk, cparams, forcing, vc, solid_mask;
         ndrange = grid.N,
     )
+    _sync_cpu_ka!(backend)
+    return nothing
+end
+
+# ------------------------------------------------------------------------------
+# Conservative Magnetic Biharmonic Hyper-Damping (c_hyper_B > 0)
+# ------------------------------------------------------------------------------
+@inline _vec_shift_ci(I::CartesianIndex{D}, d::Int, s::Int) where {D} =
+    CartesianIndex(ntuple(@inline(k -> k == d ? @inbounds(I[k]) + s : @inbounds(I[k])), Val(D)))
+
+@inline _get_mag_comp(arr, I::CartesianIndex{1}, q::Int, a::Int) = @inbounds arr[I[1], q, a]
+@inline _get_mag_comp(arr, I::CartesianIndex{2}, q::Int, a::Int) = @inbounds arr[I[1], I[2], q, a]
+@inline _get_mag_comp(arr, I::CartesianIndex{3}, q::Int, a::Int) = @inbounds arr[I[1], I[2], I[3], q, a]
+
+@inline _set_mag_comp!(arr, I::CartesianIndex{1}, q::Int, a::Int, v) = (@inbounds arr[I[1], q, a] = v; nothing)
+@inline _set_mag_comp!(arr, I::CartesianIndex{2}, q::Int, a::Int, v) = (@inbounds arr[I[1], I[2], q, a] = v; nothing)
+@inline _set_mag_comp!(arr, I::CartesianIndex{3}, q::Int, a::Int, v) = (@inbounds arr[I[1], I[2], I[3], q, a] = v; nothing)
+
+@inline function _cell_mag_laplacian!(
+        g_lap,
+        g_in,
+        I::CartesianIndex{D},
+        ir_bounds::NTuple{D, Tuple{Int, Int}},
+        ::Val{Qm},
+        ::Val{C},
+        solid_mask,
+        ::Type{FT},
+    ) where {D, Qm, C, FT}
+    if solid_mask !== nothing && @inbounds(solid_mask[I])
+        @inbounds for a in 1:C, q in 1:Qm
+            _set_mag_comp!(g_lap, I, q, a, zero(FT))
+        end
+        return nothing
+    end
+    @inbounds for a in 1:C, q in 1:Qm
+        gc = _get_mag_comp(g_in, I, q, a)
+        lap = zero(FT)
+        for d in 1:D
+            lo_d, hi_d = ir_bounds[d]
+            id = I[d]
+            if id > lo_d
+                Jm = _vec_shift_ci(I, d, -1)
+                if solid_mask === nothing || !solid_mask[Jm]
+                    lap += _get_mag_comp(g_in, Jm, q, a) - gc
+                end
+            end
+            if id < hi_d
+                Jp = _vec_shift_ci(I, d, 1)
+                if solid_mask === nothing || !solid_mask[Jp]
+                    lap += _get_mag_comp(g_in, Jp, q, a) - gc
+                end
+            end
+        end
+        _set_mag_comp!(g_lap, I, q, a, lap)
+    end
+    return nothing
+end
+
+@inline function _cell_mag_biharmonic_apply!(
+        g_dst,
+        g_lap,
+        c_hyper_B::FT,
+        I::CartesianIndex{D},
+        ir_bounds::NTuple{D, Tuple{Int, Int}},
+        ::Val{Qm},
+        ::Val{C},
+        solid_mask,
+    ) where {D, Qm, C, FT}
+    if solid_mask !== nothing && @inbounds(solid_mask[I])
+        return nothing
+    end
+    @inbounds for a in 1:C, q in 1:Qm
+        lc = _get_mag_comp(g_lap, I, q, a)
+        lap2 = zero(FT)
+        for d in 1:D
+            lo_d, hi_d = ir_bounds[d]
+            id = I[d]
+            if id > lo_d
+                Jm = _vec_shift_ci(I, d, -1)
+                if solid_mask === nothing || !solid_mask[Jm]
+                    lap2 += _get_mag_comp(g_lap, Jm, q, a) - lc
+                end
+            end
+            if id < hi_d
+                Jp = _vec_shift_ci(I, d, 1)
+                if solid_mask === nothing || !solid_mask[Jp]
+                    lap2 += _get_mag_comp(g_lap, Jp, q, a) - lc
+                end
+            end
+        end
+        gc = _get_mag_comp(g_dst, I, q, a)
+        _set_mag_comp!(g_dst, I, q, a, @_fma(-c_hyper_B, lap2, gc))
+    end
+    return nothing
+end
+
+function vectorial_mag_laplacian_cpu!(
+        g_lap::Array{FT},
+        g_in::Array{FT},
+        grid::UniformGrid{1, FT},
+        ::VelocitySet{1, Qm, FT},
+        vc::Val{C},
+        solid_mask = nothing;
+        ir_bounds_override::Union{Nothing, NTuple{1, Tuple{Int, Int}}} = nothing,
+    ) where {Qm, C, FT}
+    xr = interior_range(grid, 1)
+    ir_b = ir_bounds_override === nothing ? ((first(xr), last(xr)),) : ir_bounds_override
+    bufs = (g_lap, g_in, solid_mask)
+    cfg = (ir_b, Val(Qm), vc)
+    @_cpu_batch for ix in xr
+        _cell_mag_laplacian!(bufs[1], bufs[2], CartesianIndex(ix), cfg[1], cfg[2], cfg[3], bufs[3], FT)
+    end
+    return nothing
+end
+
+function vectorial_mag_laplacian_cpu!(
+        g_lap::Array{FT},
+        g_in::Array{FT},
+        grid::UniformGrid{2, FT},
+        ::VelocitySet{2, Qm, FT},
+        vc::Val{C},
+        solid_mask = nothing;
+        ir_bounds_override::Union{Nothing, NTuple{2, Tuple{Int, Int}}} = nothing,
+    ) where {Qm, C, FT}
+    xr = interior_range(grid, 1)
+    yr = interior_range(grid, 2)
+    ir_b = ir_bounds_override === nothing ? ((first(xr), last(xr)), (first(yr), last(yr))) : ir_bounds_override
+    bufs = (g_lap, g_in, solid_mask)
+    cfg = (ir_b, Val(Qm), vc)
+    @_cpu_batch for iy in yr
+        for ix in xr
+            _cell_mag_laplacian!(bufs[1], bufs[2], CartesianIndex(ix, iy), cfg[1], cfg[2], cfg[3], bufs[3], FT)
+        end
+    end
+    return nothing
+end
+
+function vectorial_mag_laplacian_cpu!(
+        g_lap::Array{FT},
+        g_in::Array{FT},
+        grid::UniformGrid{3, FT},
+        ::VelocitySet{3, Qm, FT},
+        vc::Val{C},
+        solid_mask = nothing;
+        ir_bounds_override::Union{Nothing, NTuple{3, Tuple{Int, Int}}} = nothing,
+    ) where {Qm, C, FT}
+    xr = interior_range(grid, 1)
+    yr = interior_range(grid, 2)
+    zr = interior_range(grid, 3)
+    ir_b = ir_bounds_override === nothing ?
+        ((first(xr), last(xr)), (first(yr), last(yr)), (first(zr), last(zr))) :
+        ir_bounds_override
+    Ny = grid.N[2]
+    nyz = Ny * grid.N[3]
+    h = grid.halo
+    bufs = (g_lap, g_in, solid_mask)
+    cfg = (ir_b, Val(Qm), vc)
+    @_cpu_batch for lin_yz in 1:nyz
+        iy = h + mod1(lin_yz, Ny)
+        iz = h + fld1(lin_yz, Ny)
+        for ix in xr
+            _cell_mag_laplacian!(bufs[1], bufs[2], CartesianIndex(ix, iy, iz), cfg[1], cfg[2], cfg[3], bufs[3], FT)
+        end
+    end
+    return nothing
+end
+
+function vectorial_mag_biharmonic_apply_cpu!(
+        g_dst::Array{FT},
+        g_lap::Array{FT},
+        c_hyper_B::FT,
+        grid::UniformGrid{1, FT},
+        ::VelocitySet{1, Qm, FT},
+        vc::Val{C},
+        solid_mask = nothing;
+        ir_bounds_override::Union{Nothing, NTuple{1, Tuple{Int, Int}}} = nothing,
+    ) where {Qm, C, FT}
+    xr = interior_range(grid, 1)
+    ir_b = ir_bounds_override === nothing ? ((first(xr), last(xr)),) : ir_bounds_override
+    bufs = (g_dst, g_lap, solid_mask)
+    cfg = (c_hyper_B, ir_b, Val(Qm), vc)
+    @_cpu_batch for ix in xr
+        _cell_mag_biharmonic_apply!(bufs[1], bufs[2], cfg[1], CartesianIndex(ix), cfg[2], cfg[3], cfg[4], bufs[3])
+    end
+    return nothing
+end
+
+function vectorial_mag_biharmonic_apply_cpu!(
+        g_dst::Array{FT},
+        g_lap::Array{FT},
+        c_hyper_B::FT,
+        grid::UniformGrid{2, FT},
+        ::VelocitySet{2, Qm, FT},
+        vc::Val{C},
+        solid_mask = nothing;
+        ir_bounds_override::Union{Nothing, NTuple{2, Tuple{Int, Int}}} = nothing,
+    ) where {Qm, C, FT}
+    xr = interior_range(grid, 1)
+    yr = interior_range(grid, 2)
+    ir_b = ir_bounds_override === nothing ? ((first(xr), last(xr)), (first(yr), last(yr))) : ir_bounds_override
+    bufs = (g_dst, g_lap, solid_mask)
+    cfg = (c_hyper_B, ir_b, Val(Qm), vc)
+    @_cpu_batch for iy in yr
+        for ix in xr
+            _cell_mag_biharmonic_apply!(bufs[1], bufs[2], cfg[1], CartesianIndex(ix, iy), cfg[2], cfg[3], cfg[4], bufs[3])
+        end
+    end
+    return nothing
+end
+
+function vectorial_mag_biharmonic_apply_cpu!(
+        g_dst::Array{FT},
+        g_lap::Array{FT},
+        c_hyper_B::FT,
+        grid::UniformGrid{3, FT},
+        ::VelocitySet{3, Qm, FT},
+        vc::Val{C},
+        solid_mask = nothing;
+        ir_bounds_override::Union{Nothing, NTuple{3, Tuple{Int, Int}}} = nothing,
+    ) where {Qm, C, FT}
+    xr = interior_range(grid, 1)
+    yr = interior_range(grid, 2)
+    zr = interior_range(grid, 3)
+    ir_b = ir_bounds_override === nothing ?
+        ((first(xr), last(xr)), (first(yr), last(yr)), (first(zr), last(zr))) :
+        ir_bounds_override
+    Ny = grid.N[2]
+    nyz = Ny * grid.N[3]
+    h = grid.halo
+    bufs = (g_dst, g_lap, solid_mask)
+    cfg = (c_hyper_B, ir_b, Val(Qm), vc)
+    @_cpu_batch for lin_yz in 1:nyz
+        iy = h + mod1(lin_yz, Ny)
+        iz = h + fld1(lin_yz, Ny)
+        for ix in xr
+            _cell_mag_biharmonic_apply!(bufs[1], bufs[2], cfg[1], CartesianIndex(ix, iy, iz), cfg[2], cfg[3], cfg[4], bufs[3])
+        end
+    end
+    return nothing
+end
+
+@kernel function _vectorial_mag_laplacian_kernel!(
+        g_lap,
+        @Const(g_in),
+        h::Int,
+        ir_bounds::NTuple{D, Tuple{Int, Int}},
+        vqm::Val{Qm},
+        vc::Val{C},
+        @Const(solid_mask),
+        ::Type{FT},
+    ) where {D, Qm, C, FT}
+    I_raw = @index(Global, NTuple)
+    I = CartesianIndex(ntuple(@inline(d -> @inbounds(I_raw[d]) + h), Val(D)))
+    _cell_mag_laplacian!(g_lap, g_in, I, ir_bounds, vqm, vc, solid_mask, FT)
+end
+
+function vectorial_mag_laplacian_ka!(
+        backend,
+        g_lap,
+        g_in,
+        grid::UniformGrid{D, FT},
+        ::VelocitySet{D, Qm, FT},
+        vc::Val{C},
+        solid_mask = nothing;
+        ir_bounds_override::Union{Nothing, NTuple{D, Tuple{Int, Int}}} = nothing,
+    ) where {D, Qm, C, FT}
+    ir_b = ir_bounds_override === nothing ?
+        ntuple(d -> (grid.halo + 1, grid.halo + grid.N[d]), Val(D)) :
+        ir_bounds_override
+    k = _launch_ka(_vectorial_mag_laplacian_kernel!, backend, Val(D))
+    k(g_lap, g_in, grid.halo, ir_b, Val(Qm), vc, solid_mask, FT; ndrange = grid.N)
+    _sync_cpu_ka!(backend)
+    return nothing
+end
+
+@kernel function _vectorial_mag_biharmonic_apply_kernel!(
+        g_dst,
+        @Const(g_lap),
+        c_hyper_B::FT,
+        h::Int,
+        ir_bounds::NTuple{D, Tuple{Int, Int}},
+        vqm::Val{Qm},
+        vc::Val{C},
+        @Const(solid_mask),
+    ) where {D, Qm, C, FT}
+    I_raw = @index(Global, NTuple)
+    I = CartesianIndex(ntuple(@inline(d -> @inbounds(I_raw[d]) + h), Val(D)))
+    _cell_mag_biharmonic_apply!(g_dst, g_lap, c_hyper_B, I, ir_bounds, vqm, vc, solid_mask)
+end
+
+function vectorial_mag_biharmonic_apply_ka!(
+        backend,
+        g_dst,
+        g_lap,
+        c_hyper_B::FT,
+        grid::UniformGrid{D, FT},
+        ::VelocitySet{D, Qm, FT},
+        vc::Val{C},
+        solid_mask = nothing;
+        ir_bounds_override::Union{Nothing, NTuple{D, Tuple{Int, Int}}} = nothing,
+    ) where {D, Qm, C, FT}
+    ir_b = ir_bounds_override === nothing ?
+        ntuple(d -> (grid.halo + 1, grid.halo + grid.N[d]), Val(D)) :
+        ir_bounds_override
+    k = _launch_ka(_vectorial_mag_biharmonic_apply_kernel!, backend, Val(D))
+    k(g_dst, g_lap, c_hyper_B, grid.halo, ir_b, Val(Qm), vc, solid_mask; ndrange = grid.N)
     _sync_cpu_ka!(backend)
     return nothing
 end

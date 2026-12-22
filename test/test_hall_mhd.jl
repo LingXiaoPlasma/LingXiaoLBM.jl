@@ -396,4 +396,107 @@ using StaticArrays
             end
         end
     end
+
+    @testset "Vectorial Magnetic Biharmonic Hyper-Damping (c_hyper_B)" begin
+        @test_throws ArgumentError Simulation(; dim = 2, n_comp = 3, N = (8, 8), mhd = true, compressible = true, compressible_scheme = :vectorial, c_hyper_B = -0.01)
+        @test_throws ArgumentError Simulation(; dim = 2, n_comp = 3, N = (8, 8), mhd = false, compressible = true, compressible_scheme = :vectorial, c_hyper_B = 0.01)
+        @test_throws ArgumentError Simulation(; dim = 2, n_comp = 3, N = (8, 8), mhd = true, compressible = true, compressible_scheme = :hermite, c_hyper_B = 0.01)
+
+        # 2D force-free Hall sheet: exact conservation of integral(B) and total energy, low-tau stability
+        Nx, Ny = 64, 32
+        Lx, Ly = 20.0, 10.0
+        dx = Lx / Nx
+        u_scale = 0.02
+        p_scale = u_scale^2
+        B_scale = u_scale
+        w_y = ConductingWallBoundary((0.0, 0.0, 0.0); Bn_wall = 0.0)
+        bcs = DomainBoundaries(2; faces = (PeriodicBoundary(), PeriodicBoundary(), w_y, w_y))
+        sim = Simulation(
+            CPU();
+            dim = 2, n_comp = 3, N = (Nx, Ny),
+            bounds = ((-0.5 * Lx, 0.5 * Lx), (-0.5 * Ly, 0.5 * Ly)),
+            bcs = bcs, mhd = true, tau_g = 0.501, tau_v = 0.5005, mu_visc = 0.0,
+            hall_di = 1.0 / dx, compressible = true, compressible_scheme = :vectorial,
+            gamma = 5 / 3, glm = true, shock_sensor = false, c_hyper_B = 0.015,
+        )
+        kx = 2.0 * pi / Lx
+        ky = pi / Ly
+        init_fields!(
+            sim;
+            rho = 1.0,
+            u = (0.0, 0.0, 0.0),
+            p = 0.3 * p_scale,
+            B = x -> begin
+                bx = tanh(x[2]) - 0.05 * (Ly / Lx) * cos(kx * x[1]) * sin(ky * x[2])
+                by = 0.05 * sin(kx * x[1]) * cos(ky * x[2])
+                bz = sqrt(1.0 / cosh(x[2])^2 + 0.3^2)
+                return (bx * B_scale, by * B_scale, bz * B_scale)
+            end,
+        )
+        ir = interior_ranges(sim.grid)
+        B0_sum = [sum(sim.state.fields.B[ir..., a]) for a in 1:3]
+        E0 = compute_total_energy(sim)
+        run_simulation!(sim; nsteps = 200)
+        B1_sum = [sum(sim.state.fields.B[ir..., a]) for a in 1:3]
+        E1 = compute_total_energy(sim)
+        @test sim.work.floor_hits[1] == 0
+        @test all(isfinite, sim.state.fields.B[ir..., :])
+        @test all(isfinite, sim.state.fields.rho[ir...])
+        @test abs(E1 - E0) / abs(E0) < 1.0e-12
+        for a in 1:3
+            @test abs(B1_sum[a] - B0_sum[a]) / max(sum(abs, sim.state.fields.B[ir..., a]), 1.0e-12) < 1.0e-12
+        end
+
+        # CPU vs KA & SimulatedMPIComm parity (2D with periodic x, conducting walls y)
+        function build_2d_hyper_hall(use_ka::Bool, comm, procs)
+            s = Simulation(
+                CPU();
+                dim = 2, n_comp = 3, N = (16, 12),
+                bounds = ((0.0, 16.0), (-6.0, 6.0)),
+                bcs = bcs, mhd = true, tau_g = 0.502, tau_v = 0.502, mu_visc = 0.0,
+                hall_di = 1.5, compressible = true, compressible_scheme = :vectorial,
+                gamma = 5 / 3, glm = true, shock_sensor = false, c_hyper_B = 0.012,
+                comm = comm, procs = procs, use_ka_on_cpu = use_ka,
+            )
+            k = 2.0 * pi / 16.0
+            init_fields!(
+                s;
+                rho = x -> 1.0 + 0.02 * sin(k * x[1]),
+                u = x -> (0.01 * sin(k * x[1]), 0.0, 0.005 * cos(k * x[1])),
+                p = 0.2,
+                B = x -> (0.04 * tanh(x[2] / 2.0), 0.01 * sin(k * x[1]) * cos(pi * x[2] / 12.0), 0.04 / cosh(x[2] / 2.0)),
+            )
+            run_simulation!(s; nsteps = 8)
+            return s
+        end
+
+        s_cpu = build_2d_hyper_hall(false, nothing, nothing)
+        s_ka = build_2d_hyper_hall(true, nothing, nothing)
+        ir2 = interior_ranges(s_cpu.grid)
+        @test s_cpu.work.floor_hits[1] == 0
+        @test s_ka.work.floor_hits[1] == 0
+        @test maximum(abs, s_cpu.state.fields.rho[ir2...] .- s_ka.state.fields.rho[ir2...]) <= 1.0e-13
+        @test maximum(abs, s_cpu.state.fields.u[ir2..., :] .- s_ka.state.fields.u[ir2..., :]) <= 1.0e-13
+        @test maximum(abs, s_cpu.state.fields.B[ir2..., :] .- s_ka.state.fields.B[ir2..., :]) <= 1.0e-13
+
+        for procs in ((2, 1), (2, 2))
+            nr = prod(procs)
+            sims = run_simulated_ranks(c -> build_2d_hyper_hall(false, c, procs), make_simulated_comms(nr))
+            max_err = 0.0
+            for s_r in sims
+                p = s_r.dist.partition
+                gr = p.global_ranges
+                lr = interior_ranges(s_r.grid)
+                h_ref = s_cpu.grid.halo
+                gr_ref = ntuple(d -> (first(gr[d]) + h_ref):(last(gr[d]) + h_ref), 2)
+                max_err = max(
+                    max_err,
+                    maximum(abs, s_r.state.fields.rho[lr...] .- s_cpu.state.fields.rho[gr_ref...]),
+                    maximum(abs, s_r.state.fields.u[lr..., :] .- s_cpu.state.fields.u[gr_ref..., :]),
+                    maximum(abs, s_r.state.fields.B[lr..., :] .- s_cpu.state.fields.B[gr_ref..., :]),
+                )
+            end
+            @test max_err <= 1.0e-13
+        end
+    end
 end

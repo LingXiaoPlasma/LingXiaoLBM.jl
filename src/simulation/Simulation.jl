@@ -100,6 +100,10 @@ using ..KernelsCompressible:
 using ..KernelsVectorial:
     vectorial_collide_cpu!,
     vectorial_collide_ka!,
+    vectorial_mag_biharmonic_apply_cpu!,
+    vectorial_mag_biharmonic_apply_ka!,
+    vectorial_mag_laplacian_cpu!,
+    vectorial_mag_laplacian_ka!,
     vectorial_pull_moments_cpu!,
     vectorial_pull_moments_ka!
 using ..KernelsHydroCPU:

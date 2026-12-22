@@ -387,5 +387,24 @@ function _step_vectorial!(sim::Simulation{D, C, FT, HasMHD, SplitB0}) where {D, 
             )
         end
     end
+    if HasMHD && g_dst !== nothing && g_src !== nothing && cparams.c_hyper_B > zero(FT)
+        @optional_timeit sim.timer "vec_hyper_mag" begin
+            c_mag_v = Val(_glm_flag(cparams) ? C + 1 : C)
+            qm_v = _nq(lat_m)
+            hb_bounds = _filter_bounds(sim.dist, sim.bcs, grid, Val(D))
+            _sync_or_wrap_mag_halo!(sim.dist, grid, sim.bcs, sim.backend, sim.use_ka_on_cpu, g_dst, qm_v, c_mag_v, 770)
+            if use_cpu_fast
+                vectorial_mag_laplacian_cpu!(g_src, g_dst, grid, lat_m, vc, solid_mask; ir_bounds_override = hb_bounds)
+            else
+                vectorial_mag_laplacian_ka!(sim.backend, g_src, g_dst, grid, lat_m, vc, solid_mask; ir_bounds_override = hb_bounds)
+            end
+            _sync_or_wrap_mag_halo!(sim.dist, grid, sim.bcs, sim.backend, sim.use_ka_on_cpu, g_src, qm_v, c_mag_v, 775)
+            if use_cpu_fast
+                vectorial_mag_biharmonic_apply_cpu!(g_dst, g_src, cparams.c_hyper_B, grid, lat_m, vc, solid_mask; ir_bounds_override = hb_bounds)
+            else
+                vectorial_mag_biharmonic_apply_ka!(sim.backend, g_dst, g_src, cparams.c_hyper_B, grid, lat_m, vc, solid_mask; ir_bounds_override = hb_bounds)
+            end
+        end
+    end
     return nothing
 end

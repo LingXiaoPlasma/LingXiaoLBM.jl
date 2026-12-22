@@ -189,6 +189,7 @@ function Simulation(
         c_art_kappa::Real = 0.3,
         c_art_eta::Real = 0.2,
         c_hyper::Union{Nothing, Real} = nothing,
+        c_hyper_B::Real = 0.0,
         c_filter::Union{Nothing, Real} = nothing,
         tau_max::Real = 5.0,
         U0::Union{Nothing, Tuple{Vararg{Integer}}, SVector{<:Any, <:Integer}, AbstractVector{<:Integer}} = nothing,
@@ -534,6 +535,13 @@ function Simulation(
             has_supersonic_inflow = any(f -> f isa SupersonicInflowBoundary, bcs_raw.faces)
             (obs_bundle !== nothing && all(==(0), U0_vec) && has_supersonic_inflow) ? FT(0.25) : zero(FT)
         end
+        c_hyper_B_val = FT(c_hyper_B)
+        c_hyper_B_val >= zero(FT) || throw(ArgumentError("c_hyper_B must be >= 0, got $c_hyper_B_val"))
+        if c_hyper_B_val > zero(FT)
+            (is_vec && mhd) || throw(
+                ArgumentError("c_hyper_B > 0 requires compressible=true, compressible_scheme=:vectorial, and mhd=true"),
+            )
+        end
         c_filter_val = if c_filter !== nothing
             v = FT(c_filter)
             v >= zero(FT) || throw(ArgumentError("c_filter must be >= 0, got $v"))
@@ -570,6 +578,7 @@ function Simulation(
             c_art_kappa = FT(c_art_kappa),
             c_art_eta = FT(c_art_eta),
             c_hyper = c_hyper_val,
+            c_hyper_B = c_hyper_B_val,
             c_filter = c_filter_val,
             tau_max = FT(tau_max),
             constant_transport = constant_transport,
@@ -920,6 +929,7 @@ function Simulation(
                 c_art_kappa = c_art_kappa,
                 c_art_eta = c_art_eta,
                 c_hyper = c_hyper,
+                c_hyper_B = c_hyper_B,
                 c_filter = c_filter,
                 tau_max = tau_max_fine,
                 units = units_fine,

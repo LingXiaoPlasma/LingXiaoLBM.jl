@@ -148,3 +148,52 @@ end
     end
     return nothing
 end
+
+@inline function _sync_or_wrap_mag_halo!(
+        dist::DistributedSimContext, grid, bcs, backend, use_ka::Bool,
+        g_buf, ::Val{Qm}, ::Val{C_mag}, tag_base::Int,
+    ) where {Qm, C_mag}
+    exchange_halos!(
+        g_buf, dist.exchange, dist.partition, dist.comm, backend;
+        use_ka = use_ka, allow_local_periodic = true, tag_base = tag_base,
+    )
+    return nothing
+end
+
+@inline function _sync_or_wrap_mag_halo!(
+        ::Nothing, grid::UniformGrid{1, FT}, bcs, backend, use_ka::Bool,
+        g_buf, ::Val{Qm}, ::Val{C_mag}, ::Int,
+    ) where {FT, Qm, C_mag}
+    if bcs.faces[1] isa PeriodicBoundary
+        _apply_periodic_mag_sweep!(g_buf, grid, Qm, C_mag, backend, use_ka)
+        _sync_cpu_ka!(backend)
+    end
+    return nothing
+end
+
+@inline function _sync_or_wrap_mag_halo!(
+        ::Nothing, grid::UniformGrid{2, FT}, bcs, backend, use_ka::Bool,
+        g_buf, ::Val{Qm}, ::Val{C_mag}, ::Int,
+    ) where {FT, Qm, C_mag}
+    px = bcs.faces[1] isa PeriodicBoundary
+    py = bcs.faces[3] isa PeriodicBoundary
+    if px || py
+        _apply_periodic_mag_sweep!(g_buf, grid, Qm, C_mag, backend, use_ka; per_x = px, per_y = py)
+        _sync_cpu_ka!(backend)
+    end
+    return nothing
+end
+
+@inline function _sync_or_wrap_mag_halo!(
+        ::Nothing, grid::UniformGrid{3, FT}, bcs, backend, use_ka::Bool,
+        g_buf, ::Val{Qm}, ::Val{C_mag}, ::Int,
+    ) where {FT, Qm, C_mag}
+    px = bcs.faces[1] isa PeriodicBoundary
+    py = bcs.faces[3] isa PeriodicBoundary
+    pz = bcs.faces[5] isa PeriodicBoundary
+    if px || py || pz
+        _apply_periodic_mag_sweep!(g_buf, grid, Qm, C_mag, backend, use_ka; per_x = px, per_y = py, per_z = pz)
+        _sync_cpu_ka!(backend)
+    end
+    return nothing
+end
